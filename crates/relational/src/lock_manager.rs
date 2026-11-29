@@ -8,7 +8,7 @@
 //! # Transaction lifecycle
 //!
 //! A transaction must first be registered with [`LockManager::begin_transaction`]
-//! (or [`LockManager::begin_ddl_transaction`]). During its growing phase it can
+//! (or `LockManager::begin_ddl_transaction`). During its growing phase it can
 //! acquire [`TableLease`] capabilities with [`LockManager::acquire`]. Starting
 //! commit or rollback prevents further acquisitions but deliberately retains
 //! every granted lock. Only [`LockManager::finish_transaction`] releases locks,
@@ -413,7 +413,7 @@ struct LockManagerInner {
 ///
 /// Clones refer to the same queues and transaction registry. The manager does
 /// not perform WAL or rollback work itself; callers explicitly bracket storage
-/// finalization with [`Self::begin_commit`] or [`Self::begin_rollback`] and
+/// finalization with [`Self::begin_commit`] or `begin_rollback` and
 /// [`Self::finish_transaction`].
 ///
 /// # Example

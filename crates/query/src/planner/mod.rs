@@ -4,14 +4,14 @@
 //! database work. It lowers one parsed
 //! [`Statement`](crate::sql_parser::parser::stmt::Statement) through two representations:
 //!
-//! - a catalog-bound [`LogicalPlan`] that describes the statement's meaning; and
+//! - a catalog-bound `LogicalPlan` that describes the statement's meaning; and
 //! - a [`PhysicalPlan`] that selects the executor operators used to run it.
 //!
 //! During logical planning, table and column names are resolved against the
 //! catalog, wildcard projections are expanded, duplicate target columns are
-//! rejected, and scalar expressions are converted into [`BoundExpr`] trees.
+//! rejected, and scalar expressions are converted into `BoundExpr` trees.
 //! The resulting plan carries [`TableSchema`](crate::relational::TableSchema) and
-//! [`BoundColumn`] values
+//! `BoundColumn` values
 //! so later stages can work with ordinals and storage types instead of repeating
 //! name lookup. Logical optimization folds constant scalar expressions,
 //! eliminates empty and redundant operators, pushes predicates toward source

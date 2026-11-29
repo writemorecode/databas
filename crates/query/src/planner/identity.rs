@@ -2,7 +2,7 @@
 
 /// Index of a node in its owning plan arena.
 ///
-/// Node IDs are meaningful only together with the [`LogicalPlan`](super::LogicalPlan)
+/// Node IDs are meaningful only together with the `LogicalPlan`
 /// or [`PhysicalPlan`](super::PhysicalPlan) that produced them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(usize);
