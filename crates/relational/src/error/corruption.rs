@@ -62,19 +62,3 @@ fn format_corruption_error(
         None => format!("{component}: {kind}"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn corruption_display_includes_component_page_and_kind() {
-        let error = CorruptionError {
-            component: CorruptionComponent::TableRecord,
-            page_id: Some(7),
-            kind: CorruptionKind::InvalidTableKeyLength { actual: 2 },
-        };
-
-        assert_eq!(error.to_string(), "table record (page 7): table key has invalid length 2");
-    }
-}

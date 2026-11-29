@@ -1,8 +1,11 @@
 //! Executable plan representation and physical operator selection.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
-use crate::relational::{IndexSchema, TableKeyRange, TableSchema, TupleSchema};
+use crate::relational::{
+    IndexSchema, LockMode, StatementTransactionMode, TableId, TableKeyRange, TableSchema,
+    TupleSchema,
+};
 use crate::sql_parser::parser::stmt::select::Ordering;
 
 use super::{BoundColumn, ExecExpr, NodeId, PlanSchema, RelationId, SortTerm, UpdateAssignment};
@@ -43,6 +46,44 @@ impl PhysicalPlan {
     /// Iterates over all nodes in arena order.
     pub fn iter(&self) -> impl Iterator<Item = &PhysicalPlanNode> {
         self.nodes.iter()
+    }
+
+    /// Returns the admission mode needed to execute the plan.
+    pub fn transaction_mode(&self) -> StatementTransactionMode {
+        use PhysicalPlanNode::{CreateIndex, CreateTable, DropIndex, DropTable};
+        match self.root() {
+            CreateTable { .. } | CreateIndex { .. } | DropTable { .. } | DropIndex { .. } => {
+                StatementTransactionMode::Ddl
+            }
+            _ => StatementTransactionMode::Ordinary,
+        }
+    }
+
+    /// Returns the strongest access required per table, in table ID order.
+    /// EXPLAIN never executes its input. Catalog-only DDL uses the DDL gate.
+    pub fn table_locks(&self) -> Vec<(TableId, LockMode)> {
+        if matches!(self.root(), PhysicalPlanNode::Explain { .. }) {
+            return Vec::new();
+        }
+        let mut locks = BTreeMap::<_, LockMode>::new();
+        for node in self.iter() {
+            use PhysicalPlanNode::*;
+            let (table, mode) = match node {
+                InsertValues { table, .. } | Update { table, .. } | Delete { table, .. } => {
+                    (table, LockMode::Exclusive)
+                }
+                FullTableScan { table, .. } | PrimaryKeyRangeScan { table, .. } => {
+                    (table, LockMode::Shared)
+                }
+                SecondaryIndexScan { scan } => (&scan.table, LockMode::Shared),
+                _ => continue,
+            };
+            locks
+                .entry(table.table_id.into())
+                .and_modify(|held| *held = (*held).max(mode))
+                .or_insert(mode);
+        }
+        locks.into_iter().collect()
     }
 
     pub(crate) fn from_parts(

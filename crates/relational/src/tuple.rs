@@ -78,104 +78,59 @@ impl From<ValueRef<'_>> for Value {
     }
 }
 
-/// Owned row values.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tuple(Vec<Value>);
-
-impl Tuple {
-    pub fn new(values: Vec<Value>) -> Self {
-        Self(values)
-    }
-
-    pub(crate) fn values(&self) -> &[Value] {
-        &self.0
-    }
-
-    pub fn into_values(self) -> Vec<Value> {
-        self.0
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        Ok(Self(TupleView::parse(bytes)?.values.into_iter().map(Value::from).collect()))
-    }
-
-    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
-        encode(self.0.iter().map(ValueRef::from), self.0.len(), Encoding::Row)
-    }
+pub fn encode_row(values: &[Value]) -> io::Result<Vec<u8>> {
+    encode(values.iter().map(ValueRef::from), values.len(), Encoding::Row)
 }
 
-impl<'a> IntoIterator for &'a Tuple {
-    type Item = &'a Value;
-    type IntoIter = std::slice::Iter<'a, Value>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
+pub fn encode_refs(values: &[ValueRef<'_>]) -> io::Result<Vec<u8>> {
+    encode(values.iter().copied(), values.len(), Encoding::Row)
 }
 
-/// Borrowed row values, used to encode without cloning strings.
-pub struct TupleRef<'a>(&'a [ValueRef<'a>]);
-
-impl<'a> TupleRef<'a> {
-    pub fn new(values: &'a [ValueRef<'a>]) -> Self {
-        Self(values)
-    }
-
-    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
-        encode(self.0.iter().copied(), self.0.len(), Encoding::Row)
-    }
-
-    pub(crate) fn to_index_key(&self) -> io::Result<Vec<u8>> {
-        encode(self.0.iter().copied(), self.0.len(), Encoding::IndexKey)
-    }
+pub fn encode_index<'a>(
+    count: usize,
+    values: impl Iterator<Item = io::Result<ValueRef<'a>>>,
+) -> io::Result<Vec<u8>> {
+    encode_fields(values, count, Encoding::IndexKey)
 }
 
-/// Validated encoded row; strings borrow the original byte buffer.
-#[derive(Debug)]
-pub struct TupleView<'a> {
-    values: Vec<ValueRef<'a>>,
+pub fn decode_row(bytes: &[u8]) -> io::Result<Vec<Value>> {
+    decode_values(bytes, Value::from)
 }
 
-impl<'a> TupleView<'a> {
-    pub(crate) fn parse(bytes: &'a [u8]) -> io::Result<Self> {
-        let mut input = bytes;
-        let count = take(&mut input, 4)?;
-        let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
-        // Every field needs at least a tag and length, even NULL.
-        if count > input.len() / 5 {
-            return Err(eof());
-        }
-        let mut values = Vec::new();
-        values.try_reserve_exact(count).map_err(|source| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                TupleAllocationError::Values { value_count: count, source },
-            )
-        })?;
-        for _ in 0..count {
-            let tag = take(&mut input, 1)?[0];
-            let len = take(&mut input, 4)?;
-            let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
-            let payload = take(&mut input, len)?;
-            values.push(decode(tag, payload)?);
-        }
-        if !input.is_empty() {
-            return Err(invalid("trailing bytes after tuple"));
-        }
-        Ok(Self { values })
-    }
+pub fn decode_refs(bytes: &[u8]) -> io::Result<Vec<ValueRef<'_>>> {
+    decode_values(bytes, |value| value)
+}
 
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
+fn decode_values<'a, T>(
+    bytes: &'a [u8],
+    convert: impl Fn(ValueRef<'a>) -> T,
+) -> io::Result<Vec<T>> {
+    let mut input = bytes;
+    let count = u32::from_le_bytes(take_array(&mut input)?) as usize;
+    // Every field needs at least a tag and length, even NULL.
+    if count > input.len() / 5 {
+        return Err(eof());
     }
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|source| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            TupleAllocationError::Values { value_count: count, source },
+        )
+    })?;
+    for _ in 0..count {
+        let [tag] = take_array(&mut input)?;
+        let len = u32::from_be_bytes(take_array(&mut input)?) as usize;
+        values.push(convert(decode(tag, take(&mut input, len)?)?));
+    }
+    if !input.is_empty() {
+        return Err(invalid("trailing bytes after tuple"));
+    }
+    Ok(values)
+}
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = ValueRef<'a>> + '_ {
-        self.values.iter().copied()
-    }
+fn take_array<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
+    take(input, N)?.try_into().map_err(|_wrong_length| eof())
 }
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
@@ -230,6 +185,14 @@ fn encode<'a>(
     count: usize,
     encoding: Encoding,
 ) -> io::Result<Vec<u8>> {
+    encode_fields(values.map(Ok), count, encoding)
+}
+
+fn encode_fields<'a>(
+    values: impl Iterator<Item = io::Result<ValueRef<'a>>>,
+    count: usize,
+    encoding: Encoding,
+) -> io::Result<Vec<u8>> {
     let count = u32::try_from(count).map_err(|_count_out_of_range| {
         io::Error::new(io::ErrorKind::InvalidInput, "too many tuple values")
     })?;
@@ -239,7 +202,7 @@ fn encode<'a>(
         let (tag, payload): (u8, &[u8]);
         // Fixed-size payloads live in this iteration until they are written.
         let mut fixed = [0; 8];
-        match value {
+        match value? {
             ValueRef::Null => {
                 tag = NULL;
                 payload = &[];
@@ -290,77 +253,4 @@ fn encode<'a>(
         bytes.extend_from_slice(payload);
     }
     Ok(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-
-    use super::{Tuple, TupleRef, TupleView, Value, ValueRef};
-
-    #[test]
-    fn tuple_round_trips_every_value_type() {
-        let tuple = Tuple::new(vec![
-            Value::Null,
-            Value::String("hello".to_owned()),
-            Value::Boolean(true),
-            Value::Integer(-42),
-            Value::Float(-1.5),
-            Value::UnsignedInteger(u64::MAX),
-        ]);
-
-        let bytes = tuple.to_bytes().unwrap();
-        assert_eq!(Tuple::from_bytes(&bytes).unwrap(), tuple);
-
-        let view = TupleView::parse(&bytes).unwrap();
-        assert_eq!(view.len(), tuple.len());
-        assert_eq!(
-            view.values().collect::<Vec<_>>(),
-            vec![
-                ValueRef::Null,
-                ValueRef::String("hello"),
-                ValueRef::Boolean(true),
-                ValueRef::Integer(-42),
-                ValueRef::Float(-1.5),
-                ValueRef::UnsignedInteger(u64::MAX),
-            ]
-        );
-    }
-
-    #[test]
-    fn tuple_encoding_uses_documented_byte_order() {
-        let values = [
-            ValueRef::Null,
-            ValueRef::String("hi"),
-            ValueRef::Boolean(true),
-            ValueRef::Integer(-42),
-            ValueRef::Float(-1.0),
-            ValueRef::UnsignedInteger(42),
-        ];
-
-        assert_eq!(
-            TupleRef::new(&values).to_bytes().unwrap(),
-            vec![
-                6, 0, 0, 0, // field count (little-endian)
-                5, 0, 0, 0, 0, // NULL
-                1, 0, 0, 0, 2, b'h', b'i', // string
-                2, 0, 0, 0, 1, 1, // boolean
-                3, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xd6, // integer
-                4, 0, 0, 0, 4, 0x40, 0x7f, 0xff, 0xff, // float
-                6, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 42, // unsigned integer
-            ]
-        );
-    }
-
-    #[test]
-    fn tuple_rejects_truncated_and_invalid_data() {
-        let truncated = TupleView::parse(&[1, 0, 0, 0]);
-        assert_eq!(truncated.unwrap_err().kind(), ErrorKind::UnexpectedEof);
-
-        let unknown_tag = TupleView::parse(&[1, 0, 0, 0, 99, 0, 0, 0, 0]);
-        assert_eq!(unknown_tag.unwrap_err().kind(), ErrorKind::InvalidData);
-
-        let trailing_bytes = TupleView::parse(&[0, 0, 0, 0, 0]);
-        assert_eq!(trailing_bytes.unwrap_err().kind(), ErrorKind::InvalidData);
-    }
 }

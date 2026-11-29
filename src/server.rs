@@ -27,7 +27,7 @@ use crate::protocol::{
     TRANSACTION_STATUS, TRANSACTION_STATUS_REQUEST,
 };
 use crate::relational::Database;
-use crate::relational::error::StorageError;
+use crate::relational::error::RelationalError;
 use crate::session::Session;
 use crate::thread_pool::{ThreadPool, ThreadPoolError};
 
@@ -74,7 +74,7 @@ pub enum ServerError {
     Network(#[from] io::Error),
     /// A worker encountered a critical database failure.
     #[error("critical database error: {0}")]
-    Storage(#[from] StorageError),
+    Storage(#[from] RelationalError),
     /// The worker pool failed or a worker stopped unexpectedly.
     #[error("server worker pool error: {0}")]
     ThreadPool(#[from] ThreadPoolError),
@@ -170,8 +170,8 @@ impl Server {
     fn accept_connections(
         &self,
         pool: &ThreadPool,
-        failures: &mpsc::Sender<StorageError>,
-        failure_receiver: &Receiver<StorageError>,
+        failures: &mpsc::Sender<RelationalError>,
+        failure_receiver: &Receiver<RelationalError>,
         shutdown: &Arc<Cancellation>,
     ) -> Result<(), ServerError> {
         self.listener.set_nonblocking(true)?;
@@ -222,7 +222,10 @@ impl Server {
     }
 }
 
-fn check_workers(pool: &ThreadPool, failures: &Receiver<StorageError>) -> Result<(), ServerError> {
+fn check_workers(
+    pool: &ThreadPool,
+    failures: &Receiver<RelationalError>,
+) -> Result<(), ServerError> {
     match failures.try_recv() {
         Ok(error) => return Err(error.into()),
         Err(TryRecvError::Empty) => {}
@@ -243,7 +246,7 @@ fn serve_connection(
     database: &Database,
     database_name: &str,
     shutdown: &Cancellation,
-) -> Result<(), StorageError> {
+) -> Result<(), RelationalError> {
     let Ok(_registration) = shutdown.register(&stream) else {
         return Ok(());
     };
@@ -274,7 +277,7 @@ enum ConnectionError {
     #[error(transparent)]
     Protocol(#[from] protocol::ProtocolError),
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(#[from] RelationalError),
 }
 
 fn handle_connection(
@@ -472,7 +475,7 @@ fn send_database_error(
         | DatabaseError::Executor(ExecutorError::Storage(error)) => {
             send_storage_error(stream, error)
         }
-        DatabaseError::Io(error) => Err(StorageError::Io(error).into()),
+        DatabaseError::Io(error) => Err(RelationalError::Io(error).into()),
         error => {
             let code = database_error_code(&error);
             send_error(stream, code, &error.to_string())?;
@@ -481,7 +484,10 @@ fn send_database_error(
     }
 }
 
-fn send_storage_error(stream: &mut TcpStream, error: StorageError) -> Result<(), ConnectionError> {
+fn send_storage_error(
+    stream: &mut TcpStream,
+    error: RelationalError,
+) -> Result<(), ConnectionError> {
     if error.is_fatal() {
         return Err(error.into());
     }
@@ -508,16 +514,16 @@ fn executor_error_code(error: &ExecutorError) -> ErrorCode {
     }
 }
 
-fn storage_error_code(error: &StorageError) -> ErrorCode {
+fn storage_error_code(error: &RelationalError) -> ErrorCode {
     match error {
-        StorageError::Storage(error) => engine_error_code(error),
-        StorageError::Io(_) => ErrorCode::StorageIoError,
-        StorageError::Corruption(_) => ErrorCode::DatabaseCorruption,
-        StorageError::Constraint(_) => ErrorCode::ConstraintViolation,
-        StorageError::InvalidArgument(_) => ErrorCode::InvalidArgument,
-        StorageError::LimitExceeded(_) => ErrorCode::LimitExceeded,
-        StorageError::Lock(_) => ErrorCode::ExecutionError,
-        StorageError::Internal(_) => ErrorCode::InternalError,
+        RelationalError::Storage(error) => engine_error_code(error),
+        RelationalError::Io(_) => ErrorCode::StorageIoError,
+        RelationalError::Corruption(_) => ErrorCode::DatabaseCorruption,
+        RelationalError::Constraint(_) => ErrorCode::ConstraintViolation,
+        RelationalError::InvalidArgument(_) => ErrorCode::InvalidArgument,
+        RelationalError::LimitExceeded(_) => ErrorCode::LimitExceeded,
+        RelationalError::Lock(_) => ErrorCode::ExecutionError,
+        RelationalError::Internal(_) => ErrorCode::InternalError,
     }
 }
 

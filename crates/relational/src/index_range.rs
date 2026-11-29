@@ -1,14 +1,15 @@
-//! Logical index ranges and their private persisted-key encoding.
-use crate::cursor::encode_index_entry_key;
-use crate::{IndexKeyBound, IndexKeyRange, RelationalResult, TableKey, TupleRef, Value, ValueRef};
+//! Logical index ranges and their persisted-key encoding.
 use std::fmt;
+use std::ops::Bound;
+
+use crate::cursor::{KeyRange, append_table_key};
+use crate::tuple::{ValueRef, encode_index};
+use crate::{RelationalResult, TableKey, Value};
 
 /// Inclusive or exclusive logical bound for a secondary-index scan.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexValueBound {
-    /// The scan includes this value.
     Inclusive(Value),
-    /// The scan excludes this value.
     Exclusive(Value),
 }
 
@@ -24,9 +25,7 @@ impl fmt::Display for IndexValueBound {
 /// Logical range over a secondary index. Bounds require a single-column index.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IndexValueRange {
-    /// Optional lower value bound.
     pub lower: Option<IndexValueBound>,
-    /// Optional upper value bound.
     pub upper: Option<IndexValueBound>,
 }
 
@@ -42,87 +41,59 @@ impl fmt::Display for IndexValueRange {
 }
 
 impl IndexValueBound {
-    fn encode(&self, lower: bool) -> RelationalResult<IndexKeyBound> {
+    fn key(&self, lower: bool) -> RelationalResult<(Vec<u8>, bool)> {
         let (value, inclusive) = match self {
-            Self::Inclusive(v) => (v, true),
-            Self::Exclusive(v) => (v, false),
+            Self::Inclusive(value) => (value, true),
+            Self::Exclusive(value) => (value, false),
         };
-        let key = if lower {
-            index_lower_key(value, inclusive)?
-        } else {
-            index_upper_key(value, inclusive)?
-        };
-        Ok(if inclusive { IndexKeyBound::Inclusive(key) } else { IndexKeyBound::Exclusive(key) })
+        let prefix = encode_index(1, std::iter::once(Ok(ValueRef::from(value))))?;
+        let key = if lower == inclusive { TableKey::MIN } else { TableKey::MAX };
+        Ok((append_table_key(prefix, key), inclusive))
+    }
+
+    fn encode(bound: Option<&Self>, lower: bool) -> RelationalResult<Bound<Vec<u8>>> {
+        let Some(bound) = bound else { return Ok(Bound::Unbounded) };
+        let (key, inclusive) = bound.key(lower)?;
+        Ok(if inclusive { Bound::Included(key) } else { Bound::Excluded(key) })
     }
 }
+
 impl IndexValueRange {
     /// Intersects a lower bound using the index's persisted ordering.
     pub fn intersect_lower(&mut self, value: Value, inclusive: bool) -> RelationalResult<()> {
-        let candidate = if inclusive {
-            IndexValueBound::Inclusive(value)
-        } else {
-            IndexValueBound::Exclusive(value)
-        };
-        let current = self.lower.as_ref().map(|v| v.encode(true)).transpose()?;
-        if index_lower_is_tighter(current.as_ref(), &candidate.encode(true)?) {
-            self.lower = Some(candidate);
-        }
-        Ok(())
+        intersect(&mut self.lower, value, inclusive, true)
     }
+
     /// Intersects an upper bound using the index's persisted ordering.
     pub fn intersect_upper(&mut self, value: Value, inclusive: bool) -> RelationalResult<()> {
-        let candidate = if inclusive {
-            IndexValueBound::Inclusive(value)
-        } else {
-            IndexValueBound::Exclusive(value)
-        };
-        let current = self.upper.as_ref().map(|v| v.encode(false)).transpose()?;
-        if index_upper_is_tighter(current.as_ref(), &candidate.encode(false)?) {
-            self.upper = Some(candidate);
-        }
-        Ok(())
+        intersect(&mut self.upper, value, inclusive, false)
     }
-    pub(crate) fn encode(&self) -> RelationalResult<IndexKeyRange> {
-        Ok(IndexKeyRange {
-            lower: self.lower.as_ref().map(|v| v.encode(true)).transpose()?,
-            upper: self.upper.as_ref().map(|v| v.encode(false)).transpose()?,
-        })
-    }
-}
-/// Encodes the first index entry key allowed by a lower value bound.
-fn index_lower_key(value: &Value, inclusive: bool) -> RelationalResult<Vec<u8>> {
-    let prefix = TupleRef::new(&[ValueRef::from(value)]).to_index_key()?;
-    let table_key = if inclusive { TableKey::MIN } else { TableKey::MAX };
-    Ok(encode_index_entry_key(&prefix, table_key))
-}
 
-/// Encodes the last index entry key allowed by an upper value bound.
-fn index_upper_key(value: &Value, inclusive: bool) -> RelationalResult<Vec<u8>> {
-    let prefix = TupleRef::new(&[ValueRef::from(value)]).to_index_key()?;
-    let table_key = if inclusive { TableKey::MAX } else { TableKey::MIN };
-    Ok(encode_index_entry_key(&prefix, table_key))
-}
-
-/// Reports whether a candidate lower key bound narrows the current bound.
-fn index_lower_is_tighter(current: Option<&IndexKeyBound>, candidate: &IndexKeyBound) -> bool {
-    match current {
-        None => true,
-        Some(current) => {
-            candidate.key() > current.key()
-                || (candidate.key() == current.key()
-                    && matches!(candidate, IndexKeyBound::Exclusive(_)))
-        }
+    pub(crate) fn encode(&self) -> RelationalResult<KeyRange<Vec<u8>>> {
+        Ok((
+            IndexValueBound::encode(self.lower.as_ref(), true)?,
+            IndexValueBound::encode(self.upper.as_ref(), false)?,
+        ))
     }
 }
 
-/// Reports whether a candidate upper key bound narrows the current bound.
-fn index_upper_is_tighter(current: Option<&IndexKeyBound>, candidate: &IndexKeyBound) -> bool {
-    match current {
-        None => true,
-        Some(current) => {
-            candidate.key() < current.key()
-                || (candidate.key() == current.key()
-                    && matches!(candidate, IndexKeyBound::Exclusive(_)))
-        }
+fn intersect(
+    bound: &mut Option<IndexValueBound>,
+    value: Value,
+    inclusive: bool,
+    lower: bool,
+) -> RelationalResult<()> {
+    let candidate = if inclusive {
+        IndexValueBound::Inclusive(value)
+    } else {
+        IndexValueBound::Exclusive(value)
+    };
+    let (key, _) = candidate.key(lower)?;
+    let current = bound.as_ref().map(|current| current.key(lower)).transpose()?;
+    if current.is_none_or(|(other, _)| {
+        (if lower { key > other } else { key < other }) || (key == other && !inclusive)
+    }) {
+        *bound = Some(candidate);
     }
+    Ok(())
 }

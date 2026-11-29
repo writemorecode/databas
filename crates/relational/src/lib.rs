@@ -1,65 +1,59 @@
-//! SQL-independent tables, indexes, catalog, and transactional access.
+//! SQL-independent catalog and transactional access to tables and indexes.
+//!
+//! Use [`Database::transact`] for one atomic statement or [`Database::begin`]
+//! to group multiple statements. [`Statement`] returns decoded, owned rows;
+//! encoded tuples, storage cursors, and lock queues are implementation details.
+//!
+//! ```no_run
+//! use databas_relational::{
+//!     ColumnSchema, DataType, Database, LockMode, RelationalError, ScanDirection,
+//!     StatementTransactionMode as Mode, TupleSchema, Value,
+//! };
+//!
+//! let db = Database::open_or_create("example.db")?;
+//! let table = db.transact(Mode::Ddl, &[], |s| {
+//!     s.create_table("items", TupleSchema { columns: vec![ColumnSchema {
+//!         name: "id".into(), data_type: DataType::Integer,
+//!         nullable: false, primary_key: true,
+//!     }] })
+//! })?;
+//! let access = [(table.table_id.into(), LockMode::Exclusive)];
+//! let rows = db.transact(Mode::Ordinary, &access, |s| {
+//!     s.insert(&table, &[Value::Integer(7)])?;
+//!     s.table_scan(&table, Default::default(), ScanDirection::Forward)?.collect::<Result<Vec<_>, _>>()
+//! })?;
+//! assert_eq!(rows[0].values, [Value::Integer(7)]);
+//! # Ok::<(), RelationalError>(())
+//! ```
 
-pub mod access;
-pub(crate) mod catalog;
-pub(crate) mod catalog_manager;
-pub(crate) mod cursor;
-pub(crate) mod database;
+mod catalog;
+mod cursor;
+mod database;
 pub mod error;
-pub(crate) mod index_manager;
-pub mod lock_manager;
-pub(crate) mod record_manager;
-pub mod transaction;
-pub(crate) mod tuple;
-mod types;
-
-pub use crate::catalog::{
-    ColumnSchema, DataType, IndexColumnSchema, IndexSchema, TableSchema, TupleSchema,
-};
-pub use crate::cursor::{
-    IndexEntry, OwnedIndexEntry, OwnedTableRecord, TableRecord, TableRecordView,
-};
-pub use crate::storage::{CheckpointOutcome, PageId, TxnId};
-pub use crate::tuple::{Tuple, TupleRef, TupleView, Value, ValueRef};
-
-pub use database::{Database, StatementTransactionMode};
-pub use error::{
-    ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, InternalError,
-    InvalidArgumentError, LimitExceededError, RelationalError, RelationalResult, StorageError,
-    StorageResult,
-};
-pub use lock_manager::{LockError, LockMode, TableId};
-pub use types::{
-    CatalogId, IndexKeyBound, IndexKeyRange, ScanDirection, TableKey, TableKeyBound, TableKeyRange,
-};
-
 mod index_range;
-pub use index_range::{IndexValueBound, IndexValueRange};
-
-mod active_transaction;
-pub use active_transaction::ActiveTransaction;
+mod lock_manager;
+mod records;
+mod schema;
+mod statement;
+mod transaction;
+mod tuple;
+mod types;
 
 use databas_storage as storage;
 
-/// Helpers for in-memory test implementations of the relational access traits.
-/// Not part of the production database API.
-pub mod testing {
-    pub fn transaction_is_active(
-        database: &crate::Database,
-        id: crate::TxnId,
-    ) -> crate::RelationalResult<bool> {
-        database.transaction_is_active(id)
-    }
-
-    pub use crate::catalog_manager::validate_user_table_schema;
-    pub use crate::cursor::encode_index_entry_key;
-    pub use crate::index_manager::index_key_from_record;
-    pub use crate::record_manager::{table_key_from_values, validate_table_row};
-    use crate::{IndexKeyRange, IndexValueRange, RelationalResult};
-    pub fn encode_range(range: &IndexValueRange) -> RelationalResult<IndexKeyRange> {
-        range.encode()
-    }
-    pub fn contains(range: &IndexKeyRange, key: &[u8]) -> bool {
-        range.contains(key)
-    }
-}
+pub use cursor::Row;
+pub use database::{Database, StatementTransactionMode};
+pub use error::{
+    ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, InternalError,
+    InvalidArgumentError, LimitExceededError, RelationalError, RelationalResult,
+};
+pub use index_range::{IndexValueBound, IndexValueRange};
+pub use lock_manager::{LockError, LockMode, TableId};
+pub use schema::{
+    ColumnSchema, DataType, IndexColumnSchema, IndexSchema, TableSchema, TupleSchema,
+};
+pub use statement::Statement;
+pub use storage::{CheckpointOutcome, PageId, TxnId};
+pub use transaction::ActiveTransaction;
+pub use tuple::Value;
+pub use types::{CatalogId, ScanDirection, TableKey, TableKeyBound, TableKeyRange};

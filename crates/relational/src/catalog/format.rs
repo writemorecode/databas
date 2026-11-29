@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use crate::{CatalogId, PageId, Tuple, TupleRef, Value, ValueRef};
+use crate::tuple::{ValueRef, encode_refs};
+use crate::{CatalogId, DataType, PageId};
 
 /// Root page id of the `sys_tables` catalog table.
 pub const SYS_TABLES_ROOT_PAGE_ID: PageId = 1;
@@ -50,21 +51,6 @@ impl CatalogObjectKind {
     }
 }
 
-/// Logical column type recorded in the catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataType {
-    /// Signed 32-bit integer value.
-    Integer,
-    /// Floating-point value.
-    Float,
-    /// UTF-8 text value.
-    Text,
-    /// Boolean value.
-    Boolean,
-    /// Unsigned 64-bit integer value used for internal identifiers.
-    UnsignedInteger,
-}
-
 impl DataType {
     /// Returns the integer tag stored in `sys_columns.data_type`.
     fn catalog_tag(self) -> i32 {
@@ -88,61 +74,6 @@ impl DataType {
             _ => Err(CatalogError::InvalidDataType { actual: tag }),
         }
     }
-}
-
-/// Schema metadata for one table or index column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnSchema {
-    /// Column name as exposed to SQL.
-    pub name: String,
-    /// Logical type stored for values in this column.
-    pub data_type: DataType,
-    /// Whether this column accepts `NULL` values.
-    pub nullable: bool,
-    /// Whether this column participates in the object's primary key.
-    pub primary_key: bool,
-}
-
-/// Ordered schema for one encoded tuple.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TupleSchema {
-    /// Columns in tuple field order.
-    pub columns: Vec<ColumnSchema>,
-}
-
-/// Catalog schema for a table B+-tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableSchema {
-    /// Stable id for this table object in `sys_tables`.
-    pub table_id: CatalogId,
-    /// Table name.
-    pub name: String,
-    /// Schema of table rows stored in the tree values.
-    pub row: TupleSchema,
-}
-
-/// One column of a secondary-index key and its source table column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexColumnSchema {
-    /// Ordinal of the source column in the indexed table schema.
-    pub source_column_ordinal: usize,
-    /// Column metadata copied into the index key schema.
-    pub column: ColumnSchema,
-}
-
-/// Catalog schema for a secondary-index B+-tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexSchema {
-    /// Stable id for this index object in `sys_indexes`.
-    pub index_id: CatalogId,
-    /// Index name.
-    pub name: String,
-    /// Table object id that this index belongs to.
-    pub table_id: CatalogId,
-    /// Whether duplicate key tuples are rejected.
-    pub unique: bool,
-    /// Ordered key columns stored in the index.
-    pub columns: Vec<IndexColumnSchema>,
 }
 
 /// Decoded row from `sys_tables`.
@@ -198,9 +129,9 @@ pub struct ColumnCatalogRow {
 
 /// Borrowed column schema used to define built-in system tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemColumnSchema<'a> {
+pub struct SystemColumnSchema {
     /// Column name.
-    pub name: &'a str,
+    pub name: &'static str,
     /// Logical data type.
     pub data_type: DataType,
     /// Whether this column accepts `NULL` values.
@@ -210,59 +141,11 @@ pub struct SystemColumnSchema<'a> {
 }
 
 /// Borrowed tuple schema used to define built-in system tables.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemTupleSchema<'a> {
-    /// Columns in tuple field order.
-    pub columns: &'a [SystemColumnSchema<'a>],
-}
-
-/// Borrowed schema for one built-in system table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemTableSchema<'a> {
-    /// Stable table object id.
+pub struct SystemTableSchema {
     pub table_id: CatalogId,
-    /// System table name.
-    pub name: &'a str,
-    /// Root page id reserved for this system table.
+    pub name: &'static str,
     pub root_page_id: PageId,
-    /// Row schema of the system table.
-    pub row: SystemTupleSchema<'a>,
-}
-
-/// Borrowed row written to `sys_tables` while bootstrapping the catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemTableCatalogRow<'a> {
-    /// Stable table object id.
-    pub table_id: CatalogId,
-    /// System table name.
-    pub name: &'a str,
-    /// Root page id reserved for this system table.
-    pub root_page_id: PageId,
-}
-
-/// Borrowed row written to `sys_columns` while bootstrapping the catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemColumnCatalogRow<'a> {
-    /// Stable catalog id for this column record.
-    pub column_id: CatalogId,
-    /// Kind of object whose tuple schema owns this column.
-    pub object_kind: CatalogObjectKind,
-    /// Object id from `sys_tables` or `sys_indexes`.
-    pub object_id: CatalogId,
-    /// Zero-based position of the column in its tuple schema.
-    pub ordinal: u64,
-    /// Column name.
-    pub name: &'a str,
-    /// Logical data type.
-    pub data_type: DataType,
-    /// Whether this column accepts `NULL` values.
-    pub nullable: bool,
-    /// Whether this column participates in the object's primary key.
-    pub primary_key: bool,
-    /// Source table id for index columns, or `None` for table columns.
-    pub source_table_id: Option<CatalogId>,
-    /// Source table column ordinal for index columns, or `None` for table columns.
-    pub source_column_ordinal: Option<u64>,
+    pub columns: &'static [SystemColumnSchema],
 }
 
 /// Errors raised while decoding or constructing catalog metadata.
@@ -297,26 +180,6 @@ impl fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
-impl TableSchema {
-    /// Returns the `sys_tables` row describing this table.
-    pub(crate) fn catalog_row(&self, root_page_id: PageId) -> TableCatalogRow {
-        TableCatalogRow { table_id: self.table_id, name: self.name.clone(), root_page_id }
-    }
-}
-
-impl IndexSchema {
-    /// Returns the `sys_indexes` row describing this index.
-    pub(crate) fn catalog_row(&self, root_page_id: PageId) -> IndexCatalogRow {
-        IndexCatalogRow {
-            index_id: self.index_id,
-            name: self.name.clone(),
-            table_id: self.table_id,
-            root_page_id,
-            unique: self.unique,
-        }
-    }
-}
-
 impl TableCatalogRow {
     /// Serializes this catalog row without cloning its name.
     pub fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
@@ -325,11 +188,11 @@ impl TableCatalogRow {
             ValueRef::String(&self.name),
             ValueRef::UnsignedInteger(self.root_page_id),
         ];
-        TupleRef::new(&values).to_bytes()
+        encode_refs(&values)
     }
 
     /// Decodes a `sys_tables` storage tuple.
-    pub fn decode(tuple: &Tuple) -> Result<Self, CatalogError> {
+    pub fn decode(tuple: &[ValueRef<'_>]) -> Result<Self, CatalogError> {
         expect_field_count(tuple, 3)?;
         Ok(Self {
             table_id: expect_integer(tuple, 0)?,
@@ -349,11 +212,11 @@ impl IndexCatalogRow {
             ValueRef::UnsignedInteger(self.root_page_id),
             ValueRef::Boolean(self.unique),
         ];
-        TupleRef::new(&values).to_bytes()
+        encode_refs(&values)
     }
 
     /// Decodes a `sys_indexes` storage tuple.
-    pub fn decode(tuple: &Tuple) -> Result<Self, CatalogError> {
+    pub fn decode(tuple: &[ValueRef<'_>]) -> Result<Self, CatalogError> {
         expect_field_count(tuple, 5)?;
         Ok(Self {
             index_id: expect_integer(tuple, 0)?,
@@ -380,11 +243,11 @@ impl ColumnCatalogRow {
             optional_integer_ref(self.source_table_id),
             optional_unsigned_ref(self.source_column_ordinal),
         ];
-        TupleRef::new(&values).to_bytes()
+        encode_refs(&values)
     }
 
     /// Decodes a `sys_columns` storage tuple.
-    pub fn decode(tuple: &Tuple) -> Result<Self, CatalogError> {
+    pub fn decode(tuple: &[ValueRef<'_>]) -> Result<Self, CatalogError> {
         expect_field_count(tuple, 10)?;
         Ok(Self {
             column_id: expect_integer(tuple, 0)?,
@@ -401,52 +264,13 @@ impl ColumnCatalogRow {
     }
 }
 
-impl SystemTableSchema<'_> {
-    pub(crate) fn catalog_row(&self) -> SystemTableCatalogRow<'_> {
-        SystemTableCatalogRow {
-            table_id: self.table_id,
-            name: self.name,
-            root_page_id: self.root_page_id,
-        }
-    }
-}
-
-impl SystemTableCatalogRow<'_> {
-    pub(crate) fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
-        let values = [
-            ValueRef::Integer(self.table_id),
-            ValueRef::String(self.name),
-            ValueRef::UnsignedInteger(self.root_page_id),
-        ];
-        TupleRef::new(&values).to_bytes()
-    }
-}
-
-impl SystemColumnCatalogRow<'_> {
-    pub(crate) fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
-        let values = [
-            ValueRef::Integer(self.column_id),
-            ValueRef::Integer(self.object_kind.catalog_tag()),
-            ValueRef::Integer(self.object_id),
-            ValueRef::UnsignedInteger(self.ordinal),
-            ValueRef::String(self.name),
-            ValueRef::Integer(self.data_type.catalog_tag()),
-            ValueRef::Boolean(self.nullable),
-            ValueRef::Boolean(self.primary_key),
-            optional_integer_ref(self.source_table_id),
-            optional_unsigned_ref(self.source_column_ordinal),
-        ];
-        TupleRef::new(&values).to_bytes()
-    }
-}
-
-static SYS_TABLES_COLUMNS: &[SystemColumnSchema<'static>] = &[
+static SYS_TABLES_COLUMNS: &[SystemColumnSchema] = &[
     column("table_id", DataType::Integer, false, true),
     column("name", DataType::Text, false, false),
     column("root_page_id", DataType::UnsignedInteger, false, false),
 ];
 
-static SYS_INDEXES_COLUMNS: &[SystemColumnSchema<'static>] = &[
+static SYS_INDEXES_COLUMNS: &[SystemColumnSchema] = &[
     column("index_id", DataType::Integer, false, true),
     column("name", DataType::Text, false, false),
     column("table_id", DataType::Integer, false, false),
@@ -454,7 +278,7 @@ static SYS_INDEXES_COLUMNS: &[SystemColumnSchema<'static>] = &[
     column("unique", DataType::Boolean, false, false),
 ];
 
-static SYS_COLUMNS_COLUMNS: &[SystemColumnSchema<'static>] = &[
+static SYS_COLUMNS_COLUMNS: &[SystemColumnSchema] = &[
     column("column_id", DataType::Integer, false, true),
     column("object_kind", DataType::Integer, false, false),
     column("object_id", DataType::Integer, false, false),
@@ -468,29 +292,29 @@ static SYS_COLUMNS_COLUMNS: &[SystemColumnSchema<'static>] = &[
 ];
 
 /// Fixed schemas of all built-in system catalog tables.
-pub static SYSTEM_TABLE_SCHEMAS: &[SystemTableSchema<'static>] = &[
+pub static SYSTEM_TABLE_SCHEMAS: &[SystemTableSchema] = &[
     SystemTableSchema {
         table_id: SYS_TABLES_TABLE_ID,
         name: SYS_TABLES_NAME,
         root_page_id: SYS_TABLES_ROOT_PAGE_ID,
-        row: SystemTupleSchema { columns: SYS_TABLES_COLUMNS },
+        columns: SYS_TABLES_COLUMNS,
     },
     SystemTableSchema {
         table_id: SYS_INDEXES_TABLE_ID,
         name: SYS_INDEXES_NAME,
         root_page_id: SYS_INDEXES_ROOT_PAGE_ID,
-        row: SystemTupleSchema { columns: SYS_INDEXES_COLUMNS },
+        columns: SYS_INDEXES_COLUMNS,
     },
     SystemTableSchema {
         table_id: SYS_COLUMNS_TABLE_ID,
         name: SYS_COLUMNS_NAME,
         root_page_id: SYS_COLUMNS_ROOT_PAGE_ID,
-        row: SystemTupleSchema { columns: SYS_COLUMNS_COLUMNS },
+        columns: SYS_COLUMNS_COLUMNS,
     },
 ];
 
 /// Returns the fixed schemas of all built-in system catalog tables.
-pub fn system_table_schemas() -> &'static [SystemTableSchema<'static>] {
+pub fn system_table_schemas() -> &'static [SystemTableSchema] {
     SYSTEM_TABLE_SCHEMAS
 }
 
@@ -498,36 +322,12 @@ pub fn is_system_table(table_id: CatalogId) -> bool {
     system_table_schemas().iter().any(|schema| schema.table_id == table_id)
 }
 
-/// Returns the fixed `sys_columns` rows that describe the system catalog tables.
-pub fn system_column_rows() -> Vec<SystemColumnCatalogRow<'static>> {
-    let mut column_id = 1;
-    let mut rows = Vec::new();
-    for schema in system_table_schemas() {
-        for (ordinal, column) in schema.row.columns.iter().enumerate() {
-            rows.push(SystemColumnCatalogRow {
-                column_id,
-                object_kind: CatalogObjectKind::Table,
-                object_id: schema.table_id,
-                ordinal: ordinal as u64,
-                name: column.name,
-                data_type: column.data_type,
-                nullable: column.nullable,
-                primary_key: column.primary_key,
-                source_table_id: None,
-                source_column_ordinal: None,
-            });
-            column_id += 1;
-        }
-    }
-    rows
-}
-
 const fn column(
     name: &'static str,
     data_type: DataType,
     nullable: bool,
     primary_key: bool,
-) -> SystemColumnSchema<'static> {
+) -> SystemColumnSchema {
     SystemColumnSchema { name, data_type, nullable, primary_key }
 }
 
@@ -539,7 +339,7 @@ fn optional_integer_ref(value: Option<i32>) -> ValueRef<'static> {
     value.map(ValueRef::Integer).unwrap_or(ValueRef::Null)
 }
 
-fn expect_field_count(tuple: &Tuple, expected: usize) -> Result<(), CatalogError> {
+fn expect_field_count(tuple: &[ValueRef<'_>], expected: usize) -> Result<(), CatalogError> {
     let actual = tuple.len();
     if actual == expected {
         Ok(())
@@ -548,53 +348,59 @@ fn expect_field_count(tuple: &Tuple, expected: usize) -> Result<(), CatalogError
     }
 }
 
-fn expect_value(tuple: &Tuple, index: usize) -> Result<&Value, CatalogError> {
+fn expect_value<'a>(tuple: &[ValueRef<'a>], index: usize) -> Result<ValueRef<'a>, CatalogError> {
     tuple
-        .values()
         .get(index)
+        .copied()
         .ok_or(CatalogError::InvalidFieldCount { expected: index + 1, actual: tuple.len() })
 }
 
-fn expect_string(tuple: &Tuple, index: usize) -> Result<&str, CatalogError> {
+fn expect_string<'a>(tuple: &[ValueRef<'a>], index: usize) -> Result<&'a str, CatalogError> {
     match expect_value(tuple, index)? {
-        Value::String(value) => Ok(value),
+        ValueRef::String(value) => Ok(value),
         _ => Err(CatalogError::InvalidFieldType { index, expected: "text" }),
     }
 }
 
-fn expect_bool(tuple: &Tuple, index: usize) -> Result<bool, CatalogError> {
+fn expect_bool(tuple: &[ValueRef<'_>], index: usize) -> Result<bool, CatalogError> {
     match expect_value(tuple, index)? {
-        Value::Boolean(value) => Ok(*value),
+        ValueRef::Boolean(value) => Ok(value),
         _ => Err(CatalogError::InvalidFieldType { index, expected: "boolean" }),
     }
 }
 
-fn expect_integer(tuple: &Tuple, index: usize) -> Result<i32, CatalogError> {
+fn expect_integer(tuple: &[ValueRef<'_>], index: usize) -> Result<i32, CatalogError> {
     match expect_value(tuple, index)? {
-        Value::Integer(value) => Ok(*value),
+        ValueRef::Integer(value) => Ok(value),
         _ => Err(CatalogError::InvalidFieldType { index, expected: "integer" }),
     }
 }
 
-fn expect_unsigned(tuple: &Tuple, index: usize) -> Result<u64, CatalogError> {
+fn expect_unsigned(tuple: &[ValueRef<'_>], index: usize) -> Result<u64, CatalogError> {
     match expect_value(tuple, index)? {
-        Value::UnsignedInteger(value) => Ok(*value),
+        ValueRef::UnsignedInteger(value) => Ok(value),
         _ => Err(CatalogError::InvalidFieldType { index, expected: "unsigned integer" }),
     }
 }
 
-fn expect_optional_integer(tuple: &Tuple, index: usize) -> Result<Option<i32>, CatalogError> {
+fn expect_optional_integer(
+    tuple: &[ValueRef<'_>],
+    index: usize,
+) -> Result<Option<i32>, CatalogError> {
     match expect_value(tuple, index)? {
-        Value::Null => Ok(None),
-        Value::Integer(value) => Ok(Some(*value)),
+        ValueRef::Null => Ok(None),
+        ValueRef::Integer(value) => Ok(Some(value)),
         _ => Err(CatalogError::InvalidFieldType { index, expected: "nullable integer" }),
     }
 }
 
-fn expect_optional_unsigned(tuple: &Tuple, index: usize) -> Result<Option<u64>, CatalogError> {
+fn expect_optional_unsigned(
+    tuple: &[ValueRef<'_>],
+    index: usize,
+) -> Result<Option<u64>, CatalogError> {
     match expect_value(tuple, index)? {
-        Value::Null => Ok(None),
-        Value::UnsignedInteger(value) => Ok(Some(*value)),
+        ValueRef::Null => Ok(None),
+        ValueRef::UnsignedInteger(value) => Ok(Some(value)),
         _ => Err(CatalogError::InvalidFieldType { index, expected: "nullable unsigned integer" }),
     }
 }

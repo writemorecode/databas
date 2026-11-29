@@ -10,11 +10,7 @@
 //! table layout before handing the write to storage.
 
 use crate::planner::{NodeId, PhysicalPlan, PhysicalPlanNode, RelationId};
-use crate::relational::access::RelationalAccess;
-use crate::relational::error::StorageError;
-use crate::relational::{OwnedTableRecord, ScanDirection, Tuple, Value};
-#[cfg(test)]
-use crate::relational::{StorageResult, TupleRef, ValueRef};
+use crate::relational::{RelationalError, Row, ScanDirection, Statement, TableKey, Value};
 use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::select::Ordering;
 
@@ -28,14 +24,14 @@ use expression::{
 
 /// Errors that can occur while executing a physical query plan.
 ///
-/// Executor errors cover storage failures, invalid encoded tuple data, row
-/// shape mismatches, expression type errors, arithmetic failures, and operator
+/// Executor errors cover relational failures, row shape mismatches,
+/// expression type errors, arithmetic failures, and operator
 /// shapes that the current execution engine cannot run yet.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutorError {
-    /// A lower-level storage or catalog operation failed.
+    /// A relational operation failed.
     #[error("storage error: {0}")]
-    Storage(#[from] StorageError),
+    Storage(#[from] RelationalError),
     /// Encoded tuple bytes could not be parsed into typed values.
     #[error("invalid tuple bytes: {0}")]
     InvalidTuple(#[source] std::io::Error),
@@ -147,13 +143,9 @@ pub type ExecutorResult<T> = Result<T, ExecutorError>;
 #[derive(Debug, Clone)]
 pub struct RowLocator {
     relation: RelationId,
-    record: OwnedTableRecord,
-}
-
-impl RowLocator {
-    fn record(&self) -> &OwnedTableRecord {
-        &self.record
-    }
+    key: TableKey,
+    // Keep the source values only if a projection replaces the row slots.
+    source_values: Option<Vec<Value>>,
 }
 
 /// Row produced by the query executor.
@@ -173,11 +165,9 @@ impl ExecutorRow {
         Self { values, locators: Vec::new() }
     }
 
-    fn from_table_record(relation: RelationId, record: OwnedTableRecord) -> ExecutorResult<Self> {
-        let values =
-            Tuple::from_bytes(&record.record).map_err(ExecutorError::InvalidTuple)?.into_values();
-        let locator = RowLocator { relation, record };
-        Ok(Self { values, locators: vec![locator] })
+    fn from_table_row(relation: RelationId, row: Row) -> Self {
+        let locator = RowLocator { relation, key: row.key, source_values: None };
+        Self { values: row.values, locators: vec![locator] }
     }
 
     /// Returns this row's values in physical slot order.
@@ -190,16 +180,16 @@ impl ExecutorRow {
         self.locators.iter().find(|locator| locator.relation == relation)
     }
 
-    fn into_with_values(self, values: Vec<Value>) -> Self {
-        Self { values, locators: self.locators }
-    }
-
-    /// Executes `f` with this row encoded in the storage tuple format.
-    #[cfg(test)]
-    fn with_record<R>(&self, f: impl FnOnce(&[u8]) -> R) -> StorageResult<R> {
-        let values = self.values.iter().map(ValueRef::from).collect::<Vec<_>>();
-        let record = TupleRef::new(&values).to_bytes()?;
-        Ok(f(&record))
+    fn into_with_values(mut self, values: Vec<Value>) -> Self {
+        // Before projection, a scan row has one source relation and its slots
+        // are the source slots. Subsequent projections preserve that snapshot.
+        let source = std::mem::replace(&mut self.values, values);
+        if let [locator] = self.locators.as_mut_slice()
+            && locator.source_values.is_none()
+        {
+            locator.source_values = Some(source);
+        }
+        self
     }
 }
 
@@ -288,21 +278,15 @@ impl std::fmt::Display for ExecutionOutput {
 
 /// Executes physical query plans through a relational gateway.
 ///
-/// The executor owns no transaction state; the caller supplies an access handle
-/// with the transaction and leases required by the plan.
-pub struct Executor<'txn, R>
-where
-    R: RelationalAccess,
-{
-    transaction: &'txn R,
+/// The executor owns no transaction state; the caller supplies a statement
+/// with the table access required by the plan.
+pub struct Executor<'stmt, 'db> {
+    transaction: &'stmt mut Statement<'db>,
 }
 
-impl<'txn, R> Executor<'txn, R>
-where
-    R: RelationalAccess,
-{
-    /// Creates an executor scoped to an active transaction.
-    pub fn in_transaction(transaction: &'txn R) -> Self {
+impl<'stmt, 'db> Executor<'stmt, 'db> {
+    /// Creates an executor scoped to one relational statement.
+    pub fn in_transaction(transaction: &'stmt mut Statement<'db>) -> Self {
         Self { transaction }
     }
 
@@ -368,42 +352,36 @@ where
         nodes: &mut [Option<PhysicalPlanNode>],
         node: PhysicalPlanNode,
         operator: &'static str,
-    ) -> ExecutorResult<RowStream<'txn>> {
+    ) -> ExecutorResult<RowStream<'_>> {
         match node {
             PhysicalPlanNode::Values { rows } => Ok(Box::new(execute_values(rows))),
             PhysicalPlanNode::OneRow => Ok(Box::new(std::iter::once_with(|| Ok(empty_record())))),
             PhysicalPlanNode::Empty => Ok(Box::new(std::iter::empty())),
             PhysicalPlanNode::FullTableScan { relation, table } => {
-                let rows = self.transaction.scan_table(&table)?.map(move |record| {
-                    let record = record.map_err(ExecutorError::from)?;
-                    ExecutorRow::from_table_record(relation, record)
-                });
+                let rows = self
+                    .transaction
+                    .table_scan(&table, Default::default(), ScanDirection::Forward)?
+                    .map(move |row| Ok(ExecutorRow::from_table_row(relation, row?)));
                 Ok(Box::new(rows))
             }
             PhysicalPlanNode::PrimaryKeyRangeScan { relation, table, range, direction } => {
                 let rows = self
                     .transaction
-                    .scan_table_range_in_direction(&table, range, scan_direction(&direction))?
-                    .map(move |record| {
-                        let record = record.map_err(ExecutorError::from)?;
-                        ExecutorRow::from_table_record(relation, record)
-                    });
+                    .table_scan(&table, range, scan_direction(&direction))?
+                    .map(move |row| Ok(ExecutorRow::from_table_row(relation, row?)));
                 Ok(Box::new(rows))
             }
             PhysicalPlanNode::SecondaryIndexScan { scan } => {
                 let relation = scan.relation;
                 let rows = self
                     .transaction
-                    .scan_index_in_direction(
+                    .index_scan(
                         &scan.table,
                         &scan.index,
-                        scan.value_range,
+                        &scan.value_range,
                         scan_direction(&scan.direction),
                     )?
-                    .map(move |record| {
-                        let record = record.map_err(ExecutorError::from)?;
-                        ExecutorRow::from_table_record(relation, record)
-                    });
+                    .map(move |row| Ok(ExecutorRow::from_table_row(relation, row?)));
                 Ok(Box::new(rows))
             }
             PhysicalPlanNode::Filter { input, predicate } => {

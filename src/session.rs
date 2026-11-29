@@ -6,16 +6,12 @@
 //! shared table locks; mutations acquire or upgrade to exclusive locks before
 //! execution. All locks remain transaction-owned until commit or rollback.
 
-use std::collections::BTreeMap;
-
 use thiserror::Error;
 
 use crate::error::DatabaseError;
 use crate::executor::{ExecutionOutput, Executor};
-use crate::planner::{PhysicalPlan, PhysicalPlanNode, Planner};
-use crate::relational::error::StorageError;
-use crate::relational::{ActiveTransaction, StatementTransactionMode};
-use crate::relational::{Database, LockMode, TableId};
+use crate::planner::Planner;
+use crate::relational::{ActiveTransaction, Database, RelationalError, StatementTransactionMode};
 use crate::sql_parser::error::{SQLError, SQLErrorKind};
 use crate::sql_parser::parser::stmt::Statement;
 use crate::sql_parser::parser::{Command, Parser, SqlItem};
@@ -53,7 +49,7 @@ impl<'db> Session<'db> {
     ///
     /// Returns a storage error if rollback cannot complete. Server callers
     /// must treat a failed cleanup as fatal rather than reuse the database.
-    pub fn close(mut self) -> Result<(), StorageError> {
+    pub fn close(mut self) -> Result<(), RelationalError> {
         if let Some(transaction) = self.active_txn.take() {
             transaction.close()?;
         }
@@ -106,20 +102,20 @@ impl<'db> Session<'db> {
         &mut self,
         statement: &Statement<'sql>,
     ) -> Result<ExecutionOutput, DatabaseError<'sql>> {
-        let transaction_mode = statement_transaction_mode(statement);
         let plan = Planner::new(self.database).plan_physical_statement(statement)?;
-        let table_locks = plan_table_locks(&plan);
-
+        let transaction_mode = plan.transaction_mode();
+        let table_locks = plan.table_locks();
+        let execute = |access: &mut crate::relational::Statement<'_>| {
+            Executor::in_transaction(access).execute(plan).map_err(DatabaseError::from)
+        };
         if let Some(transaction) = self.active_txn.as_mut() {
-            let result = transaction.statement(transaction_mode, &table_locks, |access| {
-                Executor::in_transaction(access).execute(plan).map_err(DatabaseError::from)
-            });
+            let result = transaction.statement(transaction_mode, &table_locks, execute);
             if !transaction.is_active() {
                 self.active_txn = None;
             }
             result
         } else {
-            self.execute_implicit_transaction(plan, &table_locks, transaction_mode)
+            self.database.transact(transaction_mode, &table_locks, execute)
         }
     }
 
@@ -159,80 +155,12 @@ impl<'db> Session<'db> {
         result?;
         Ok(ExecutionOutput::CommandOk)
     }
-    fn execute_implicit_transaction<'sql>(
-        &self,
-        plan: PhysicalPlan,
-        table_locks: &[(TableId, LockMode)],
-        mode: StatementTransactionMode,
-    ) -> Result<ExecutionOutput, DatabaseError<'sql>> {
-        let mut transaction = self.database.begin(mode)?;
-        let result = transaction.statement(mode, table_locks, |access| {
-            Executor::in_transaction(access).execute(plan).map_err(DatabaseError::from)
-        });
-        match result {
-            Ok(output) => match transaction.commit() {
-                Ok(()) => Ok(output),
-                Err(error) => {
-                    transaction.close()?;
-                    Err(error.into())
-                }
-            },
-            Err(error) => {
-                transaction.close()?;
-                Err(error)
-            }
-        }
-    }
-}
-
-fn statement_transaction_mode(statement: &Statement<'_>) -> StatementTransactionMode {
-    match statement {
-        Statement::CreateTable(_)
-        | Statement::CreateIndex(_)
-        | Statement::DropTable { .. }
-        | Statement::DropIndex { .. } => StatementTransactionMode::Ddl,
-        _ => StatementTransactionMode::Ordinary,
-    }
-}
-
-/// Collects the strongest required mode per table in deterministic ID order.
-/// Mutation targets are locked exclusively before execution, even when their
-/// input is a read scan. Existing shared ownership is upgraded by the manager.
-fn plan_table_locks(plan: &PhysicalPlan) -> Vec<(TableId, LockMode)> {
-    // EXPLAIN formats its input without executing scans or mutations.
-    if matches!(plan.root(), PhysicalPlanNode::Explain { .. }) {
-        return Vec::new();
-    }
-    // DROP resolves its target under the database-wide DDL gate, which already
-    // excludes every other transaction and is held until commit or rollback.
-    let mut locks = BTreeMap::new();
-    for node in plan.iter() {
-        let (table, mode) = match node {
-            PhysicalPlanNode::CreateIndex { table, .. }
-            | PhysicalPlanNode::InsertValues { table, .. }
-            | PhysicalPlanNode::Update { table, .. }
-            | PhysicalPlanNode::Delete { table, .. } => (table, LockMode::Exclusive),
-            PhysicalPlanNode::FullTableScan { table, .. }
-            | PhysicalPlanNode::PrimaryKeyRangeScan { table, .. } => (table, LockMode::Shared),
-            PhysicalPlanNode::SecondaryIndexScan { scan } => (&scan.table, LockMode::Shared),
-            _ => continue,
-        };
-        locks
-            .entry(TableId::from(table.table_id))
-            .and_modify(|held| {
-                if mode == LockMode::Exclusive {
-                    *held = mode;
-                }
-            })
-            .or_insert(mode);
-    }
-    locks.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relational::access::CatalogRead;
+    use crate::relational::LockMode;
 
     #[test]
     fn plans_request_the_strongest_table_mode_and_explain_requests_none() {
@@ -247,7 +175,7 @@ mod tests {
             ("INSERT INTO users (id, value) VALUES (1, 1);", Some(LockMode::Exclusive)),
             ("UPDATE users SET value = 2 WHERE id == 1;", Some(LockMode::Exclusive)),
             ("DELETE FROM users WHERE id == 1;", Some(LockMode::Exclusive)),
-            ("CREATE INDEX idx_users_value ON users (value);", Some(LockMode::Exclusive)),
+            ("CREATE INDEX idx_users_value ON users (value);", None),
             ("SELECT 1;", None),
             ("EXPLAIN SELECT id FROM users;", None),
             ("EXPLAIN UPDATE users SET value = 2;", None),
@@ -257,7 +185,7 @@ mod tests {
             };
             let plan = Planner::new(&database).plan_physical_statement(&statement).unwrap();
             let expected = mode.map(|mode| (table_id, mode)).into_iter().collect::<Vec<_>>();
-            assert_eq!(plan_table_locks(&plan), expected, "{sql}");
+            assert_eq!(plan.table_locks(), expected, "{sql}");
         }
     }
 }

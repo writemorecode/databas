@@ -64,6 +64,8 @@ pub enum InvalidArgumentError {
     DdlRequired,
     #[error("key not found")]
     KeyNotFound,
+    #[error("catalog identifier space exhausted")]
+    CatalogIdsExhausted,
     #[error("table not found: {name}")]
     TableNotFound { name: String },
     #[error("index not found: {name}")]
@@ -93,16 +95,13 @@ pub enum TupleAllocationError {
     },
 }
 
-/// Compatibility names for callers of the original facade.
-pub type StorageError = RelationalError;
-pub type StorageResult<T> = RelationalResult<T>;
-
 impl RelationalError {
     /// Whether the database must be taken out of service after this failure.
     pub fn is_fatal(&self) -> bool {
         match self {
             Self::Storage(error) => error.is_fatal(),
             Self::Io(_) | Self::Corruption(_) | Self::Internal(_) => true,
+            Self::Lock(LockError::Poisoned | LockError::Invariant(_)) => true,
             _ => false,
         }
     }

@@ -84,6 +84,7 @@ version = "0.1.0"
 dependencies = [
  "databas-relational",
  "databas-sql-parser",
+ "tempfile",
  "thiserror",
 ]
 
