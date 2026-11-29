@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use crate::relational::access::CatalogRead;
-use crate::relational::error::{InvalidArgumentError, StorageError};
+use crate::planner::CatalogRead;
+use crate::relational::error::{InvalidArgumentError, RelationalError};
 use crate::relational::{ColumnSchema, DataType, TableSchema, TupleSchema, Value};
 use crate::sql_parser::NumberKind;
 use crate::sql_parser::parser::expr::{ColumnReference, Expression, Literal};
@@ -441,7 +441,7 @@ impl<'catalog> Binder<'catalog> {
 
     fn table_schema(&self, name: &str) -> PlannerResult<TableSchema> {
         self.catalog.table_schema_by_name(name).map_err(|error| match error {
-            StorageError::InvalidArgument(InvalidArgumentError::TableNotFound { name }) => {
+            RelationalError::InvalidArgument(InvalidArgumentError::TableNotFound { name }) => {
                 PlannerError::TableNotFound { name }
             }
             other => PlannerError::Storage(other),
@@ -641,9 +641,9 @@ mod tests {
     }
 
     impl CatalogRead for TestCatalog {
-        fn table_schema_by_name(&self, name: &str) -> Result<TableSchema, StorageError> {
+        fn table_schema_by_name(&self, name: &str) -> Result<TableSchema, RelationalError> {
             self.tables.iter().find(|table| table.name == name).cloned().ok_or_else(|| {
-                StorageError::InvalidArgument(InvalidArgumentError::TableNotFound {
+                RelationalError::InvalidArgument(InvalidArgumentError::TableNotFound {
                     name: name.to_owned(),
                 })
             })
@@ -652,7 +652,7 @@ mod tests {
         fn index_schemas_for_table(
             &self,
             _table: &TableSchema,
-        ) -> Result<Vec<IndexSchema>, StorageError> {
+        ) -> Result<Vec<IndexSchema>, RelationalError> {
             Ok(Vec::new())
         }
     }

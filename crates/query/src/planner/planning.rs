@@ -1,6 +1,6 @@
 //! Public orchestration of the binding and physical-planning phases.
 
-use crate::relational::access::CatalogRead;
+use crate::planner::CatalogRead;
 use crate::sql_parser::parser::stmt::Statement;
 
 use super::{

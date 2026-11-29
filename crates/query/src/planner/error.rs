@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::relational::error::StorageError;
+use crate::relational::error::RelationalError;
 
 pub type PlannerResult<T> = Result<T, PlannerError>;
 
@@ -75,7 +75,7 @@ pub enum PlannerError {
     InvalidInsertInput,
     /// Storage or catalog access failed while planning.
     #[error("storage error: {0}")]
-    Storage(#[from] StorageError),
+    Storage(#[from] RelationalError),
     /// Physical planning of joins have not yet been implemented.
     #[error("physical planning of joins not yet implemented")]
     UnsupportedJoin,

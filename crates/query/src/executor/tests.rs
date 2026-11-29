@@ -1,19 +1,7 @@
-use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeMap,
-};
-
 use super::*;
 use crate::planner::{ExecExpr, PhysicalPlan, PhysicalPlanNode, Planner};
-use crate::relational::access::{CatalogRead, RelationalAccess};
-use crate::relational::error::{ConstraintError, StorageError};
-use crate::relational::testing::{
-    encode_index_entry_key, index_key_from_record, table_key_from_values, validate_table_row,
-    validate_user_table_schema,
-};
 use crate::relational::{
-    CatalogId, DataType, IndexColumnSchema, IndexSchema, IndexValueRange, InvalidArgumentError,
-    StorageResult, TableKey, TableKeyRange, TableSchema, TupleSchema, Value,
+    ConstraintError, DataType, Database, RelationalError, StatementTransactionMode as Mode,
 };
 use crate::sql_parser::parser::Parser;
 use crate::sql_parser::parser::op::Op;
@@ -43,360 +31,46 @@ impl From<ExecutorError> for TestDatabaseError {
     }
 }
 
-#[derive(Clone)]
-struct MemoryTable {
-    schema: TableSchema,
-    rows: BTreeMap<TableKey, OwnedTableRecord>,
+struct TestDatabase {
+    db: Database,
+    _dir: tempfile::TempDir,
 }
 
-#[derive(Clone)]
-struct MemoryIndex {
-    schema: IndexSchema,
-    entries: BTreeMap<Vec<u8>, TableKey>,
-}
-
-#[derive(Clone)]
-struct MemoryState {
-    next_id: CatalogId,
-    tables: BTreeMap<CatalogId, MemoryTable>,
-    indexes: BTreeMap<CatalogId, MemoryIndex>,
-}
-
-impl Default for MemoryState {
-    fn default() -> Self {
-        Self { next_id: 4, tables: BTreeMap::new(), indexes: BTreeMap::new() }
+impl TestDatabase {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("test.db")).unwrap();
+        Self { db, _dir: dir }
     }
 }
 
-#[derive(Default)]
-struct MemoryStore {
-    state: RefCell<MemoryState>,
-    scans_opened: Cell<usize>,
-    rows_read: Cell<usize>,
-}
-
-fn missing_table(name: &str) -> StorageError {
-    StorageError::InvalidArgument(InvalidArgumentError::TableNotFound { name: name.to_owned() })
-}
-
-type MemoryScan<'a> = Box<dyn Iterator<Item = StorageResult<OwnedTableRecord>> + 'a>;
-
-impl MemoryStore {
-    fn scan(&self, records: Vec<OwnedTableRecord>) -> MemoryScan<'_> {
-        self.scans_opened.set(self.scans_opened.get() + 1);
-        Box::new(
-            records.into_iter().inspect(|_| self.rows_read.set(self.rows_read.get() + 1)).map(Ok),
-        )
-    }
-}
-
-fn entry_key(
-    table: &TableSchema,
-    index: &IndexSchema,
-    record: &OwnedTableRecord,
-) -> StorageResult<Vec<u8>> {
-    let key = index_key_from_record(table, index, record)?;
-    Ok(encode_index_entry_key(&key, record.table_key))
-}
-
-impl CatalogRead for MemoryStore {
-    fn table_schema_by_name(&self, name: &str) -> StorageResult<TableSchema> {
-        self.state
-            .borrow()
-            .tables
-            .values()
-            .find(|table| table.schema.name == name)
-            .map(|table| table.schema.clone())
-            .ok_or_else(|| missing_table(name))
-    }
-
-    fn index_schemas_for_table(&self, table: &TableSchema) -> StorageResult<Vec<IndexSchema>> {
-        Ok(self
-            .state
-            .borrow()
-            .indexes
-            .values()
-            .filter(|index| index.schema.table_id == table.table_id)
-            .map(|index| index.schema.clone())
-            .collect())
-    }
-}
-
-impl RelationalAccess for MemoryStore {
-    type TableScan<'txn> = MemoryScan<'txn>;
-    type IndexScan<'txn> = MemoryScan<'txn>;
-
-    fn drop_table(&self, name: &str) -> StorageResult<()> {
-        let table = self.table_schema_by_name(name)?;
-        let mut state = self.state.borrow_mut();
-        state.indexes.retain(|_, index| index.schema.table_id != table.table_id);
-        state.tables.remove(&table.table_id);
-        Ok(())
-    }
-
-    fn drop_index(&self, name: &str) -> StorageResult<()> {
-        let mut state = self.state.borrow_mut();
-        let id = state
-            .indexes
-            .iter()
-            .find(|(_, index)| index.schema.name == name)
-            .map(|(id, _)| *id)
-            .ok_or_else(|| {
-                StorageError::InvalidArgument(InvalidArgumentError::IndexNotFound {
-                    name: name.into(),
-                })
-            })?;
-        state.indexes.remove(&id);
-        Ok(())
-    }
-
-    fn create_table(&self, name: &str, row: TupleSchema) -> StorageResult<TableSchema> {
-        validate_user_table_schema(name, &row)?;
-        let mut state = self.state.borrow_mut();
-        if state.tables.values().any(|table| table.schema.name == name) {
-            return Err(StorageError::Constraint(ConstraintError::DuplicateTableName {
-                name: name.into(),
-            }));
-        }
-        let id = state.next_id;
-        state.next_id += 1;
-        let schema = TableSchema { table_id: id, name: name.into(), row };
-        state.tables.insert(id, MemoryTable { schema: schema.clone(), rows: BTreeMap::new() });
-        Ok(schema)
-    }
-
-    fn create_index(
-        &self,
-        name: &str,
-        table_name: &str,
-        columns: &[&str],
-    ) -> StorageResult<IndexSchema> {
-        if columns.is_empty() {
-            return Err(StorageError::InvalidArgument(InvalidArgumentError::EmptyIndexColumns));
-        }
-        let table = self.table_schema_by_name(table_name)?;
-        let mut state = self.state.borrow_mut();
-        if state.indexes.values().any(|index| index.schema.name == name) {
-            return Err(StorageError::Constraint(ConstraintError::DuplicateIndexName {
-                name: name.into(),
-            }));
-        }
-        let index_columns = columns
-            .iter()
-            .map(|name| {
-                table
-                    .row
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .find(|(_, column)| column.name == *name)
-                    .map(|(ordinal, column)| IndexColumnSchema {
-                        source_column_ordinal: ordinal,
-                        column: column.clone(),
-                    })
-                    .ok_or_else(|| {
-                        StorageError::InvalidArgument(InvalidArgumentError::ColumnNotFound {
-                            table: table.name.clone(),
-                            column: (*name).into(),
-                        })
-                    })
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
-        let id = state.next_id;
-        state.next_id += 1;
-        let schema = IndexSchema {
-            index_id: id,
-            name: name.into(),
-            table_id: table.table_id,
-
-            unique: false,
-            columns: index_columns,
-        };
-        let mut entries = BTreeMap::new();
-        for record in state
-            .tables
-            .get(&table.table_id)
-            .ok_or_else(|| missing_table(table_name))?
-            .rows
-            .values()
-        {
-            entries.insert(entry_key(&table, &schema, record)?, record.table_key);
-        }
-        state.indexes.insert(id, MemoryIndex { schema: schema.clone(), entries });
-        Ok(schema)
-    }
-
-    fn scan_table(&self, table: &TableSchema) -> StorageResult<Self::TableScan<'_>> {
-        self.scan_table_range(table, TableKeyRange::unbounded())
-    }
-
-    fn scan_table_range_in_direction(
-        &self,
-        table: &TableSchema,
-        range: TableKeyRange,
-        direction: crate::relational::ScanDirection,
-    ) -> StorageResult<Self::TableScan<'_>> {
-        let state = self.state.borrow();
-        let mut records: Vec<_> = state
-            .tables
-            .get(&table.table_id)
-            .ok_or_else(|| missing_table(&table.name))?
-            .rows
-            .iter()
-            .filter(|(key, _)| range.contains(**key))
-            .map(|(_, record)| record.clone())
-            .collect();
-        if direction == crate::relational::ScanDirection::Reverse {
-            records.reverse();
-        }
-        Ok(self.scan(records))
-    }
-
-    fn scan_index_in_direction(
-        &self,
-        table: &TableSchema,
-        index: &IndexSchema,
-        range: IndexValueRange,
-        direction: crate::relational::ScanDirection,
-    ) -> StorageResult<Self::IndexScan<'_>> {
-        let range = crate::relational::testing::encode_range(&range)?;
-        let state = self.state.borrow();
-        let index = state.indexes.get(&index.index_id).ok_or_else(|| {
-            StorageError::InvalidArgument(InvalidArgumentError::IndexNotFound {
-                name: index.name.clone(),
-            })
-        })?;
-        let table_data =
-            state.tables.get(&table.table_id).ok_or_else(|| missing_table(&table.name))?;
-        let mut records: Vec<_> = index
-            .entries
-            .iter()
-            .filter(|(key, _)| crate::relational::testing::contains(&range, key))
-            .map(|(_, key)| {
-                table_data
-                    .rows
-                    .get(key)
-                    .cloned()
-                    .ok_or(StorageError::InvalidArgument(InvalidArgumentError::KeyNotFound))
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
-        if direction == crate::relational::ScanDirection::Reverse {
-            records.reverse();
-        }
-        Ok(self.scan(records))
-    }
-
-    fn insert_table_row(
-        &self,
-        table: &TableSchema,
-        values: Vec<Value>,
-    ) -> StorageResult<OwnedTableRecord> {
-        validate_table_row(table, &values)?;
-        let table_key = table_key_from_values(table, &values)?;
-        let record = OwnedTableRecord {
-            table_key,
-            record: Tuple::new(values).to_bytes()?.into_boxed_slice(),
-        };
-        let mut state = self.state.borrow_mut();
-        let rows = &mut state
-            .tables
-            .get_mut(&table.table_id)
-            .ok_or_else(|| missing_table(&table.name))?
-            .rows;
-        if rows.contains_key(&table_key) {
-            return Err(StorageError::Constraint(ConstraintError::DuplicateKey));
-        }
-        rows.insert(table_key, record.clone());
-        for index in
-            state.indexes.values_mut().filter(|index| index.schema.table_id == table.table_id)
-        {
-            index.entries.insert(entry_key(table, &index.schema, &record)?, table_key);
-        }
-        Ok(record)
-    }
-
-    fn update_table_row(
-        &self,
-        table: &TableSchema,
-        old: &OwnedTableRecord,
-        values: Vec<Value>,
-    ) -> StorageResult<OwnedTableRecord> {
-        validate_table_row(table, &values)?;
-        if table_key_from_values(table, &values)? != old.table_key {
-            return Err(StorageError::InvalidArgument(InvalidArgumentError::PrimaryKeyUpdate {
-                table: table.name.clone(),
-                column: table.row.columns[0].name.clone(),
-            }));
-        }
-        let updated = OwnedTableRecord {
-            table_key: old.table_key,
-            record: Tuple::new(values).to_bytes()?.into_boxed_slice(),
-        };
-        let mut state = self.state.borrow_mut();
-        state
-            .tables
-            .get_mut(&table.table_id)
-            .ok_or_else(|| missing_table(&table.name))?
-            .rows
-            .insert(old.table_key, updated.clone());
-        for index in
-            state.indexes.values_mut().filter(|index| index.schema.table_id == table.table_id)
-        {
-            index.entries.remove(&entry_key(table, &index.schema, old)?);
-            index.entries.insert(entry_key(table, &index.schema, &updated)?, old.table_key);
-        }
-        Ok(updated)
-    }
-
-    fn delete_table_row(
-        &self,
-        table: &TableSchema,
-        record: &OwnedTableRecord,
-    ) -> StorageResult<()> {
-        let mut state = self.state.borrow_mut();
-        state
-            .tables
-            .get_mut(&table.table_id)
-            .ok_or_else(|| missing_table(&table.name))?
-            .rows
-            .remove(&record.table_key);
-        for index in
-            state.indexes.values_mut().filter(|index| index.schema.table_id == table.table_id)
-        {
-            index.entries.remove(&entry_key(table, &index.schema, record)?);
-        }
-        Ok(())
-    }
-}
-
-fn execute(database: &MemoryStore, sql: &str) -> Result<ExecutionOutput, TestDatabaseError> {
+fn execute(database: &TestDatabase, sql: &str) -> Result<ExecutionOutput, TestDatabaseError> {
     let statement = Parser::new(sql).stmt()?;
-    let plan = Planner::with_schema(database).plan_physical_statement(&statement)?;
-    let before = database.state.borrow().clone();
-    match Executor::in_transaction(database).execute(plan) {
-        Ok(output) => Ok(output),
-        Err(error) => {
-            *database.state.borrow_mut() = before;
-            Err(error.into())
-        }
-    }
+    let plan = Planner::new(&database.db).plan_physical_statement(&statement)?;
+    Ok(execute_plan(database, plan)?)
+}
+
+fn execute_plan(database: &TestDatabase, plan: PhysicalPlan) -> ExecutorResult<ExecutionOutput> {
+    database.db.transact(plan.transaction_mode(), &plan.table_locks(), |statement| {
+        Executor::in_transaction(statement).execute(plan)
+    })
 }
 
 fn row_values(row: &ExecutorRow) -> Vec<Value> {
-    row.with_record(|bytes| Tuple::from_bytes(bytes).unwrap().into_values()).unwrap()
+    row.values().to_vec()
 }
 
 fn try_rows(output: ExecutionOutput) -> ExecutorResult<Vec<Vec<Value>>> {
-    output.into_rows("TEST")?.map(|row| row.map(|row| row_values(&row))).collect()
+    output.into_rows("TEST")?.map(|row| row.map(|row| row.values)).collect()
 }
 
-fn query(database: &MemoryStore, sql: &str) -> Vec<Vec<Value>> {
+fn query(database: &TestDatabase, sql: &str) -> Vec<Vec<Value>> {
     try_rows(execute(database, sql).unwrap()).unwrap()
 }
 
 #[test]
 fn values_evaluates_each_literal_row() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     let plan = PhysicalPlan::new(PhysicalPlanNode::Values {
         rows: vec![
             vec![ExecExpr::Literal(Value::Integer(10))],
@@ -404,8 +78,7 @@ fn values_evaluates_each_literal_row() {
         ],
     });
 
-    let rows = Executor::in_transaction(&database)
-        .execute(plan)
+    let rows = execute_plan(&database, plan)
         .unwrap()
         .into_rows("TEST")
         .unwrap()
@@ -420,7 +93,7 @@ fn values_evaluates_each_literal_row() {
 
 #[test]
 fn select_without_from_evaluates_arithmetic() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
 
     assert_eq!(
         query(&database, "SELECT 7 + 5, 7 - 5, 7 * 5, 10 / 5, -5, 1.5 + 0.5;"),
@@ -437,7 +110,7 @@ fn select_without_from_evaluates_arithmetic() {
 
 #[test]
 fn select_without_from_evaluates_boolean_expressions() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
 
     assert_eq!(
         query(
@@ -451,7 +124,7 @@ fn select_without_from_evaluates_boolean_expressions() {
 
 #[test]
 fn boolean_expressions_short_circuit() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
 
     assert_eq!(
         query(&database, "SELECT FALSE AND 1 / 0 == 0, TRUE OR 1 / 0 == 0;"),
@@ -461,7 +134,7 @@ fn boolean_expressions_short_circuit() {
 
 #[test]
 fn invalid_expressions_return_precise_errors() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
 
     assert!(matches!(
         try_rows(execute(&database, "SELECT 1 / 0;").unwrap()),
@@ -487,7 +160,7 @@ fn invalid_expressions_return_precise_errors() {
 
 #[test]
 fn folded_and_row_expressions_agree_on_results_and_errors() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY, n INT, x FLOAT, z FLOAT);")
         .unwrap();
     execute(&database, "INSERT INTO numbers (id, n, x, z) VALUES (1, 2147483647, 1.5, 0.0);")
@@ -514,7 +187,7 @@ fn folded_and_row_expressions_agree_on_results_and_errors() {
 
 #[test]
 fn select_scans_filters_and_projects_rows() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score INT);").unwrap();
     execute(
         &database,
@@ -531,7 +204,7 @@ fn select_scans_filters_and_projects_rows() {
 
 #[test]
 fn select_supports_table_aliases_in_projection_and_filter() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score INT);").unwrap();
     execute(
         &database,
@@ -551,7 +224,7 @@ fn select_supports_table_aliases_in_projection_and_filter() {
 
 #[test]
 fn filter_rejects_non_boolean_predicates() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY);").unwrap();
     execute(&database, "INSERT INTO users (id) VALUES (1);").unwrap();
 
@@ -563,7 +236,7 @@ fn filter_rejects_non_boolean_predicates() {
 
 #[test]
 fn primary_and_secondary_index_scans_return_matching_rows() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score INT);").unwrap();
     execute(
         &database,
@@ -590,7 +263,7 @@ fn primary_and_secondary_index_scans_return_matching_rows() {
 
 #[test]
 fn secondary_index_respects_where_short_circuit_order() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY, score INT);").unwrap();
     execute(&database, "INSERT INTO numbers (id, score) VALUES (1, 8), (2, 7);").unwrap();
 
@@ -614,14 +287,12 @@ fn secondary_index_respects_where_short_circuit_order() {
             Err(ExecutorError::DivisionByZero)
         ));
     }
-    database.rows_read.set(0);
     assert_eq!(query(&database, guarded), [vec![Value::Integer(2)]]);
-    assert_eq!(database.rows_read.get(), 1);
 }
 
 #[test]
 fn secondary_indexes_preserve_errors_from_nullable_comparisons() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(
         &database,
         "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NULLABLE, score INT NULLABLE, amount FLOAT NULLABLE);",
@@ -654,7 +325,7 @@ fn secondary_indexes_preserve_errors_from_nullable_comparisons() {
 
 #[test]
 fn limit_and_offset_select_the_requested_window() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY);").unwrap();
     execute(&database, "INSERT INTO numbers (id) VALUES (1), (2), (3), (4);").unwrap();
 
@@ -668,7 +339,7 @@ fn limit_and_offset_select_the_requested_window() {
 
 #[test]
 fn ordered_limit_only_reads_the_rows_needed_after_filtering_and_offset() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY, score INT);").unwrap();
     execute(
         &database,
@@ -679,34 +350,37 @@ fn ordered_limit_only_reads_the_rows_needed_after_filtering_and_offset() {
     assert_eq!(
         query(
             &database,
-            "SELECT id FROM numbers WHERE score == 2 ORDER BY id DESC LIMIT 1 OFFSET 2;"
+            "SELECT id FROM numbers WHERE score == 2 OR 10 / (id - 1) < 0 \
+             ORDER BY id DESC LIMIT 1 OFFSET 2;"
         ),
         vec![vec![Value::Integer(2)]]
     );
-    assert_eq!(database.scans_opened.get(), 1);
-    assert_eq!(database.rows_read.get(), 4);
 }
 
 #[test]
 fn limit_zero_never_opens_its_input_scan() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY);").unwrap();
     let statement = Parser::new("SELECT id FROM numbers;").stmt().unwrap();
-    let plan = Planner::with_schema(&database).plan_physical_statement(&statement).unwrap();
+    let plan = Planner::new(&database.db).plan_physical_statement(&statement).unwrap();
     let (mut nodes, input, schema) = plan.into_parts();
     let root = NodeId::new(nodes.len());
     nodes.push(PhysicalPlanNode::Limit { input, limit: 0 });
 
-    let output = Executor::in_transaction(&database)
-        .execute(PhysicalPlan::from_parts(nodes, root, schema))
+    // The callback has no table lock. Opening the input would fail authorization.
+    let output = database
+        .db
+        .transact(Mode::Ordinary, &[], |statement| {
+            Executor::in_transaction(statement)
+                .execute(PhysicalPlan::from_parts(nodes, root, schema))
+        })
         .unwrap();
     assert!(try_rows(output).unwrap().is_empty());
-    assert_eq!(database.scans_opened.get(), 0);
 }
 
 #[test]
 fn offset_reports_errors_from_the_rows_it_consumes() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY);").unwrap();
     execute(&database, "INSERT INTO numbers (id) VALUES (1), (2), (3);").unwrap();
 
@@ -716,12 +390,11 @@ fn offset_reports_errors_from_the_rows_it_consumes() {
         ),
         Err(ExecutorError::DivisionByZero)
     ));
-    assert_eq!(database.rows_read.get(), 3);
 }
 
 #[test]
 fn fallback_sort_orders_an_unprojected_nullable_text_key_and_keeps_duplicates() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NULLABLE, score INT);")
         .unwrap();
     execute(
@@ -743,7 +416,7 @@ fn fallback_sort_orders_an_unprojected_nullable_text_key_and_keeps_duplicates() 
 
 #[test]
 fn order_by_compares_unprojected_terms_lexicographically_before_pagination() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(
         &database,
         "CREATE TABLE items (id INT PRIMARY KEY, category INT, label TEXT NULLABLE);",
@@ -767,7 +440,7 @@ fn order_by_compares_unprojected_terms_lexicographically_before_pagination() {
 
 #[test]
 fn fallback_sort_surfaces_an_input_failure_before_returning_a_window() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE numbers (id INT PRIMARY KEY, score INT);").unwrap();
     execute(&database, "INSERT INTO numbers (id, score) VALUES (1, 10), (2, 20), (3, 30);")
         .unwrap();
@@ -779,12 +452,11 @@ fn fallback_sort_surfaces_an_input_failure_before_returning_a_window() {
         ),
         Err(TestDatabaseError::Executor(ExecutorError::DivisionByZero))
     ));
-    assert_eq!(database.rows_read.get(), 3);
 }
 
 #[test]
 fn insert_maps_columns_to_the_table_schema() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score INT NULLABLE);")
         .unwrap();
 
@@ -800,18 +472,18 @@ fn insert_maps_columns_to_the_table_schema() {
 
 #[test]
 fn insert_enforces_nullability_and_column_types() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
 
     assert!(matches!(
         execute(&database, "INSERT INTO users (id) VALUES (1);"),
-        Err(TestDatabaseError::Executor(ExecutorError::Storage(StorageError::Constraint(
+        Err(TestDatabaseError::Executor(ExecutorError::Storage(RelationalError::Constraint(
             ConstraintError::NullValue { column }
         )))) if column == "name"
     ));
     assert!(matches!(
         execute(&database, "INSERT INTO users (id, name) VALUES ('two', 'Grace');"),
-        Err(TestDatabaseError::Executor(ExecutorError::Storage(StorageError::Constraint(
+        Err(TestDatabaseError::Executor(ExecutorError::Storage(RelationalError::Constraint(
             ConstraintError::ColumnTypeMismatch {
                 column,
                 expected: DataType::Integer,
@@ -824,7 +496,7 @@ fn insert_enforces_nullability_and_column_types() {
 
 #[test]
 fn failed_multi_row_insert_is_atomic() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
 
     assert!(
@@ -835,7 +507,7 @@ fn failed_multi_row_insert_is_atomic() {
 
 #[test]
 fn update_evaluates_assignments_and_refreshes_indexes() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, score INT);").unwrap();
     execute(&database, "CREATE INDEX users_name ON users (name);").unwrap();
     execute(
@@ -861,7 +533,7 @@ fn update_evaluates_assignments_and_refreshes_indexes() {
 
 #[test]
 fn failed_multi_row_update_is_atomic() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, score INT);").unwrap();
     execute(&database, "INSERT INTO users (id, score) VALUES (1, 10), (2, 20);").unwrap();
 
@@ -877,7 +549,7 @@ fn failed_multi_row_update_is_atomic() {
 
 #[test]
 fn delete_removes_matching_rows_and_index_entries() {
-    let database = MemoryStore::default();
+    let database = TestDatabase::new();
     execute(&database, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);").unwrap();
     execute(&database, "CREATE INDEX users_name ON users (name);").unwrap();
     execute(&database, "INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Ada'), (3, 'Grace');")

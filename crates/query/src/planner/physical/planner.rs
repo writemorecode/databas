@@ -1,6 +1,6 @@
 //! Logical-to-physical lowering and access-path selection.
 
-use crate::relational::access::CatalogRead;
+use crate::planner::CatalogRead;
 use crate::relational::{TableKeyBound, TableKeyRange, TableSchema};
 use crate::sql_parser::parser::stmt::select::Ordering;
 

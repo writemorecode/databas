@@ -1,352 +1,292 @@
+//! Transaction guarantees exercised through the same interface as the executor.
+#![allow(clippy::panic_in_result_fn, clippy::unwrap_used)]
+
 use databas_relational::{
-    ColumnSchema, DataType, Database, InvalidArgumentError, LockMode, RelationalError,
-    RelationalResult, StatementTransactionMode as Mode, StorageResult, TableSchema, Tuple,
-    TupleSchema, Value,
-    access::{CatalogRead, RelationalAccess},
+    ConstraintError, Database, IndexValueRange, InvalidArgumentError, LockError, LockMode,
+    RelationalError, RelationalResult, ScanDirection::Forward, StatementTransactionMode as Mode,
+    TableSchema,
 };
 
-#[allow(clippy::unwrap_used)]
-fn create_table(database: &Database) -> TableSchema {
-    let mut transaction = database.begin(Mode::Ddl).unwrap();
-    let table = transaction
-        .statement(Mode::Ddl, &[], |access| {
-            access.create_table(
-                "items",
-                TupleSchema {
-                    columns: vec![ColumnSchema {
-                        name: "id".into(),
-                        data_type: DataType::Integer,
-                        nullable: false,
-                        primary_key: true,
-                    }],
-                },
-            )
-        })
-        .unwrap();
-    transaction.commit().unwrap();
-    table
-}
+mod support;
+use support::{Fixture, locks, row, schema};
 
 #[test]
-fn direct_relational_statements_restore_failed_writes_and_preserve_prior_work() {
-    let dir = tempfile::tempdir().unwrap();
-    let database = Database::create(dir.path().join("test.db")).unwrap();
-    let table = create_table(&database);
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    let locks = [(table.table_id.into(), LockMode::Exclusive)];
-    transaction
-        .statement(Mode::Ordinary, &locks, |access| {
-            access.insert_table_row(&table, vec![Value::Integer(7)])
-        })
-        .unwrap();
-    let failed: StorageResult<()> = transaction.statement(Mode::Ordinary, &locks, |access| {
-        access.insert_table_row(&table, vec![Value::Integer(8)])?;
-        access.insert_table_row(&table, vec![Value::Integer(8)])?;
+fn failed_statement_restores_rows_and_all_indexes_without_undoing_prior_work()
+-> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+    let table = fixture.create_table("items")?;
+    let (by_label, by_id) = db.transact(Mode::Ddl, &[], |s| {
+        Ok::<_, RelationalError>((
+            s.create_index("labels", "items", &["label"])?,
+            s.create_index("ids", "items", &["id"])?,
+        ))
+    })?;
+    let mut tx = db.begin(Mode::Ordinary)?;
+    let write = locks(&table, LockMode::Exclusive);
+    tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "original")))?;
+    let failed = tx.statement(Mode::Ordinary, &write, |s| {
+        s.update(&table, 1, &row(1, "updated"))?;
+        s.insert(&table, &row(2, "new"))?;
+        s.delete(&table, 1)?;
+        s.insert(&table, &row(2, "duplicate"))
+    });
+    assert!(matches!(failed, Err(RelationalError::Constraint(ConstraintError::DuplicateKey))));
+    tx.commit()?;
+
+    db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
+        for index in [&by_label, &by_id] {
+            let rows = s
+                .index_scan(&table, index, &IndexValueRange::default(), Forward)?
+                .map(|r| r.map(|r| r.values))
+                .collect::<RelationalResult<Vec<_>>>()?;
+            assert_eq!(rows, [row(1, "original")]);
+        }
+        let rows = s
+            .table_scan(&table, Default::default(), Forward)?
+            .map(|r| r.map(|r| r.values))
+            .collect::<RelationalResult<Vec<_>>>()?;
+        assert_eq!(rows, [row(1, "original")]);
         Ok(())
-    });
-    assert!(failed.is_err());
-    let keys: StorageResult<Vec<_>> = transaction.statement(Mode::Ordinary, &locks, |access| {
-        access.scan_table(&table)?.map(|row| row.map(|row| row.table_key)).collect()
-    });
-    assert_eq!(keys.unwrap(), vec![7]);
-    transaction.commit().unwrap();
+    })
 }
 
 #[test]
 #[cfg(panic = "unwind")]
 #[allow(clippy::panic)]
-fn a_panicking_statement_restores_its_savepoint_and_preserves_prior_work() {
+fn an_unwinding_statement_leaves_the_transaction_usable() -> RelationalResult<()> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("test.db");
-    let database = Database::create(&path).unwrap();
-    let table = create_table(&database);
-    let mut ddl = database.begin(Mode::Ddl).unwrap();
-    let index = ddl
-        .statement(Mode::Ddl, &[], |access| access.create_index("items_id", "items", &["id"]))
-        .unwrap();
-    ddl.commit().unwrap();
-    drop(ddl);
-
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    let locks = [(table.table_id.into(), LockMode::Exclusive)];
-    transaction
-        .statement(Mode::Ordinary, &locks, |access| {
-            access.insert_table_row(&table, vec![Value::Integer(7)])
-        })
-        .unwrap();
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    let mut tx = fixture.db.begin(Mode::Ordinary)?;
+    let write = locks(&table, LockMode::Exclusive);
+    tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "before")))?;
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        transaction.statement::<(), RelationalError>(Mode::Ordinary, &locks, |access| {
-            access.insert_table_row(&table, vec![Value::Integer(8)])?;
-            panic!("callback failed");
+        tx.statement::<(), RelationalError>(Mode::Ordinary, &write, |s| {
+            s.delete(&table, 1)?;
+            panic!("application failure");
         })
     }))
     .unwrap_err();
-    assert_eq!(panic.downcast_ref::<&str>(), Some(&"callback failed"));
-    transaction
-        .statement(Mode::Ordinary, &locks, |access| {
-            access.insert_table_row(&table, vec![Value::Integer(9)])
-        })
-        .unwrap();
-    transaction.commit().unwrap();
-    drop(transaction);
-    drop(database);
-
-    let database = Database::open(&path).unwrap();
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    transaction
-        .statement(Mode::Ordinary, &locks, |access| {
-            let keys = access
-                .scan_table(&table)?
-                .map(|row| row.map(|row| row.table_key))
-                .collect::<RelationalResult<Vec<_>>>()?;
-            let index_keys = access
-                .scan_index(&table, &index, Default::default())?
-                .map(|row| row.map(|row| row.table_key))
-                .collect::<RelationalResult<Vec<_>>>()?;
-            assert_eq!(keys, [7, 9]);
-            assert_eq!(index_keys, keys);
-            Ok::<_, RelationalError>(())
-        })
-        .unwrap();
-    transaction.commit().unwrap();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"application failure"));
+    tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(2, "after")))?;
+    tx.commit()?;
+    assert_eq!(fixture.keys(&table)?, [1, 2]);
+    Ok(())
 }
 
 #[test]
-fn system_catalogs_allow_reads_and_reject_caller_writes_and_new_indexes() {
-    let dir = tempfile::tempdir().unwrap();
-    let database = Database::create(dir.path().join("test.db")).unwrap();
-    let user_table = create_table(&database);
-    let table = database.table_schema_by_name("sys_tables").unwrap();
-    let locks = [(table.table_id.into(), LockMode::Exclusive)];
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    transaction.statement(Mode::Ordinary, &locks, |access| {
-        let row = access.scan_table(&table)?
-            .find_map(|row| match row {
-                Ok(row) if row.table_key != user_table.table_id => None,
-                result => Some(result),
-            })
-            .unwrap()?;
-        let mut values = Tuple::from_bytes(&row.record)?.into_values();
-        values[1] = Value::String("tampered".into());
-        let update = access.update_table_row(&table, &row, values.clone()).map(|_| ());
-        let delete = access.delete_table_row(&table, &row);
-        values[0] = Value::Integer(42);
-        let insert = access.insert_table_row(&table, values).map(|_| ());
-        for result in [update, delete, insert] {
-            assert!(matches!(
-                result,
-                Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableWrite { name }))
-                    if name == table.name
-            ));
-        }
-        Ok::<_, RelationalError>(())
-    }).unwrap();
-    transaction.commit().unwrap();
-    let mut ddl = database.begin(Mode::Ddl).unwrap();
-    let result = ddl.statement(Mode::Ddl, &[], |access| {
-        access.create_index("catalog_names", &table.name, &["name"])
-    });
-    assert!(matches!(
-        result,
-        Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableIndex { name }))
-            if name == table.name
-    ));
-    ddl.commit().unwrap();
-    assert_eq!(database.table_schema_by_name(&user_table.name).unwrap(), user_table);
-}
-
-#[test]
-fn dropping_direct_transaction_rolls_back_table_and_index_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("test.db");
-    let database = Database::create(&path).unwrap();
-    let table = create_table(&database);
+fn dropping_an_unfinished_transaction_restores_ddl_and_rows_even_across_checkpoint()
+-> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
+        s.insert(&table, &row(1, "committed"))
+    })?;
     {
-        let mut transaction = database.begin(Mode::Ddl).unwrap();
-        transaction
-            .statement(Mode::Ddl, &[(table.table_id.into(), LockMode::Exclusive)], |access| {
-                access.insert_table_row(&table, vec![Value::Integer(9)])?;
-                access.create_index("items_id", "items", &["id"])
-            })
-            .unwrap();
+        let mut tx = fixture.db.begin(Mode::Ddl)?;
+        tx.statement(Mode::Ddl, &[], |s| {
+            s.create_index("labels", "items", &["label"])?;
+            s.insert(&table, &row(2, "uncommitted"))?;
+            s.create_table("scratch", schema())?;
+            Ok::<_, RelationalError>(())
+        })?;
+        fixture.db.checkpoint()?;
     }
-    assert!(database.index_schemas_for_table(&table).unwrap().is_empty());
-    drop(database);
-    let database = Database::open(&path).unwrap();
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    let count: StorageResult<usize> = transaction.statement(
-        Mode::Ordinary,
-        &[(table.table_id.into(), LockMode::Shared)],
-        |access| Ok(access.scan_table(&table)?.collect::<StorageResult<Vec<_>>>()?.len()),
-    );
-    assert_eq!(count.unwrap(), 0);
-    transaction.close().unwrap();
+    let fixture = fixture.reopen()?;
+    assert_eq!(fixture.keys(&table)?, [1]);
+    assert!(fixture.db.index_schemas_for_table(&table)?.is_empty());
+    assert!(matches!(
+        fixture.db.table_schema_by_name("scratch"),
+        Err(RelationalError::InvalidArgument(InvalidArgumentError::TableNotFound { .. }))
+    ));
+    Ok(())
 }
 
 #[test]
-fn ordinary_statement_cannot_bypass_ddl_admission() {
-    let dir = tempfile::tempdir().unwrap();
-    let database = Database::create(dir.path().join("test.db")).unwrap();
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    assert!(
-        transaction
-            .statement(Mode::Ordinary, &[], |access| {
-                access.create_table("illegal", TupleSchema { columns: vec![] })
-            })
-            .is_err()
-    );
-    assert!(database.table_schema_by_name("illegal").is_err());
-    transaction.close().unwrap();
+fn exclusive_catalog_access_can_be_retried_after_other_transactions_leave() -> RelationalResult<()>
+{
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+    let mut first = db.begin(Mode::Ordinary)?;
+    let mut other = db.begin(Mode::Ordinary)?;
+    assert!(matches!(db.begin(Mode::Ddl), Err(RelationalError::Lock(LockError::DdlBusy { .. }))));
+    let create = |s: &mut databas_relational::Statement<'_>| s.create_table("items", schema());
+    assert!(matches!(
+        first.statement(Mode::Ddl, &[], create),
+        Err(RelationalError::Lock(LockError::DdlBusy { .. }))
+    ));
+    assert!(first.is_active());
+    other.rollback()?;
+    let table = first.statement(Mode::Ddl, &[], create)?;
+    assert!(matches!(
+        db.begin(Mode::Ordinary),
+        Err(RelationalError::Lock(LockError::DdlBusy { .. }))
+    ));
+    first.commit()?;
+    assert_eq!(db.table_schema_by_name("items")?, table);
+    assert!(fixture.keys(&table)?.is_empty());
+    Ok(())
 }
 
 #[test]
-fn a_forged_schema_cannot_authorize_access_to_another_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let database = Database::create(dir.path().join("test.db")).unwrap();
-    let first = create_table(&database);
-    let mut ddl = database.begin(Mode::Ddl).unwrap();
-    let second = ddl
-        .statement(Mode::Ddl, &[], |access| access.create_table("other", first.row.clone()))
-        .unwrap();
-    ddl.commit().unwrap();
-
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
+fn ordinary_work_requires_declared_access_and_checks_catalog_identity() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let first = fixture.create_table("first")?;
+    let second = fixture.create_table("second")?;
     let mut forged = first.clone();
     forged.name = second.name.clone();
-    let result = transaction.statement(
-        Mode::Ordinary,
-        &[(first.table_id.into(), LockMode::Exclusive)],
-        |access| access.insert_table_row(&forged, vec![Value::Integer(1)]),
-    );
+    let db = &fixture.db;
+    let failure = db.transact(Mode::Ordinary, &locks(&first, LockMode::Exclusive), |s| {
+        s.insert(&forged, &row(1, "wrong table"))
+    });
     assert!(matches!(
-        result,
-        Err(databas_relational::RelationalError::InvalidArgument(
-            databas_relational::InvalidArgumentError::SchemaMismatch { .. }
-        ))
+        failure,
+        Err(RelationalError::InvalidArgument(InvalidArgumentError::SchemaMismatch { .. }))
     ));
-    transaction.close().unwrap();
-    let mut reader = database.begin(Mode::Ordinary).unwrap();
-    let count: StorageResult<usize> =
-        reader.statement(Mode::Ordinary, &[(second.table_id.into(), LockMode::Shared)], |access| {
-            Ok(access.scan_table(&second)?.collect::<StorageResult<Vec<_>>>()?.len())
-        });
-    assert_eq!(count.unwrap(), 0);
-    reader.close().unwrap();
+    assert!(matches!(
+        db.transact(Mode::Ordinary, &locks(&first, LockMode::Shared), |s| s
+            .insert(&first, &row(1, "read only"))),
+        Err(RelationalError::Lock(LockError::AccessNotDeclared { .. }))
+    ));
+    assert!(matches!(
+        db.transact(Mode::Ordinary, &[], |s| s.create_table("illegal", schema())),
+        Err(RelationalError::InvalidArgument(InvalidArgumentError::DdlRequired))
+    ));
+    for table in [&first, &second] {
+        assert!(fixture.keys(table)?.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
-fn reverse_ranges_use_inclusive_and_exclusive_bounds_across_duplicate_index_entries() {
-    use databas_relational::{
-        IndexValueBound, IndexValueRange, ScanDirection, TableKey, TableKeyBound, TableKeyRange,
+fn competing_shared_lock_upgrades_abort_one_transaction_and_allow_the_other_to_finish()
+-> RelationalResult<()> {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    let ready = Barrier::new(2);
+    let (send, receive) = mpsc::channel();
+    let read = locks(&table, LockMode::Shared);
+    let write = locks(&table, LockMode::Exclusive);
+    let run = |id| -> RelationalResult<bool> {
+        let prepared = (|| {
+            let mut tx = fixture.db.begin(Mode::Ordinary)?;
+            tx.statement(Mode::Ordinary, &read, |s| {
+                s.table_scan(&table, Default::default(), Forward)?.next().transpose()
+            })?;
+            Ok::<_, RelationalError>(tx)
+        })();
+        ready.wait(); // Leave the barrier even if preparation failed.
+        let mut tx = prepared?;
+        match tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(id, "winner"))) {
+            Ok(()) => {
+                tx.commit()?;
+                Ok(true)
+            }
+            Err(RelationalError::Lock(LockError::Deadlock { txn_id })) => {
+                assert_eq!(txn_id, tx.id());
+                assert!(!tx.is_active());
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     };
-
-    let dir = tempfile::tempdir().unwrap();
-    let database = Database::create(dir.path().join("test.db")).unwrap();
-    let mut ddl = database.begin(Mode::Ddl).unwrap();
-    let (table, index, composite_index) = ddl
-        .statement(Mode::Ddl, &[], |access| {
-            let table = access.create_table(
-                "items",
-                TupleSchema {
-                    columns: vec![
-                        ColumnSchema {
-                            name: "id".into(),
-                            data_type: DataType::Integer,
-                            nullable: false,
-                            primary_key: true,
-                        },
-                        ColumnSchema {
-                            name: "name".into(),
-                            data_type: DataType::Text,
-                            nullable: false,
-                            primary_key: false,
-                        },
-                    ],
-                },
-            )?;
-            let index = access.create_index("items_name", "items", &["name"])?;
-            let composite_index = access.create_index("items_name_id", "items", &["name", "id"])?;
-            Ok::<_, databas_relational::RelationalError>((table, index, composite_index))
-        })
-        .unwrap();
-    ddl.commit().unwrap();
-
-    let low = Value::String("a".into());
-    let middle = Value::String("m".repeat(240));
-    let high = Value::String("z".into());
-    let mut transaction = database.begin(Mode::Ordinary).unwrap();
-    transaction
-        .statement(Mode::Ordinary, &[(table.table_id.into(), LockMode::Exclusive)], |access| {
-            for key in (0..64).chain([TableKey::MIN, TableKey::MAX]) {
-                let value = match key {
-                    0 => &low,
-                    63 => &high,
-                    _ => &middle,
-                };
-                access.insert_table_row(&table, vec![Value::Integer(key), value.clone()])?;
+    let winner = std::thread::scope(|scope| {
+        for id in [1, 2] {
+            let send = send.clone();
+            let run = &run;
+            scope.spawn(move || {
+                let _ = send.send((id, run(id)));
+            });
+        }
+        // Bound the wait even if deadlock detection regresses.
+        let results: Vec<_> =
+            (0..2).map(|_| receive.recv_timeout(Duration::from_secs(5))).collect();
+        if results.iter().any(Result::is_err) {
+            fixture.db.stop()?;
+        }
+        let mut winners = Vec::new();
+        for result in results {
+            let (id, won) = result.unwrap();
+            if won? {
+                winners.push(id);
             }
+        }
+        assert_eq!(winners.len(), 1);
+        Ok::<_, RelationalError>(winners[0])
+    })?;
+    assert_eq!(fixture.keys(&table)?, [winner]);
+    Ok(())
+}
 
-            let index_range = IndexValueRange {
-                lower: Some(IndexValueBound::Exclusive(low.clone())),
-                upper: Some(IndexValueBound::Inclusive(middle.clone())),
-            };
-            for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
-                assert!(matches!(
-                    access.scan_index_in_direction(&table, &composite_index, index_range.clone(), direction),
-                    Err(RelationalError::InvalidArgument(InvalidArgumentError::BoundedCompositeIndexScan { name }))
-                        if name == composite_index.name
-                ));
-                assert_eq!(
-                    access.scan_index_in_direction(&table, &composite_index, IndexValueRange::default(), direction)?
-                        .collect::<StorageResult<Vec<_>>>()?.len(),
-                    66
-                );
-            }
-            let rows = access
-                .scan_index_in_direction(&table, &index, index_range, ScanDirection::Reverse)?
-                .map(|record| record.map(|record| record.table_key))
-                .collect::<StorageResult<Vec<_>>>()?;
-            assert_eq!(
-                rows,
-                [TableKey::MAX]
-                    .into_iter()
-                    .chain((1..63).rev())
-                    .chain([TableKey::MIN])
-                    .collect::<Vec<_>>()
-            );
+#[test]
+fn a_writer_keeps_other_transactions_from_reading_until_full_rollback() -> RelationalResult<()> {
+    verify_waiting_reader(false)
+}
 
-            let index_range = IndexValueRange {
-                lower: None,
-                upper: Some(IndexValueBound::Exclusive(middle.clone())),
-            };
-            let rows = access
-                .scan_index_in_direction(&table, &index, index_range, ScanDirection::Reverse)?
-                .map(|record| record.map(|record| record.table_key))
-                .collect::<StorageResult<Vec<_>>>()?;
-            assert_eq!(rows, [0]);
+#[test]
+fn stopping_the_database_cancels_waits_and_rejects_new_transactions() -> RelationalResult<()> {
+    verify_waiting_reader(true)
+}
 
-            let table_range = TableKeyRange {
-                lower: Some(TableKeyBound::Inclusive(59)),
-                upper: Some(TableKeyBound::Exclusive(63)),
-            };
-            let rows = access
-                .scan_table_range_in_direction(&table, table_range, ScanDirection::Reverse)?
-                .map(|record| record.map(|record| record.table_key))
-                .collect::<StorageResult<Vec<_>>>()?;
-            assert_eq!(rows, [62, 61, 60, 59]);
+fn verify_waiting_reader(stop: bool) -> RelationalResult<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-            let empty_range =
-                TableKeyRange { lower: None, upper: Some(TableKeyBound::Exclusive(TableKey::MIN)) };
-            assert!(
-                access
-                    .scan_table_range_in_direction(&table, empty_range, ScanDirection::Reverse)?
-                    .next()
-                    .is_none()
-            );
-            Ok::<_, databas_relational::RelationalError>(())
-        })
-        .unwrap();
-    transaction.commit().unwrap();
+    let fixture = Fixture::new()?;
+    let table: TableSchema = fixture.create_table("items")?;
+    let db: &Database = &fixture.db;
+    let mut writer = db.begin(Mode::Ordinary)?;
+    writer.statement(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
+        s.insert(&table, &row(7, "uncommitted"))
+    })?;
+    let (ready, start) = mpsc::channel();
+    let (send, results) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let table = &table;
+        scope.spawn(move || {
+            let result = (|| {
+                let mut reader = db.begin(Mode::Ordinary)?;
+                ready.send(()).unwrap();
+                let result =
+                    reader.statement(Mode::Ordinary, &locks(table, LockMode::Shared), |s| {
+                        s.table_scan(table, Default::default(), Forward)?
+                            .collect::<RelationalResult<Vec<_>>>()
+                    });
+                reader.close()?;
+                result
+            })();
+            let _ = send.send(result);
+        });
+        let started = start.recv_timeout(Duration::from_secs(5));
+        let while_locked = results.recv_timeout(Duration::from_millis(60));
+        if stop || started.is_err() {
+            db.stop()?;
+        } else if let Err(error) = writer.rollback() {
+            db.stop()?;
+            return Err(error);
+        }
+        started.unwrap();
+        assert!(matches!(while_locked, Err(mpsc::RecvTimeoutError::Timeout)), "{while_locked:?}");
+        let result = results.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            db.stop()?;
+        }
+        let result = result.unwrap();
+        if stop {
+            assert!(matches!(result, Err(RelationalError::Lock(LockError::Canceled { .. }))));
+            assert!(matches!(
+                db.begin(Mode::Ordinary),
+                Err(RelationalError::Lock(LockError::Canceled { .. }))
+            ));
+            writer.rollback()?;
+        } else {
+            assert_eq!(result?, []);
+        }
+        Ok(())
+    })
 }

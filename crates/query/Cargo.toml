@@ -8,5 +8,8 @@ databas-relational = { path = "../relational" }
 databas-sql-parser = { path = "../sql-parser" }
 thiserror = "2.0.18"
 
+[dev-dependencies]
+tempfile = "3.25.0"
+
 [lints]
 workspace = true

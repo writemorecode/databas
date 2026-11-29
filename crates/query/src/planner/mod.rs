@@ -10,7 +10,7 @@
 //! During logical planning, table and column names are resolved against the
 //! catalog, wildcard projections are expanded, duplicate target columns are
 //! rejected, and scalar expressions are converted into `BoundExpr` trees.
-//! The resulting plan carries [`TableSchema`](crate::relational::TableSchema) and
+//! The resulting plan carries [`TableSchema`] and
 //! `BoundColumn` values
 //! so later stages can work with ordinals and storage types instead of repeating
 //! name lookup. Logical optimization folds constant scalar expressions,
@@ -59,15 +59,42 @@ pub(crate) use plan::Plan;
 pub use planning::Planner;
 pub use schema::{PlanColumn, PlanSchema};
 
+use crate::relational::{Database, IndexSchema, RelationalResult, Statement, TableSchema};
+
+/// Metadata needed to bind SQL and choose a physical access path.
+pub trait CatalogRead {
+    fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema>;
+    fn index_schemas_for_table(&self, table: &TableSchema) -> RelationalResult<Vec<IndexSchema>>;
+}
+
+impl CatalogRead for Database {
+    fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
+        self.table_schema_by_name(name)
+    }
+
+    fn index_schemas_for_table(&self, table: &TableSchema) -> RelationalResult<Vec<IndexSchema>> {
+        self.index_schemas_for_table(table)
+    }
+}
+
+impl CatalogRead for Statement<'_> {
+    fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
+        self.table_schema_by_name(name)
+    }
+
+    fn index_schemas_for_table(&self, table: &TableSchema) -> RelationalResult<Vec<IndexSchema>> {
+        self.index_schemas_for_table(table)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::relational::{CatalogId, ColumnSchema, DataType, IndexColumnSchema};
 
-    use crate::relational::access::CatalogRead;
     use crate::relational::{
-        IndexSchema, InvalidArgumentError, StorageError, TableKeyBound, TableKeyRange, TableSchema,
-        TupleSchema, Value,
+        IndexSchema, InvalidArgumentError, RelationalError, TableKeyBound, TableKeyRange,
+        TableSchema, TupleSchema, Value,
     };
 
     use crate::sql_parser::parser::Parser;
@@ -141,11 +168,11 @@ mod tests {
     }
 
     impl CatalogRead for MemoryCatalog {
-        fn table_schema_by_name(&self, name: &str) -> Result<TableSchema, StorageError> {
+        fn table_schema_by_name(&self, name: &str) -> Result<TableSchema, RelationalError> {
             if name != "users" {
-                return Err(StorageError::InvalidArgument(InvalidArgumentError::TableNotFound {
-                    name: name.into(),
-                }));
+                return Err(RelationalError::InvalidArgument(
+                    InvalidArgumentError::TableNotFound { name: name.into() },
+                ));
             }
             let mut table = users_table();
             table.row.columns[2].nullable = self.nullable_age;
@@ -155,7 +182,7 @@ mod tests {
         fn index_schemas_for_table(
             &self,
             _table: &TableSchema,
-        ) -> Result<Vec<IndexSchema>, StorageError> {
+        ) -> Result<Vec<IndexSchema>, RelationalError> {
             Ok(self.indexes.clone())
         }
     }

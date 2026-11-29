@@ -1,6 +1,5 @@
 use crate::planner::{BoundColumn, ExecColumn, ExecExpr, RelationId, UpdateAssignment};
-use crate::relational::access::RelationalAccess;
-use crate::relational::{TableSchema, Tuple, Value};
+use crate::relational::{Statement, TableSchema, Value};
 use crate::scalar::{evaluate_binary, evaluate_unary};
 
 use super::{ExecutionOutput, ExecutorError, ExecutorResult, ExecutorRow};
@@ -44,7 +43,7 @@ pub(super) fn offset_rows(
 /// Each value row is evaluated, expanded into the target table layout, and then
 /// handed to storage for validation and insertion.
 pub(super) fn execute_insert_values(
-    transaction: &impl RelationalAccess,
+    transaction: &Statement<'_>,
     table: &TableSchema,
     columns: &[BoundColumn],
     values: Vec<Vec<ExecExpr>>,
@@ -74,7 +73,7 @@ pub(super) fn execute_insert_values(
             })?;
             *slot = value;
         }
-        transaction.insert_table_row(table, row_values)?;
+        transaction.insert(table, &row_values)?;
         affected += 1;
     }
 
@@ -83,7 +82,7 @@ pub(super) fn execute_insert_values(
 
 /// Executes an `UPDATE` plan by consuming and mutating one target row at a time.
 pub(super) fn execute_update(
-    transaction: &impl RelationalAccess,
+    transaction: &Statement<'_>,
     relation: RelationId,
     table: &TableSchema,
     assignments: &[UpdateAssignment],
@@ -93,12 +92,9 @@ pub(super) fn execute_update(
 
     for row in target_rows {
         let row = row?;
-        let owned_row =
-            row.locator(relation).ok_or(ExecutorError::MissingRowLocator { relation })?.record();
+        let locator = row.locator(relation).ok_or(ExecutorError::MissingRowLocator { relation })?;
         let context = EvaluationContext::from_row(&row);
-        let mut values = Tuple::from_bytes(&owned_row.record)
-            .map_err(ExecutorError::InvalidTuple)?
-            .into_values();
+        let mut values = locator.source_values.as_deref().unwrap_or(row.values()).to_vec();
 
         for assignment in assignments {
             let len = values.len();
@@ -113,7 +109,7 @@ pub(super) fn execute_update(
             *slot = value;
         }
 
-        transaction.update_table_row(table, owned_row, values)?;
+        transaction.update(table, locator.key, &values)?;
         affected += 1;
     }
 
@@ -122,7 +118,7 @@ pub(super) fn execute_update(
 
 /// Executes a `DELETE` plan by consuming and deleting one target row at a time.
 pub(super) fn execute_delete(
-    transaction: &impl RelationalAccess,
+    transaction: &Statement<'_>,
     relation: RelationId,
     table: &TableSchema,
     target_rows: impl Iterator<Item = ExecutorResult<ExecutorRow>>,
@@ -131,10 +127,8 @@ pub(super) fn execute_delete(
 
     for row in target_rows {
         let row = row?;
-        let owned_row =
-            row.locator(relation).ok_or(ExecutorError::MissingRowLocator { relation })?.record();
-
-        transaction.delete_table_row(table, owned_row)?;
+        let locator = row.locator(relation).ok_or(ExecutorError::MissingRowLocator { relation })?;
+        transaction.delete(table, locator.key)?;
         affected += 1;
     }
 
