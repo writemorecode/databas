@@ -82,16 +82,22 @@ fn select_rows(
     } else {
         // A sort must consume its input, including errors, before returning
         // any rows. Projection errors, by contrast, stay in the output stream.
-        let mut rows = rows.collect::<Result<Vec<_>>>()?;
-        rows.sort_unstable_by(|a, b| compare_rows(a, b, &query.sort));
-        Ok(project_window(rows.into_iter().map(Ok), query))
+        let mut sorted = Vec::new();
+        for row in rows {
+            let row = row?;
+            for term in &query.sort {
+                term.column.read(&row)?;
+            }
+            sorted.push(row);
+        }
+        sorted.sort_unstable_by(|a, b| compare_rows(a, b, &query.sort));
+        Ok(project_window(sorted.into_iter().map(Ok), query))
     }
 }
 
 fn compare_rows(a: &[Value], b: &[Value], terms: &[SortTerm]) -> Cmp {
     for term in terms {
-        // Sort slots are bound against the scan schema. No projection has run
-        // yet, and relational scans return rows validated against that schema.
+        // Every sort slot was checked while buffering the input.
         let slot = term.column.slot;
         let order = sort_compare(&a[slot], &b[slot]);
         if order != Cmp::Equal {
@@ -187,7 +193,16 @@ fn mutate(
                 // Every assignment reads the original row, not the result of
                 // an earlier assignment in this SET list.
                 for assignment in &assignments {
-                    replacements.push(assignment.expression.eval(&values)?.into_owned());
+                    let value = assignment.expression.eval(&values)?.into_owned();
+                    let column = &assignment.column;
+                    if column.slot >= values.len() {
+                        return Err(ExecutorError::ColumnOrdinalOutOfBounds {
+                            column: column.name.clone(),
+                            ordinal: column.slot,
+                            len: values.len(),
+                        });
+                    }
+                    replacements.push(value);
                 }
                 for (assignment, value) in assignments.iter().zip(replacements.drain(..)) {
                     values[assignment.column.slot] = value;

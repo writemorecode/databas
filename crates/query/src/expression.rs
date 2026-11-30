@@ -15,6 +15,16 @@ pub struct Column {
     pub data_type: DataType,
 }
 
+impl Column {
+    pub fn read<'a>(&self, row: &'a [Value]) -> Result<&'a Value, ExecutorError> {
+        row.get(self.slot).ok_or_else(|| ExecutorError::ColumnOrdinalOutOfBounds {
+            column: self.to_string(),
+            ordinal: self.slot,
+            len: row.len(),
+        })
+    }
+}
+
 impl fmt::Display for Column {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.qualifier, self.name)
@@ -111,13 +121,7 @@ impl Expr {
     pub fn eval<'a>(&'a self, row: &'a [Value]) -> Result<Cow<'a, Value>, ExecutorError> {
         match self {
             Self::Literal(value) => Ok(Cow::Borrowed(value)),
-            Self::Column(column) => row.get(column.slot).map(Cow::Borrowed).ok_or_else(|| {
-                ExecutorError::ColumnOrdinalOutOfBounds {
-                    column: column.to_string(),
-                    ordinal: column.slot,
-                    len: row.len(),
-                }
-            }),
+            Self::Column(column) => column.read(row).map(Cow::Borrowed),
             Self::Unary { op, expr } => unary(*op, expr.eval(row)?.as_ref()).map(Cow::Owned),
             Self::Binary { left, op, right } => {
                 binary(left.eval(row)?.as_ref(), *op, || right.eval(row)).map(Cow::Owned)
@@ -253,9 +257,9 @@ pub fn sort_compare(left: &Value, right: &Value) -> Ordering {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
-        // Stored columns have a single non-null type and reject NaN. Partial
-        // comparison keeps -0.0 and 0.0 equal, as in scalar expressions.
-        _ => compare_non_null(left, right).unwrap_or(Ordering::Equal),
+        // Tuple decoding rejects NaN. Partial comparison keeps -0.0 and
+        // 0.0 equal. Keep a total order even for mixed types in damaged data.
+        _ => compare_non_null(left, right).unwrap_or_else(|| type_name(left).cmp(type_name(right))),
     }
 }
 
