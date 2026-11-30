@@ -5,7 +5,9 @@
 )]
 
 use databas_query::{self as query, ExecutorError, PlannerError, QueryError, QueryOutput};
-use databas_relational::{ActiveTransaction, Database, StatementTransactionMode, Value};
+use databas_relational::{
+    ActiveTransaction, Database, LockError, RelationalError, StatementTransactionMode, Value,
+};
 use databas_sql_parser::parser::{Parser, stmt::Statement};
 use tempfile::TempDir;
 
@@ -186,6 +188,82 @@ fn index_bounds_do_not_skip_failing_predicates() {
         "CREATE INDEX items_label ON items (label);",
     ]);
     verify();
+}
+
+#[test]
+fn bounded_index_results_match_table_scans_at_edges_and_with_duplicates() {
+    let db = TestDb::new();
+    db.setup(&[
+        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT, score FLOAT);",
+        "INSERT INTO items (id, label, score) VALUES (1, '', 1.5), (2, 'a', 0.0), (3, 'a', 0.0), (4, 'ab', 1.5), (5, 'é', 3.0);",
+        "UPDATE items SET score = -1.5 WHERE id == 1;",
+        "UPDATE items SET score = -0.0 WHERE id == 3;",
+    ]);
+    let queries = [
+        "SELECT id FROM items WHERE '' <= label AND label < 'ab' ORDER BY id DESC;",
+        "SELECT id FROM items WHERE label >= 'a' AND label < 'é' AND 'a' >= label ORDER BY id;",
+        "SELECT id FROM items WHERE label > 'a' AND label <= 'a' ORDER BY id;",
+        "SELECT id FROM items WHERE score == 0.0 ORDER BY id;",
+        "SELECT id FROM items WHERE -0.0 < score AND 3.0 >= score ORDER BY score DESC LIMIT 1 OFFSET 1;",
+    ];
+    let expected = [
+        "id\n[Integer(3)]\n[Integer(2)]\n[Integer(1)]",
+        "id\n[Integer(2)]\n[Integer(3)]",
+        "id",
+        "id\n[Integer(2)]\n[Integer(3)]",
+        "id\n[Integer(4)]",
+    ];
+    let verify = || {
+        for (sql, expected) in queries.into_iter().zip(expected) {
+            assert_eq!(transcript(db.execute(sql).unwrap()), expected, "{sql}");
+        }
+    };
+    verify();
+    db.setup(&[
+        "CREATE INDEX items_label ON items (label);",
+        "CREATE INDEX items_score ON items (score);",
+    ]);
+    verify();
+}
+
+#[test]
+fn explain_and_empty_selects_are_admitted_without_table_locks() {
+    let db = TestDb::new();
+    db.setup(&["CREATE TABLE items (id INT PRIMARY KEY, score INT);"]);
+    let mut tx = db.db.begin(StatementTransactionMode::Ordinary).unwrap();
+    // Stop rejects new lock requests, but doesn't close existing transactions.
+    db.db.stop().unwrap();
+    assert!(matches!(
+        db.run("EXPLAIN UPDATE items SET score = 1;", Some(&mut tx)),
+        Ok(QueryOutput::Explain(_))
+    ));
+    for sql in [
+        "SELECT id FROM items LIMIT 0;",
+        "SELECT id FROM items WHERE FALSE;",
+        "SELECT id FROM items WHERE id >= 2 AND id < 2;",
+    ] {
+        assert_eq!(transcript(db.run(sql, Some(&mut tx)).unwrap()), "id");
+    }
+    assert!(matches!(
+        db.run("SELECT id FROM items;", Some(&mut tx)),
+        Err(QueryError::Transaction(RelationalError::Lock(LockError::Canceled { .. })))
+    ));
+    assert!(!tx.is_active());
+}
+
+#[test]
+fn ddl_requires_exclusive_admission_and_query_results_outlive_their_transaction() {
+    let db = TestDb::new();
+    db.setup(&["CREATE TABLE items (id INT PRIMARY KEY);", "INSERT INTO items (id) VALUES (1);"]);
+    let mut reader = db.db.begin(StatementTransactionMode::Ordinary).unwrap();
+    let result = db.run("SELECT * FROM items;", Some(&mut reader)).unwrap();
+    assert!(matches!(
+        db.execute("DROP TABLE items;"),
+        Err(QueryError::Transaction(RelationalError::Lock(LockError::DdlBusy { .. })))
+    ));
+    reader.commit().unwrap();
+    db.execute("DROP TABLE items;").unwrap();
+    assert_eq!(transcript(result), "id\n[Integer(1)]");
 }
 
 #[test]

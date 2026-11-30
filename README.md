@@ -19,6 +19,16 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features
 ```
 
+### Query interface
+
+Use `databas_query::execute(&database, &statement)` for a parsed SQL statement
+in its own transaction, or `databas_query::execute_in(&mut transaction,
+&statement)` for a statement inside an existing transaction. Both return owned
+`QueryOutput` values. A `Rows` result includes column names even when empty, and
+individual rows can report execution errors. Use `EXPLAIN` to inspect access
+paths without running the statement. For SQL text and transaction commands,
+use the root crate's `Session` instead.
+
 ### Database file format
 
 Format version 15 reserves a common recovery trailer on each 4,096-byte
