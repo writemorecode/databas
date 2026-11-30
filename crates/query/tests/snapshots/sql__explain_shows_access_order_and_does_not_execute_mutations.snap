@@ -1,0 +1,48 @@
+---
+source: crates/query/tests/sql.rs
+expression: "actual.join(\"\\n\\n\")"
+---
+SELECT i.label FROM items AS i WHERE 1 <= i.id AND i.id < 9 AND i.score == 7 ORDER BY i.id DESC LIMIT 3;
+Limit limit=3
+`- Project expressions=[i.label]
+   `- Filter predicate=(i.score == 7)
+      `- PrimaryKeyRangeScan table=items range=[lower=1 inclusive upper=9 exclusive] direction=DESC
+
+SELECT id FROM items WHERE score == 7 AND label >= 'a' ORDER BY label DESC;
+Project expressions=[items.id]
+`- Filter predicate=((items.score == 7) AND (items.label >= a))
+   `- SecondaryIndexScan table=items index=items_label column=items.label range=[lower=a inclusive] direction=DESC
+
+SELECT id FROM items WHERE score >= 7 ORDER BY label DESC;
+Project expressions=[items.id]
+`- Sort terms=[items.label DESC]
+   `- Filter predicate=(items.score >= 7)
+      `- SecondaryIndexScan table=items index=items_score column=items.score range=[lower=7 inclusive] direction=ASC
+
+SELECT id FROM items ORDER BY label DESC;
+Project expressions=[items.id]
+`- SecondaryIndexScan table=items index=items_label column=items.label range=[unbounded] direction=DESC
+
+SELECT id FROM items ORDER BY note;
+Project expressions=[items.id]
+`- Sort terms=[items.note ASC]
+   `- FullTableScan table=items
+
+SELECT id FROM items WHERE note == 'a' ORDER BY note;
+Project expressions=[items.id]
+`- Sort terms=[items.note ASC]
+   `- Filter predicate=(items.note == a)
+      `- FullTableScan table=items
+
+SELECT id FROM items WHERE id == 1 ORDER BY label;
+Project expressions=[items.id]
+`- PrimaryKeyRangeScan table=items range=[lower=1 inclusive upper=1 inclusive] direction=ASC
+
+UPDATE items SET score = score + 1 WHERE label == 'a';
+Update table=items assignments=[items.score = (items.score + 1)]
+`- Filter predicate=(items.label == a)
+   `- FullTableScan table=items
+
+DELETE FROM items WHERE id == 1;
+Delete table=items
+`- PrimaryKeyRangeScan table=items range=[lower=1 inclusive upper=1 inclusive] direction=ASC

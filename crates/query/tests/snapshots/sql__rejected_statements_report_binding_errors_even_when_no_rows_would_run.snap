@@ -1,0 +1,57 @@
+---
+source: crates/query/tests/sql.rs
+expression: "actual.join(\"\\n\\n\")"
+---
+SELECT id FROM missing LIMIT 0;
+table not found: missing
+
+SELECT items.id FROM items AS i WHERE FALSE;
+table not in scope: items
+
+SELECT id FROM items ORDER BY missing LIMIT 0;
+column missing not found
+
+SELECT *;
+wildcard projection requires a FROM table
+
+SELECT id FROM items WHERE * == id;
+wildcard is only supported in SELECT projection
+
+SELECT COUNT(*) FROM items;
+unsupported aggregate function: COUNT
+
+SELECT id FROM items AS i JOIN items AS j ON i.id == j.id;
+column id is ambiguous
+
+SELECT i.id FROM items AS i JOIN items AS i ON i.id == i.id;
+duplicate table qualifier: i
+
+SELECT i.id FROM items AS i JOIN items AS j ON i.id == k.id JOIN items AS k ON j.id == k.id;
+table not in scope: k
+
+SELECT i.id FROM items AS i JOIN items AS j ON i.id == j.id;
+physical planning of joins not yet implemented
+
+INSERT INTO items (id, id) VALUES (1, 2);
+duplicate insert column: id
+
+INSERT INTO items (id, label) VALUES (1);
+insert row has 1 values for 2 columns
+
+INSERT INTO items (id) VALUES (1 + 2);
+unsupported expression: 1 + 2
+
+UPDATE items SET id = 2 WHERE FALSE;
+cannot update primary key column: id
+
+UPDATE items SET label = 'a', label = 'b';
+duplicate update column: label
+
+CREATE INDEX bad ON items (missing);
+column missing not found
+
+CREATE INDEX bad ON items (label, label);
+duplicate index column: label
+
+EXPLAIN INSERT INTO items (id) VALUES (1);
+unsupported statement: INSERT INTO items (id) VALUES (1);
