@@ -18,17 +18,16 @@ use std::{
 use thiserror::Error;
 
 use crate::error::DatabaseError;
-use crate::executor::{ExecutionOutput, ExecutorError};
-use crate::planner::PlannerError;
 use crate::protocol;
 use crate::protocol::{
     COMPLETE, COMPLETE_COMMAND_OK, COMPLETE_EXPLAIN, COMPLETE_ROWS, COMPLETE_ROWS_AFFECTED,
     COMPLETE_SCHEMA_AFFECTED, ERROR, ErrorCode, QUERY, READY, ROW, ROW_DESCRIPTION, STARTUP,
     TRANSACTION_STATUS, TRANSACTION_STATUS_REQUEST,
 };
+use crate::query::{ExecutorError, PlannerError, QueryOutput};
 use crate::relational::Database;
 use crate::relational::error::RelationalError;
-use crate::session::Session;
+use crate::session::{Session, SessionOutput};
 use crate::thread_pool::{ThreadPool, ThreadPoolError};
 
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -383,15 +382,18 @@ fn handle_queries(
             return Ok(());
         }
         match session.execute_sql(sql) {
-            Ok(output) => send_output(stream, output)?,
+            Ok(SessionOutput::Statement(output)) => send_output(stream, output)?,
+            Ok(SessionOutput::CommandOk) => {
+                protocol::write_frame(stream, COMPLETE, &[COMPLETE_COMMAND_OK])?;
+            }
             Err(error) => send_database_error(stream, error)?,
         }
     }
 }
 
-fn send_output(stream: &mut TcpStream, output: ExecutionOutput) -> Result<(), ConnectionError> {
+fn send_output(stream: &mut TcpStream, output: QueryOutput) -> Result<(), ConnectionError> {
     match output {
-        ExecutionOutput::Rows { columns, rows } => {
+        QueryOutput::Rows { columns, rows } => {
             let description = protocol::encode_row_description(&columns)?;
             protocol::write_frame(stream, ROW_DESCRIPTION, &description)?;
             let mut count = 0_u64;
@@ -407,7 +409,7 @@ fn send_output(stream: &mut TcpStream, output: ExecutionOutput) -> Result<(), Co
                         return Ok(());
                     }
                 };
-                let payload = protocol::encode_row(row.values())?;
+                let payload = protocol::encode_row(&row)?;
                 protocol::write_frame(stream, ROW, &payload)?;
                 count = count
                     .checked_add(1)
@@ -419,26 +421,22 @@ fn send_output(stream: &mut TcpStream, output: ExecutionOutput) -> Result<(), Co
             protocol::write_frame(stream, COMPLETE, &payload)?;
             Ok(())
         }
-        ExecutionOutput::Explain(plan) => {
+        QueryOutput::Explain(plan) => {
             let mut payload = Vec::with_capacity(1 + plan.len());
             payload.push(COMPLETE_EXPLAIN);
             payload.extend_from_slice(plan.as_bytes());
             protocol::write_frame(stream, COMPLETE, &payload)?;
             Ok(())
         }
-        ExecutionOutput::RowsAffected(count) => {
+        QueryOutput::RowsAffected(count) => {
             let mut payload = Vec::with_capacity(9);
             payload.push(COMPLETE_ROWS_AFFECTED);
             payload.extend_from_slice(&count.to_be_bytes());
             protocol::write_frame(stream, COMPLETE, &payload)?;
             Ok(())
         }
-        ExecutionOutput::SchemaAffected => {
+        QueryOutput::SchemaAffected => {
             protocol::write_frame(stream, COMPLETE, &[COMPLETE_SCHEMA_AFFECTED])?;
-            Ok(())
-        }
-        ExecutionOutput::CommandOk => {
-            protocol::write_frame(stream, COMPLETE, &[COMPLETE_COMMAND_OK])?;
             Ok(())
         }
     }
@@ -694,12 +692,12 @@ mod tests {
         server_thread.join().unwrap();
 
         let reopened = Database::open(&path).unwrap();
-        let ExecutionOutput::Rows { rows, .. } =
+        let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) =
             Session::new(&reopened).execute_sql("SELECT name FROM items WHERE id == 2;").unwrap()
         else {
             panic!("expected rows from SELECT");
         };
-        let values = rows.into_iter().map(|row| row.unwrap().values().to_vec()).collect::<Vec<_>>();
+        let values = rows.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(values, vec![vec![Value::String("two".to_owned())]]);
     }
 

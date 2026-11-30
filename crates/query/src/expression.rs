@@ -1,0 +1,282 @@
+//! Slot-bound expressions shared by compilation, EXPLAIN, and execution.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::fmt;
+
+use crate::ExecutorError;
+use crate::relational::{DataType, Value};
+use crate::sql_parser::parser::op::Op;
+
+pub struct Column {
+    pub slot: usize,
+    pub qualifier: String,
+    pub name: String,
+    pub data_type: DataType,
+}
+
+impl fmt::Display for Column {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.qualifier, self.name)
+    }
+}
+
+pub enum Expr {
+    Literal(Value),
+    Column(Column),
+    Unary { op: Op, expr: Box<Expr> },
+    Binary { left: Box<Expr>, op: Op, right: Box<Expr> },
+}
+
+impl Expr {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Column(column) => column.name.clone(),
+            _ => self.to_string(),
+        }
+    }
+
+    fn data_type(&self) -> Option<DataType> {
+        match self {
+            Self::Literal(value) => value_type(value),
+            Self::Column(column) => Some(column.data_type),
+            Self::Unary { op: Op::Not, .. } => Some(DataType::Boolean),
+            Self::Unary { expr, .. } => expr.data_type(),
+            Self::Binary { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Not, left, .. } => {
+                left.data_type()
+            }
+            Self::Binary { .. } => Some(DataType::Boolean),
+        }
+    }
+
+    // Failed folds remain expressions: errors must surface only if execution
+    // reaches them (e.g. not on an empty input or behind a short circuit).
+    pub fn fold(self) -> Self {
+        match self {
+            Self::Unary { op, mut expr } => {
+                *expr = expr.fold();
+                if let Self::Literal(value) = &*expr
+                    && let Ok(value) = unary(op, value)
+                {
+                    return Self::Literal(value);
+                }
+                if op == Op::Not {
+                    match *expr {
+                        Self::Unary { op: Op::Not, expr }
+                            if expr.data_type() == Some(DataType::Boolean) =>
+                        {
+                            return *expr;
+                        }
+                        Self::Binary { left, op, right } => {
+                            if let Some(op) = negated_comparison(op, &left, &right) {
+                                return Self::Binary { left, op, right };
+                            }
+                            *expr = Self::Binary { left, op, right };
+                        }
+                        _ => {}
+                    }
+                }
+                Self::Unary { op, expr }
+            }
+            Self::Binary { mut left, op, mut right } => {
+                *left = left.fold();
+                *right = right.fold();
+                if let (Self::Literal(a), Self::Literal(b)) = (&*left, &*right)
+                    && let Ok(value) = binary(a, op, || Ok(Cow::Borrowed(b)))
+                {
+                    return Self::Literal(value);
+                }
+                match (&*left, op, &*right) {
+                    (Self::Literal(Value::Boolean(false)), Op::And, _) => *left,
+                    (Self::Literal(Value::Boolean(true)), Op::Or, _) => *left,
+                    (Self::Literal(Value::Boolean(true)), Op::And, _)
+                    | (Self::Literal(Value::Boolean(false)), Op::Or, _)
+                        if right.data_type() == Some(DataType::Boolean) =>
+                    {
+                        *right
+                    }
+                    (_, Op::And, Self::Literal(Value::Boolean(true)))
+                    | (_, Op::Or, Self::Literal(Value::Boolean(false)))
+                        if left.data_type() == Some(DataType::Boolean) =>
+                    {
+                        *left
+                    }
+                    _ => Self::Binary { left, op, right },
+                }
+            }
+            _ => self,
+        }
+    }
+
+    pub fn eval<'a>(&'a self, row: &'a [Value]) -> Result<Cow<'a, Value>, ExecutorError> {
+        match self {
+            Self::Literal(value) => Ok(Cow::Borrowed(value)),
+            Self::Column(column) => row.get(column.slot).map(Cow::Borrowed).ok_or_else(|| {
+                ExecutorError::ColumnOrdinalOutOfBounds {
+                    column: column.to_string(),
+                    ordinal: column.slot,
+                    len: row.len(),
+                }
+            }),
+            Self::Unary { op, expr } => unary(*op, expr.eval(row)?.as_ref()).map(Cow::Owned),
+            Self::Binary { left, op, right } => {
+                binary(left.eval(row)?.as_ref(), *op, || right.eval(row)).map(Cow::Owned)
+            }
+        }
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(value) => write!(f, "{value}"),
+            Self::Column(column) => write!(f, "{column}"),
+            Self::Unary { op, expr } => write!(f, "{op}{expr}"),
+            Self::Binary { left, op, right } => write!(f, "({left} {op} {right})"),
+        }
+    }
+}
+
+fn negated_comparison(op: Op, left: &Expr, right: &Expr) -> Option<Op> {
+    match op {
+        Op::EqualsEquals => Some(Op::NotEquals),
+        Op::NotEquals => Some(Op::EqualsEquals),
+        // Unordered floats do not obey NOT (a < b) == (a >= b).
+        _ if [left, right].iter().any(|expr| expr.data_type() == Some(DataType::Float)) => None,
+        Op::LessThan => Some(Op::GreaterThanOrEqual),
+        Op::LessThanOrEqual => Some(Op::GreaterThan),
+        Op::GreaterThan => Some(Op::LessThanOrEqual),
+        Op::GreaterThanOrEqual => Some(Op::LessThan),
+        _ => None,
+    }
+}
+
+fn unary(op: Op, value: &Value) -> Result<Value, ExecutorError> {
+    match (op, value) {
+        (Op::Not, Value::Boolean(value)) => Ok(Value::Boolean(!value)),
+        (Op::Sub, Value::Integer(value)) => {
+            value.checked_neg().map(Value::Integer).ok_or(ExecutorError::IntegerOverflow { op })
+        }
+        (Op::Sub, Value::Float(value)) => Ok(Value::Float(-value)),
+        _ => Err(ExecutorError::UnsupportedUnary { op, value: value.clone() }),
+    }
+}
+
+fn binary<'a>(
+    left: &Value,
+    op: Op,
+    right: impl FnOnce() -> Result<Cow<'a, Value>, ExecutorError>,
+) -> Result<Value, ExecutorError> {
+    if matches!(op, Op::And | Op::Or) {
+        let boolean = |value: &Value| match value {
+            Value::Boolean(value) => Ok(*value),
+            value => Err(ExecutorError::NonBooleanLogicalOperand { op, value: value.clone() }),
+        };
+        let left = boolean(left)?;
+        return if (op == Op::And && !left) || (op == Op::Or && left) {
+            Ok(Value::Boolean(left))
+        } else {
+            boolean(right()?.as_ref()).map(Value::Boolean)
+        };
+    }
+    let right = right()?;
+    match op {
+        Op::EqualsEquals | Op::NotEquals if value_type(left) == value_type(&right) => {
+            Ok(Value::Boolean((op == Op::EqualsEquals) == (left == right.as_ref())))
+        }
+        Op::LessThan | Op::GreaterThan | Op::LessThanOrEqual | Op::GreaterThanOrEqual
+            if !matches!(left, Value::Null) && value_type(left) == value_type(&right) =>
+        {
+            let order = compare_non_null(left, &right);
+            let matches = match op {
+                Op::LessThan => order == Some(Ordering::Less),
+                Op::GreaterThan => order == Some(Ordering::Greater),
+                Op::LessThanOrEqual => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+                _ => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+            };
+            Ok(Value::Boolean(matches))
+        }
+        Op::EqualsEquals
+        | Op::NotEquals
+        | Op::LessThan
+        | Op::GreaterThan
+        | Op::LessThanOrEqual
+        | Op::GreaterThanOrEqual => Err(ExecutorError::ComparisonTypeMismatch {
+            expected: type_name(left),
+            actual: type_name(&right),
+            left: left.clone(),
+            op,
+            right: right.into_owned(),
+        }),
+        _ => arithmetic(left, op, &right),
+    }
+}
+
+fn arithmetic(left: &Value, op: Op, right: &Value) -> Result<Value, ExecutorError> {
+    match (left, op, right) {
+        (Value::Integer(_), Op::Div, Value::Integer(0))
+        | (Value::Float(_), Op::Div, Value::Float(0.0)) => Err(ExecutorError::DivisionByZero),
+        (Value::Integer(a), Op::Add | Op::Sub | Op::Mul | Op::Div, Value::Integer(b)) => {
+            let value = match op {
+                Op::Add => a.checked_add(*b),
+                Op::Sub => a.checked_sub(*b),
+                Op::Mul => a.checked_mul(*b),
+                _ => a.checked_div(*b),
+            };
+            value.map(Value::Integer).ok_or(ExecutorError::IntegerOverflow { op })
+        }
+        (Value::Float(a), Op::Add | Op::Sub | Op::Mul | Op::Div, Value::Float(b)) => {
+            Ok(Value::Float(match op {
+                Op::Add => a + b,
+                Op::Sub => a - b,
+                Op::Mul => a * b,
+                _ => a / b,
+            }))
+        }
+        _ => Err(ExecutorError::UnsupportedBinary { left: left.clone(), op, right: right.clone() }),
+    }
+}
+
+fn compare_non_null(left: &Value, right: &Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+        (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
+        (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+        (Value::UnsignedInteger(a), Value::UnsignedInteger(b)) => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+pub fn sort_compare(left: &Value, right: &Value) -> Ordering {
+    match (left, right) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Less,
+        (_, Value::Null) => Ordering::Greater,
+        // Stored columns have a single non-null type and reject NaN. Partial
+        // comparison keeps -0.0 and 0.0 equal, as in scalar expressions.
+        _ => compare_non_null(left, right).unwrap_or(Ordering::Equal),
+    }
+}
+
+pub fn value_type(value: &Value) -> Option<DataType> {
+    match value {
+        Value::Null => None,
+        Value::Integer(_) => Some(DataType::Integer),
+        Value::Float(_) => Some(DataType::Float),
+        Value::String(_) => Some(DataType::Text),
+        Value::Boolean(_) => Some(DataType::Boolean),
+        Value::UnsignedInteger(_) => Some(DataType::UnsignedInteger),
+    }
+}
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NULL",
+        Value::String(_) => "text",
+        Value::Boolean(_) => "boolean",
+        Value::Integer(_) => "integer",
+        Value::Float(_) => "float",
+        Value::UnsignedInteger(_) => "unsigned integer",
+    }
+}
