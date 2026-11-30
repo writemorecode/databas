@@ -1,0 +1,26 @@
+---
+source: crates/query/tests/sql.rs
+expression: "actual.join(\"\\n\\n\")"
+---
+SELECT i.id, i.id + 10 FROM items AS i WHERE i.id > 0 ORDER BY i.category, i.label, i.id DESC LIMIT 3 OFFSET 1;
+id | (i.id + 10)
+[Integer(1), Integer(11)]
+[Integer(4), Integer(14)]
+[Integer(3), Integer(13)]
+
+SELECT * FROM items AS i WHERE i.id == 6;
+id | category | label
+[Integer(6), Integer(1), Null]
+
+SELECT 1 + 2 * 3, 5 < 9, 'text', 1.5 + 2.5;
+(1 + (2 * 3)) | (5 < 9) | text | (1.5 + 2.5)
+[Integer(7), Boolean(true), String("text"), Float(4.0)]
+
+SELECT id, label FROM items WHERE id >= 3 AND id < 3;
+id | label
+
+SELECT 1 / 0 FROM items ORDER BY label LIMIT 0;
+(1 / 0)
+
+SELECT id FROM items OFFSET 20;
+id

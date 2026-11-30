@@ -9,6 +9,7 @@ databas-sql-parser = { path = "../sql-parser" }
 thiserror = "2.0.18"
 
 [dev-dependencies]
+insta = { version = "1.49.0", default-features = false }
 tempfile = "3.25.0"
 
 [lints]

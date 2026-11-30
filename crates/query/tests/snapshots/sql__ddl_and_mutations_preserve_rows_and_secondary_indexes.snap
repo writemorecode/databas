@@ -1,0 +1,46 @@
+---
+source: crates/query/tests/sql.rs
+expression: "actual.join(\"\\n\\n\")"
+---
+CREATE TABLE items (id INT PRIMARY KEY, label TEXT, a INT, b INT);
+Schema affected.
+
+INSERT INTO items (label, b, a, id) VALUES ('old', 20, 10, 1), ('old', 40, 30, 2), ('keep', 60, 50, 3);
+3 rows affected.
+
+CREATE INDEX items_label ON items (label);
+Schema affected.
+
+SELECT id FROM items WHERE label == 'old' ORDER BY id;
+id
+[Integer(1)]
+[Integer(2)]
+
+UPDATE items SET label = 'new', a = b, b = a WHERE label == 'old';
+2 rows affected.
+
+SELECT * FROM items WHERE label == 'new' ORDER BY id;
+id | label | a | b
+[Integer(1), String("new"), Integer(20), Integer(10)]
+[Integer(2), String("new"), Integer(40), Integer(30)]
+
+SELECT id FROM items WHERE label == 'old';
+id
+
+DELETE FROM items WHERE label == 'new' AND id < 2;
+1 rows affected.
+
+SELECT id FROM items WHERE label == 'new';
+id
+[Integer(2)]
+
+DROP INDEX items_label;
+Schema affected.
+
+SELECT * FROM items ORDER BY id DESC;
+id | label | a | b
+[Integer(3), String("keep"), Integer(50), Integer(60)]
+[Integer(2), String("new"), Integer(40), Integer(30)]
+
+DROP TABLE items;
+Schema affected.
