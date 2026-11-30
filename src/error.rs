@@ -2,8 +2,7 @@ use std::io;
 
 use thiserror::Error;
 
-use crate::executor::ExecutorError;
-use crate::planner::PlannerError;
+use crate::query::{ExecutorError, PlannerError, QueryError};
 use crate::relational::error::RelationalError;
 use crate::session::SessionError;
 use crate::sql_parser::error::SQLError;
@@ -22,6 +21,16 @@ pub enum DatabaseError<'a> {
     Session(#[from] SessionError),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl From<QueryError> for DatabaseError<'_> {
+    fn from(error: QueryError) -> Self {
+        match error {
+            QueryError::Planning(error) => Self::Planner(error),
+            QueryError::Execution(error) => Self::Executor(error),
+            QueryError::Transaction(error) => Self::Storage(error),
+        }
+    }
 }
 
 impl<'a> From<SQLError<'a>> for DatabaseError<'a> {

@@ -1,22 +1,13 @@
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "fail the test on invalid fixtures or output"
+)]
 
-use databas_query::executor::{ExecutionOutput, Executor, ExecutorError};
-use databas_query::planner::{Planner, PlannerError};
-use databas_relational::{
-    ActiveTransaction, Database, RelationalError, StatementTransactionMode, Value,
-};
-use databas_sql_parser::parser::Parser;
+use databas_query::{self as query, ExecutorError, PlannerError, QueryError, QueryOutput};
+use databas_relational::{ActiveTransaction, Database, StatementTransactionMode, Value};
+use databas_sql_parser::parser::{Parser, stmt::Statement};
 use tempfile::TempDir;
-
-#[derive(Debug, thiserror::Error)]
-enum QueryError {
-    #[error(transparent)]
-    Planning(#[from] PlannerError),
-    #[error(transparent)]
-    Execution(#[from] ExecutorError),
-    #[error(transparent)]
-    Transaction(#[from] RelationalError),
-}
 
 struct TestDb {
     db: Database,
@@ -30,7 +21,7 @@ impl TestDb {
         Self { db, _dir: dir }
     }
 
-    fn execute(&self, sql: &str) -> Result<ExecutionOutput, QueryError> {
+    fn execute(&self, sql: &str) -> Result<QueryOutput, QueryError> {
         self.run(sql, None)
     }
 
@@ -38,17 +29,11 @@ impl TestDb {
         &self,
         sql: &str,
         tx: Option<&mut ActiveTransaction<'_>>,
-    ) -> Result<ExecutionOutput, QueryError> {
-        let statement = Parser::new(sql).stmt().unwrap();
-        let plan = Planner::new(&self.db).plan_physical_statement(&statement)?;
-        let mode = plan.transaction_mode();
-        let locks = plan.table_locks();
-        let work = |statement: &mut databas_relational::Statement<'_>| {
-            Ok(Executor::in_transaction(statement).execute(plan)?)
-        };
+    ) -> Result<QueryOutput, QueryError> {
+        let statement = parse(sql);
         match tx {
-            Some(tx) => tx.statement(mode, &locks, work),
-            None => self.db.transact(mode, &locks, work),
+            Some(tx) => query::execute_in(tx, &statement),
+            None => query::execute(&self.db, &statement),
         }
     }
 
@@ -60,24 +45,26 @@ impl TestDb {
 
     fn explain(&self, sql: &str) -> String {
         match self.execute(&format!("EXPLAIN {sql}")).unwrap() {
-            ExecutionOutput::Explain(plan) => plan,
+            QueryOutput::Explain(plan) => plan,
             other => panic!("expected a plan, got {other:?}"),
         }
     }
 }
 
-fn rows(output: ExecutionOutput) -> (Vec<String>, Vec<Result<Vec<Value>, ExecutorError>>) {
+fn parse(sql: &str) -> Statement<'_> {
+    Parser::new(sql).stmt().unwrap()
+}
+
+fn rows(output: QueryOutput) -> (Vec<String>, Vec<Result<Vec<Value>, ExecutorError>>) {
     match output {
-        ExecutionOutput::Rows { columns, rows } => {
-            (columns, rows.into_iter().map(|row| row.map(|row| row.values().to_vec())).collect())
-        }
+        QueryOutput::Rows { columns, rows } => (columns, rows),
         other => panic!("expected rows, got {other:?}"),
     }
 }
 
-fn transcript(output: ExecutionOutput) -> String {
+fn transcript(output: QueryOutput) -> String {
     match output {
-        ExecutionOutput::Rows { .. } => {
+        QueryOutput::Rows { .. } => {
             let (columns, rows) = rows(output);
             let mut lines = vec![columns.join(" | ")];
             lines.extend(rows.into_iter().map(|row| format!("{:?}", row.unwrap())));

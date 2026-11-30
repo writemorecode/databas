@@ -30,6 +30,11 @@ impl<'db> ActiveTransaction<'db> {
         Self { database, id, state: State::Active }
     }
 
+    /// Returns the database handle that owns this transaction.
+    pub fn database(&self) -> &'db Database {
+        self.database
+    }
+
     pub fn id(&self) -> TxnId {
         self.id
     }

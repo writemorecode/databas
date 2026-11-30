@@ -1,7 +1,7 @@
 pub mod client;
 pub mod core;
 pub mod error;
-pub use databas_query::{executor, planner};
+pub use databas_query as query;
 pub mod protocol;
 pub use databas_relational as relational;
 pub mod server;

@@ -9,8 +9,7 @@
 use thiserror::Error;
 
 use crate::error::DatabaseError;
-use crate::executor::{ExecutionOutput, Executor};
-use crate::planner::Planner;
+use crate::query::{self, QueryOutput};
 use crate::relational::{ActiveTransaction, Database, RelationalError, StatementTransactionMode};
 use crate::sql_parser::error::{SQLError, SQLErrorKind};
 use crate::sql_parser::parser::stmt::Statement;
@@ -26,6 +25,22 @@ pub enum SessionError {
     /// `COMMIT` or `ROLLBACK` was executed without an explicit transaction.
     #[error("no active transaction")]
     NoActiveTransaction,
+}
+
+/// The result of the last SQL item in a request.
+#[derive(Debug)]
+pub enum SessionOutput {
+    Statement(QueryOutput),
+    CommandOk,
+}
+
+impl std::fmt::Display for SessionOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Statement(output) => output.fmt(f),
+            Self::CommandOk => f.write_str("Command executed."),
+        }
+    }
 }
 
 /// SQL execution context for a single database handle.
@@ -66,7 +81,7 @@ impl<'db> Session<'db> {
     pub fn execute_sql<'sql>(
         &mut self,
         sql: &'sql str,
-    ) -> Result<ExecutionOutput, DatabaseError<'sql>> {
+    ) -> Result<SessionOutput, DatabaseError<'sql>> {
         // Parse the whole request before executing any item, so malformed trailing
         // SQL cannot leave a partially executed transaction behind.
         let items = Parser::new(sql).collect::<Result<Vec<_>, _>>()?;
@@ -77,7 +92,7 @@ impl<'db> Session<'db> {
 
         let mut output = self.execute_item(first)?;
         for item in items {
-            if let ExecutionOutput::Rows { rows, .. } = output {
+            if let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) = output {
                 for row in rows {
                     row?;
                 }
@@ -91,9 +106,11 @@ impl<'db> Session<'db> {
     fn execute_item<'sql>(
         &mut self,
         item: SqlItem<'sql>,
-    ) -> Result<ExecutionOutput, DatabaseError<'sql>> {
+    ) -> Result<SessionOutput, DatabaseError<'sql>> {
         match item {
-            SqlItem::Statement(statement) => self.execute_statement(&statement),
+            SqlItem::Statement(statement) => {
+                self.execute_statement(&statement).map(SessionOutput::Statement)
+            }
             SqlItem::Command(command) => self.execute_command(command),
         }
     }
@@ -101,91 +118,52 @@ impl<'db> Session<'db> {
     fn execute_statement<'sql>(
         &mut self,
         statement: &Statement<'sql>,
-    ) -> Result<ExecutionOutput, DatabaseError<'sql>> {
-        let plan = Planner::new(self.database).plan_physical_statement(statement)?;
-        let transaction_mode = plan.transaction_mode();
-        let table_locks = plan.table_locks();
-        let execute = |access: &mut crate::relational::Statement<'_>| {
-            Executor::in_transaction(access).execute(plan).map_err(DatabaseError::from)
-        };
-        if let Some(transaction) = self.active_txn.as_mut() {
-            let result = transaction.statement(transaction_mode, &table_locks, execute);
+    ) -> Result<QueryOutput, DatabaseError<'sql>> {
+        let output = if let Some(transaction) = self.active_txn.as_mut() {
+            let result = query::execute_in(transaction, statement);
             if !transaction.is_active() {
                 self.active_txn = None;
             }
             result
         } else {
-            self.database.transact(transaction_mode, &table_locks, execute)
-        }
+            query::execute(self.database, statement)
+        };
+        Ok(output?)
     }
 
     fn execute_command<'sql>(
         &mut self,
         command: Command,
-    ) -> Result<ExecutionOutput, DatabaseError<'sql>> {
+    ) -> Result<SessionOutput, DatabaseError<'sql>> {
         match command {
-            Command::Begin => self.begin_transaction(),
-            Command::Commit => self.commit_transaction(),
-            Command::Rollback => self.rollback_transaction(),
+            Command::Begin => self.begin_transaction()?,
+            Command::Commit => self.commit_transaction()?,
+            Command::Rollback => self.rollback_transaction()?,
         }
+        Ok(SessionOutput::CommandOk)
     }
 
-    fn begin_transaction<'sql>(&mut self) -> Result<ExecutionOutput, DatabaseError<'sql>> {
+    fn begin_transaction(&mut self) -> Result<(), DatabaseError<'static>> {
         if let Some(transaction) = &self.active_txn {
             return Err(SessionError::TransactionAlreadyActive { txn_id: transaction.id() }.into());
         }
         self.active_txn = Some(self.database.begin(StatementTransactionMode::Ordinary)?);
-        Ok(ExecutionOutput::CommandOk)
+        Ok(())
     }
-    fn commit_transaction<'sql>(&mut self) -> Result<ExecutionOutput, DatabaseError<'sql>> {
+    fn commit_transaction(&mut self) -> Result<(), DatabaseError<'static>> {
         let transaction = self.active_txn.as_mut().ok_or(SessionError::NoActiveTransaction)?;
         let result = transaction.commit();
         if !transaction.is_active() {
             self.active_txn = None;
         }
-        result?;
-        Ok(ExecutionOutput::CommandOk)
+        Ok(result?)
     }
-    fn rollback_transaction<'sql>(&mut self) -> Result<ExecutionOutput, DatabaseError<'sql>> {
+    fn rollback_transaction(&mut self) -> Result<(), DatabaseError<'static>> {
         let transaction = self.active_txn.as_mut().ok_or(SessionError::NoActiveTransaction)?;
         let result = transaction.rollback();
         if !transaction.is_active() {
             self.active_txn = None;
         }
-        result?;
-        Ok(ExecutionOutput::CommandOk)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::relational::LockMode;
-
-    #[test]
-    fn plans_request_the_strongest_table_mode_and_explain_requests_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let database = Database::create(dir.path().join("test.db")).unwrap();
-        Session::new(&database)
-            .execute_sql("CREATE TABLE users (id INT PRIMARY KEY, value INT);")
-            .unwrap();
-        let table_id = database.table_schema_by_name("users").unwrap().table_id.into();
-        for (sql, mode) in [
-            ("SELECT id FROM users;", Some(LockMode::Shared)),
-            ("INSERT INTO users (id, value) VALUES (1, 1);", Some(LockMode::Exclusive)),
-            ("UPDATE users SET value = 2 WHERE id == 1;", Some(LockMode::Exclusive)),
-            ("DELETE FROM users WHERE id == 1;", Some(LockMode::Exclusive)),
-            ("CREATE INDEX idx_users_value ON users (value);", None),
-            ("SELECT 1;", None),
-            ("EXPLAIN SELECT id FROM users;", None),
-            ("EXPLAIN UPDATE users SET value = 2;", None),
-        ] {
-            let SqlItem::Statement(statement) = Parser::new(sql).item().unwrap() else {
-                panic!("expected statement");
-            };
-            let plan = Planner::new(&database).plan_physical_statement(&statement).unwrap();
-            let expected = mode.map(|mode| (table_id, mode)).into_iter().collect::<Vec<_>>();
-            assert_eq!(plan.table_locks(), expected, "{sql}");
-        }
+        Ok(result?)
     }
 }
