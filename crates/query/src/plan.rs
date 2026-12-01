@@ -27,17 +27,20 @@ impl Plan {
         }
     }
 
-    // Executable statements access at most one table. EXPLAIN and pruned
-    // SELECTs do not open scans; mutations still lock their target exclusively.
-    pub fn lock(&self) -> Option<(TableId, LockMode)> {
-        let (table, mode) = match self {
-            Self::Select(Select { source: Source::Scan { table, .. }, .. }) => {
-                (table, LockMode::Shared)
+    // Admission sorts and deduplicates these requests (including self-joins).
+    pub fn locks(&self) -> Vec<(TableId, LockMode)> {
+        match self {
+            Self::Select(Select { source: Source::From { table, joins, .. }, .. }) => {
+                std::iter::once(table)
+                    .chain(joins.iter().map(|join| &join.table))
+                    .map(|table| (table.table_id.into(), LockMode::Shared))
+                    .collect()
             }
-            Self::Insert { table, .. } | Self::Mutate { table, .. } => (table, LockMode::Exclusive),
-            _ => return None,
-        };
-        Some((table.table_id.into(), mode))
+            Self::Insert { table, .. } | Self::Mutate { table, .. } => {
+                vec![(table.table_id.into(), LockMode::Exclusive)]
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -55,7 +58,15 @@ pub struct Select {
 pub enum Source {
     Empty,
     OneRow,
-    Scan { table: TableSchema, access: Access },
+    From { table: TableSchema, access: Access, joins: Vec<Join> },
+}
+
+/// One inner join appends its table's columns to the accumulated left row.
+/// The ON predicate uses slots in that concatenated row.
+pub struct Join {
+    pub table: TableSchema,
+    pub qualifier: String,
+    pub predicate: Option<Expr>,
 }
 
 pub enum Access {

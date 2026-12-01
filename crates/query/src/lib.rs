@@ -52,7 +52,7 @@ impl std::fmt::Display for QueryOutput {
 /// A failed mutation rolls back all its changes.
 pub fn execute(database: &Database, statement: &Statement<'_>) -> Result<QueryOutput, QueryError> {
     let plan = bind::compile(database, statement)?;
-    database.transact(plan.mode(), plan.lock().as_slice(), |access| Ok(execute::run(plan, access)?))
+    database.transact(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
 }
 
 /// Executes one statement inside an existing transaction. A failed mutation
@@ -63,6 +63,5 @@ pub fn execute_in(
     statement: &Statement<'_>,
 ) -> Result<QueryOutput, QueryError> {
     let plan = bind::compile(transaction.database(), statement)?;
-    transaction
-        .statement(plan.mode(), plan.lock().as_slice(), |access| Ok(execute::run(plan, access)?))
+    transaction.statement(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
 }

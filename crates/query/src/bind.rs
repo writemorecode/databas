@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use crate::PlannerError;
 use crate::access::{ScanChoice, select_access, table_filter};
 use crate::expression::{Column, Expr};
-use crate::plan::{Assignment, Mutation, Plan, SchemaChange, Select, SortTerm, Source};
+use crate::plan::{
+    Access, Assignment, Join, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
+};
 use crate::relational::{
     ColumnSchema, DataType, Database, InvalidArgumentError, RelationalError, TableSchema,
     TupleSchema, Value,
@@ -143,7 +145,7 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
     }
 
     // Bind each ON clause against just the relations visible at that join.
-    // Joins cannot execute yet, but a provably empty inner join needs no input.
+    let mut conditions = Vec::with_capacity(joined.len());
     let mut width = base.as_ref().map_or(0, |table| table.row.columns.len());
     let mut empty = query.limit == Some(0);
     for (join, table) in query.joins.iter().zip(&joined) {
@@ -153,7 +155,9 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
         }
         scope.push(Relation { table, qualifier, start: width });
         width += table.row.columns.len();
-        empty |= is_false(&bind_expr(&join.condition, &scope)?.fold());
+        let condition = bind_filter(Some(&join.condition), &scope)?;
+        empty |= condition.as_ref().is_some_and(is_false);
+        conditions.push(condition);
     }
     let predicate = bind_filter(query.where_clause.as_ref(), &scope)?;
     empty |= predicate.as_ref().is_some_and(is_false);
@@ -163,21 +167,32 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
     if empty {
         return Ok(Select::empty(columns));
     }
-    if !joined.is_empty() {
-        return Err(PlannerError::UnsupportedJoin);
-    }
-
     let (source, predicate, ordered) = if let Some(table) = base {
-        let order = match sort.as_slice() {
-            [term] => Some(term),
-            _ => None,
-        };
-        let Some(ScanChoice { access, predicate, ordered }) =
-            select_access(database, &table, predicate, order)?
-        else {
-            return Ok(Select::empty(columns));
-        };
-        (Source::Scan { table, access }, predicate, ordered)
+        let joins: Vec<_> = joined
+            .into_iter()
+            .zip(query.joins.iter().zip(conditions))
+            .map(|(table, (join, predicate))| Join {
+                table,
+                qualifier: join.table.qualifier().to_owned(),
+                predicate,
+            })
+            .collect();
+        // WHERE belongs after all ON predicates: moving it to the outer scan
+        // could skip errors that would otherwise be evaluated by a join.
+        if !joins.is_empty() {
+            (Source::From { table, access: Access::Full, joins }, predicate, false)
+        } else {
+            let order = match sort.as_slice() {
+                [term] => Some(term),
+                _ => None,
+            };
+            let Some(ScanChoice { access, predicate, ordered }) =
+                select_access(database, &table, predicate, order)?
+            else {
+                return Ok(Select::empty(columns));
+            };
+            (Source::From { table, access, joins }, predicate, ordered)
+        }
     } else {
         (Source::OneRow, predicate, false)
     };

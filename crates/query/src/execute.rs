@@ -8,6 +8,7 @@ use crate::relational::{Row, ScanDirection, Statement, TableSchema, Value};
 use crate::sql_parser::parser::stmt::select::Ordering;
 use crate::{ExecutorError, QueryOutput};
 
+mod join;
 mod scan;
 
 type Result<T> = std::result::Result<T, ExecutorError>;
@@ -51,8 +52,13 @@ fn select(query: Select, statement: &Statement<'_>) -> Result<QueryOutput> {
     let rows = match &query.source {
         Source::Empty => Vec::new(),
         Source::OneRow => select_rows(std::iter::once(Ok(Vec::new())), &query)?,
-        Source::Scan { table, access } => {
-            select_rows(scan::open_access(statement, table, access)?, &query)?
+        Source::From { table, access, joins } => {
+            let rows = scan::open_access(statement, table, access)?;
+            if joins.is_empty() {
+                select_rows(rows, &query)?
+            } else {
+                select_rows(join::apply(statement, rows, joins), &query)?
+            }
         }
     };
     Ok(QueryOutput::Rows { columns: query.columns, rows })

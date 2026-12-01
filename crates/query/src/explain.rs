@@ -42,18 +42,25 @@ impl Display for Pipeline<'_> {
                 match &query.source {
                     Source::Empty => line(format_args!("Empty")),
                     Source::OneRow => line(format_args!("OneRow")),
-                    Source::Scan { table, access } => match access {
-                        Access::Full => line(format_args!("FullTableScan table={}", table.name)),
-                        Access::Primary { range, direction } => {
-                            line(format_args!("{}", Primary(&table.name, range, direction)))
+                    Source::From { table, access, joins } => {
+                        for join in joins.iter().rev() {
+                            line(format_args!("{}", NestedLoop(join)))?;
                         }
-                        Access::Secondary { index, column, range, direction } => {
-                            line(format_args!(
-                                "SecondaryIndexScan table={} index={} column={column} range=[{range}] direction={direction}",
-                                table.name, index.name,
-                            ))
+                        match access {
+                            Access::Full => {
+                                line(format_args!("FullTableScan table={}", table.name))
+                            }
+                            Access::Primary { range, direction } => {
+                                line(format_args!("{}", Primary(&table.name, range, direction)))
+                            }
+                            Access::Secondary { index, column, range, direction } => {
+                                line(format_args!(
+                                    "SecondaryIndexScan table={} index={} column={column} range=[{range}] direction={direction}",
+                                    table.name, index.name,
+                                ))
+                            }
                         }
-                    },
+                    }
                 }
             }
             Plan::Mutate { table, input, mutation } => {
@@ -78,6 +85,23 @@ impl Display for Pipeline<'_> {
             // Binding only calls describe for SELECT, UPDATE and DELETE.
             _ => Err(fmt::Error),
         }
+    }
+}
+
+struct NestedLoop<'a>(&'a crate::plan::Join);
+
+impl Display for NestedLoop<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let join = self.0;
+        write!(
+            f,
+            "NestedLoopJoin type=inner table={} qualifier={} inner=FullTableScan",
+            join.table.name, join.qualifier
+        )?;
+        if let Some(predicate) = &join.predicate {
+            write!(f, " on={predicate}")?;
+        }
+        Ok(())
     }
 }
 
