@@ -3,10 +3,12 @@
 use std::cmp::Ordering as Cmp;
 
 use crate::expression::{Expr, sort_compare};
-use crate::plan::{Access, Mutation, Plan, SchemaChange, Select, SortTerm, Source, TableFilter};
+use crate::plan::{Mutation, Plan, SchemaChange, Select, SortTerm, Source, TableFilter};
 use crate::relational::{Row, ScanDirection, Statement, TableSchema, Value};
 use crate::sql_parser::parser::stmt::select::Ordering;
 use crate::{ExecutorError, QueryOutput};
+
+mod scan;
 
 type Result<T> = std::result::Result<T, ExecutorError>;
 
@@ -49,27 +51,11 @@ fn select(query: Select, statement: &Statement<'_>) -> Result<QueryOutput> {
     let rows = match &query.source {
         Source::Empty => Vec::new(),
         Source::OneRow => select_rows(std::iter::once(Ok(Vec::new())), &query)?,
-        Source::Scan { table, access } => match access {
-            Access::Full => {
-                let rows =
-                    statement.table_scan(table, Default::default(), ScanDirection::Forward)?;
-                select_rows(rows.map(values), &query)?
-            }
-            Access::Primary { range, direction } => {
-                let rows = statement.table_scan(table, *range, scan_direction(direction))?;
-                select_rows(rows.map(values), &query)?
-            }
-            Access::Secondary { index, range, direction, .. } => {
-                let rows = statement.index_scan(table, index, range, scan_direction(direction))?;
-                select_rows(rows.map(values), &query)?
-            }
-        },
+        Source::Scan { table, access } => {
+            select_rows(scan::open_access(statement, table, access)?, &query)?
+        }
     };
     Ok(QueryOutput::Rows { columns: query.columns, rows })
-}
-
-fn values(row: crate::relational::RelationalResult<Row>) -> Result<Vec<Value>> {
-    Ok(row?.values)
 }
 
 fn select_rows(
@@ -213,11 +199,4 @@ fn mutate(
         }
     };
     Ok(QueryOutput::RowsAffected(count as u64))
-}
-
-fn scan_direction(direction: &Ordering) -> ScanDirection {
-    match direction {
-        Ordering::Ascending => ScanDirection::Forward,
-        Ordering::Descending => ScanDirection::Reverse,
-    }
 }
