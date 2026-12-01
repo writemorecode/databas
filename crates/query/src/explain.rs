@@ -2,7 +2,9 @@
 
 use std::fmt::{self, Display};
 
-use crate::plan::{Access, Assignment, Mutation, Plan, SortTerm, Source};
+use crate::plan::{
+    Access, Assignment, Join, JoinAccess, KeyComparison, Mutation, Plan, Probe, SortTerm, Source,
+};
 use crate::relational::TableKeyRange;
 use crate::sql_parser::parser::stmt::select::Ordering;
 
@@ -88,20 +90,52 @@ impl Display for Pipeline<'_> {
     }
 }
 
-struct NestedLoop<'a>(&'a crate::plan::Join);
+struct NestedLoop<'a>(&'a Join);
 
 impl Display for NestedLoop<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let join = self.0;
         write!(
             f,
-            "NestedLoopJoin type=inner table={} qualifier={} inner=FullTableScan",
+            "NestedLoopJoin type=inner table={} qualifier={}",
             join.table.name, join.qualifier
         )?;
+        match &join.access {
+            JoinAccess::Full => f.write_str(" inner=FullTableScan")?,
+            JoinAccess::Primary(probe) => {
+                let name = if probe.kind.is_equality() {
+                    "PrimaryKeyLookup"
+                } else {
+                    "PrimaryKeyRangeScan"
+                };
+                write!(f, " inner={name} probe=[{probe}]")?;
+            }
+            JoinAccess::Secondary { index, probe } => {
+                let name = if probe.kind.is_equality() {
+                    "SecondaryIndexLookup"
+                } else {
+                    "SecondaryIndexScan"
+                };
+                write!(f, " inner={name} index={} probe=[{probe}]", index.name)?;
+            }
+        }
         if let Some(predicate) = &join.predicate {
             write!(f, " on={predicate}")?;
         }
         Ok(())
+    }
+}
+
+impl Display for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let op = match self.kind {
+            KeyComparison::Equal => "==",
+            KeyComparison::Lower(false) => ">",
+            KeyComparison::Lower(true) => ">=",
+            KeyComparison::Upper(false) => "<",
+            KeyComparison::Upper(true) => "<=",
+        };
+        write!(f, "{} {op} {}", self.column, self.key)
     }
 }
 

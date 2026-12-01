@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::PlannerError;
-use crate::access::{ScanChoice, select_access, table_filter};
+use crate::access::{ScanChoice, join_access, select_access, table_filter};
 use crate::expression::{Column, Expr};
 use crate::plan::{
     Access, Assignment, Join, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
@@ -154,10 +154,10 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
             return Err(PlannerError::DuplicateTableQualifier { qualifier: qualifier.to_owned() });
         }
         scope.push(Relation { table, qualifier, start: width });
-        width += table.row.columns.len();
         let condition = bind_filter(Some(&join.condition), &scope)?;
         empty |= condition.as_ref().is_some_and(is_false);
-        conditions.push(condition);
+        conditions.push((width, condition));
+        width += table.row.columns.len();
     }
     let predicate = bind_filter(query.where_clause.as_ref(), &scope)?;
     empty |= predicate.as_ref().is_some_and(is_false);
@@ -168,15 +168,14 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
         return Ok(Select::empty(columns));
     }
     let (source, predicate, ordered) = if let Some(table) = base {
-        let joins: Vec<_> = joined
+        let joins = joined
             .into_iter()
             .zip(query.joins.iter().zip(conditions))
-            .map(|(table, (join, predicate))| Join {
-                table,
-                qualifier: join.table.qualifier().to_owned(),
-                predicate,
+            .map(|(table, (join, (start, predicate)))| {
+                let access = join_access(database, &table, start, predicate.as_ref())?;
+                Ok(Join { table, qualifier: join.table.qualifier().to_owned(), access, predicate })
             })
-            .collect();
+            .collect::<Result<Vec<_>, PlannerError>>()?;
         // WHERE belongs after all ON predicates: moving it to the outer scan
         // could skip errors that would otherwise be evaluated by a join.
         if !joins.is_empty() {
@@ -325,6 +324,7 @@ impl<'a> Relation<'a> {
             qualifier: self.qualifier.to_owned(),
             name: schema.name.clone(),
             data_type: schema.data_type,
+            nullable: schema.nullable,
         }
     }
 }

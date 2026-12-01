@@ -8,11 +8,13 @@ use crate::ExecutorError;
 use crate::relational::{DataType, Value};
 use crate::sql_parser::parser::op::Op;
 
+#[derive(Clone)]
 pub struct Column {
     pub slot: usize,
     pub qualifier: String,
     pub name: String,
     pub data_type: DataType,
+    pub nullable: bool,
 }
 
 impl Column {

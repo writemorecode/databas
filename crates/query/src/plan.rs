@@ -2,8 +2,8 @@
 
 use crate::expression::{Column, Expr};
 use crate::relational::{
-    IndexSchema, IndexValueRange, LockMode, StatementTransactionMode, TableId, TableKeyRange,
-    TableSchema, TupleSchema, Value,
+    IndexSchema, IndexValueBound, IndexValueRange, LockMode, StatementTransactionMode, TableId,
+    TableKey, TableKeyBound, TableKeyRange, TableSchema, TupleSchema, Value,
 };
 use crate::sql_parser::parser::stmt::select::Ordering;
 
@@ -66,7 +66,61 @@ pub enum Source {
 pub struct Join {
     pub table: TableSchema,
     pub qualifier: String,
+    pub access: JoinAccess,
     pub predicate: Option<Expr>,
+}
+
+pub enum JoinAccess {
+    Full,
+    Primary(Probe),
+    Secondary { index: IndexSchema, probe: Probe },
+}
+
+/// Restrict the right-hand scan by comparing its column to a value known
+/// before that scan opens. The full ON predicate is still evaluated.
+pub struct Probe {
+    pub column: Column,
+    pub key: Expr,
+    pub kind: KeyComparison,
+}
+
+#[derive(Clone, Copy)]
+pub enum KeyComparison {
+    Equal,
+    Lower(bool),
+    Upper(bool),
+}
+
+impl KeyComparison {
+    pub fn is_equality(self) -> bool {
+        matches!(self, Self::Equal)
+    }
+
+    pub fn table_range(self, key: TableKey) -> TableKeyRange {
+        let (lower, upper) = self.bounds(|inclusive| {
+            if inclusive { TableKeyBound::Inclusive(key) } else { TableKeyBound::Exclusive(key) }
+        });
+        TableKeyRange { lower, upper }
+    }
+
+    pub fn index_range(self, value: &Value) -> IndexValueRange {
+        let (lower, upper) = self.bounds(|inclusive| {
+            if inclusive {
+                IndexValueBound::Inclusive(value.clone())
+            } else {
+                IndexValueBound::Exclusive(value.clone())
+            }
+        });
+        IndexValueRange { lower, upper }
+    }
+
+    fn bounds<B>(self, bound: impl Fn(bool) -> B) -> (Option<B>, Option<B>) {
+        match self {
+            Self::Equal => (Some(bound(true)), Some(bound(true))),
+            Self::Lower(inclusive) => (Some(bound(inclusive)), None),
+            Self::Upper(inclusive) => (None, Some(bound(inclusive))),
+        }
+    }
 }
 
 pub enum Access {
