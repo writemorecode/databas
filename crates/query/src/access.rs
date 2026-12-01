@@ -2,13 +2,17 @@
 
 use crate::PlannerError;
 use crate::expression::{Column, Expr};
-use crate::plan::{Access, SortTerm, TableFilter};
+use crate::plan::{Access, KeyComparison, SortTerm, TableFilter};
 use crate::relational::{
     DataType, Database, IndexSchema, IndexValueRange, TableKeyBound, TableKeyRange, TableSchema,
     Value,
 };
 use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::select::Ordering;
+
+mod probe;
+
+pub use probe::join_access;
 
 pub struct ScanChoice {
     pub access: Access,
@@ -41,8 +45,8 @@ pub fn select_access(
         Vec::new()
     };
     let ordered_index = order.and_then(|term| {
-        nonnullable(table, &term.column)
-            .then(|| indexes.iter().find(|index| indexes_column(index, table, &term.column)))
+        (!term.column.nullable)
+            .then(|| indexes.iter().find(|index| indexes_column(index, table, term.column.slot)))
             .flatten()
             .map(|index| (index, term))
     });
@@ -50,7 +54,16 @@ pub fn select_access(
         && !indexes.is_empty()
     {
         let mut prefix = Vec::new();
-        comparison_prefix(table, filter, &mut prefix);
+        visit_conjuncts(filter, &mut |expr| {
+            if let Some(comparison) = comparison(expr)
+                && !comparison.column.nullable
+            {
+                prefix.push(comparison);
+                true
+            } else {
+                false
+            }
+        });
         let bounded_ordered = ordered_index.and_then(|(index, term)| {
             index_range(&prefix, &term.column).map(|range| (index, &term.column, range))
         });
@@ -59,7 +72,7 @@ pub fn select_access(
                 let column = comparison.column;
                 indexes
                     .iter()
-                    .find(|index| indexes_column(index, table, column))
+                    .find(|index| indexes_column(index, table, column.slot))
                     .map(|index| (index, column))
             })?;
             Some((index, column, index_range(&prefix, column)?))
@@ -93,13 +106,9 @@ fn secondary(
     Access::Secondary { index: index.clone(), column: column.to_string(), range, direction }
 }
 
-fn indexes_column(index: &IndexSchema, table: &TableSchema, column: &Column) -> bool {
-    matches!(index.columns.as_slice(), [key] if key.source_column_ordinal == column.slot)
+fn indexes_column(index: &IndexSchema, table: &TableSchema, slot: usize) -> bool {
+    matches!(index.columns.as_slice(), [key] if key.source_column_ordinal == slot)
         && index.table_id == table.table_id
-}
-
-fn nonnullable(table: &TableSchema, column: &Column) -> bool {
-    table.row.columns.get(column.slot).is_some_and(|schema| !schema.nullable)
 }
 
 fn has_primary_key(table: &TableSchema) -> bool {
@@ -149,43 +158,21 @@ fn primary_prefix(expr: Expr) -> (TableKeyRange, Option<Expr>) {
             if let Some(Comparison { column, value: Value::Integer(key), kind }) = comparison(&expr)
                 && column.slot == 0
             {
-                let cut = |inclusive| {
-                    if inclusive {
-                        TableKeyBound::Inclusive(*key)
-                    } else {
-                        TableKeyBound::Exclusive(*key)
-                    }
-                };
-                let (lower, upper) = match kind {
-                    Kind::Equal => (Some(cut(true)), Some(cut(true))),
-                    Kind::Lower(inclusive) => (Some(cut(inclusive)), None),
-                    Kind::Upper(inclusive) => (None, Some(cut(inclusive))),
-                };
-                return (TableKeyRange { lower, upper }, None);
+                return (kind.table_range(*key), None);
             }
             (TableKeyRange::unbounded(), Some(expr))
         }
     }
 }
 
-// Unlike a primary-key scan, a secondary scan retains the original predicate
-// as a residual. Stop collecting bounds at the first potentially failing
-// comparison (nullable columns can fail even on a type-matched literal).
-fn comparison_prefix<'a>(
-    table: &TableSchema,
-    expr: &'a Expr,
-    out: &mut Vec<Comparison<'a>>,
-) -> bool {
-    if let Expr::Binary { left, op: Op::And, right } = expr {
-        return comparison_prefix(table, left, out) && comparison_prefix(table, right, out);
-    }
-    if let Some(comparison) = comparison(expr)
-        && nonnullable(table, comparison.column)
-    {
-        out.push(comparison);
-        true
-    } else {
-        false
+// Visit AND terms in evaluation order. Only use later terms as bounds if
+// the consumer can prove earlier terms cannot fail.
+fn visit_conjuncts<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr) -> bool) -> bool {
+    match expr {
+        Expr::Binary { left, op: Op::And, right } => {
+            visit_conjuncts(left, visit) && visit_conjuncts(right, visit)
+        }
+        expr => visit(expr),
     }
 }
 
@@ -195,12 +182,16 @@ fn index_range(prefix: &[Comparison<'_>], column: &Column) -> Option<IndexValueR
         let range = range.get_or_insert_with(IndexValueRange::default);
         let value = comparison.value;
         match comparison.kind {
-            Kind::Equal => {
+            KeyComparison::Equal => {
                 range.intersect_lower(value.clone(), true).ok()?;
                 range.intersect_upper(value.clone(), true).ok()?;
             }
-            Kind::Lower(inclusive) => range.intersect_lower(value.clone(), inclusive).ok()?,
-            Kind::Upper(inclusive) => range.intersect_upper(value.clone(), inclusive).ok()?,
+            KeyComparison::Lower(inclusive) => {
+                range.intersect_lower(value.clone(), inclusive).ok()?
+            }
+            KeyComparison::Upper(inclusive) => {
+                range.intersect_upper(value.clone(), inclusive).ok()?
+            }
         }
     }
     range
@@ -209,13 +200,18 @@ fn index_range(prefix: &[Comparison<'_>], column: &Column) -> Option<IndexValueR
 struct Comparison<'a> {
     column: &'a Column,
     value: &'a Value,
-    kind: Kind,
+    kind: KeyComparison,
 }
 
-enum Kind {
-    Equal,
-    Lower(bool),
-    Upper(bool),
+fn key_comparison(op: Op, reversed: bool) -> Option<KeyComparison> {
+    Some(match (op, reversed) {
+        (Op::EqualsEquals, _) => KeyComparison::Equal,
+        (Op::GreaterThan, false) | (Op::LessThan, true) => KeyComparison::Lower(false),
+        (Op::GreaterThanOrEqual, false) | (Op::LessThanOrEqual, true) => KeyComparison::Lower(true),
+        (Op::LessThan, false) | (Op::GreaterThan, true) => KeyComparison::Upper(false),
+        (Op::LessThanOrEqual, false) | (Op::GreaterThanOrEqual, true) => KeyComparison::Upper(true),
+        _ => return None,
+    })
 }
 
 fn comparison(expr: &Expr) -> Option<Comparison<'_>> {
@@ -228,13 +224,6 @@ fn comparison(expr: &Expr) -> Option<Comparison<'_>> {
     if crate::expression::value_type(value) != Some(column.data_type) {
         return None;
     }
-    let kind = match (op, reversed) {
-        (Op::EqualsEquals, _) => Kind::Equal,
-        (Op::GreaterThan, false) | (Op::LessThan, true) => Kind::Lower(false),
-        (Op::GreaterThanOrEqual, false) | (Op::LessThanOrEqual, true) => Kind::Lower(true),
-        (Op::LessThan, false) | (Op::GreaterThan, true) => Kind::Upper(false),
-        (Op::LessThanOrEqual, false) | (Op::GreaterThanOrEqual, true) => Kind::Upper(true),
-        _ => return None,
-    };
+    let kind = key_comparison(*op, reversed)?;
     Some(Comparison { column, value, kind })
 }

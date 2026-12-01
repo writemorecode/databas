@@ -13,11 +13,11 @@ pub(super) enum Bounds<'a> {
     Index(&'a IndexSchema, &'a IndexValueRange),
 }
 
-pub(super) fn open_access<'stmt>(
-    statement: &'stmt Statement<'_>,
+pub(super) fn open_access<'stmt, 'db>(
+    statement: &'stmt Statement<'db>,
     table: &TableSchema,
     access: &Access,
-) -> Result<impl Iterator<Item = Result<Vec<Value>>> + 'stmt> {
+) -> Result<impl Iterator<Item = Result<Vec<Value>>> + use<'stmt, 'db>> {
     let (bounds, direction) = match access {
         Access::Full => (Bounds::Table(TableKeyRange::unbounded()), &Ordering::Ascending),
         Access::Primary { range, direction } => (Bounds::Table(*range), direction),
@@ -32,12 +32,12 @@ pub(super) fn open_access<'stmt>(
     open(statement, table, bounds, direction)
 }
 
-pub(super) fn open<'stmt>(
-    statement: &'stmt Statement<'_>,
+pub(super) fn open<'stmt, 'db>(
+    statement: &'stmt Statement<'db>,
     table: &TableSchema,
     bounds: Bounds<'_>,
     direction: ScanDirection,
-) -> Result<impl Iterator<Item = Result<Vec<Value>>> + 'stmt> {
+) -> Result<impl Iterator<Item = Result<Vec<Value>>> + use<'stmt, 'db>> {
     enum Cursor<T, I> {
         Table(T),
         Index(I),

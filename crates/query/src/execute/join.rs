@@ -2,7 +2,8 @@
 //! and its right cursor; LIMIT can stop without opening the remaining scans.
 
 use super::{Result, filter, scan};
-use crate::plan::Join;
+use crate::expression::value_type;
+use crate::plan::{Join, JoinAccess, Probe};
 use crate::relational::{ScanDirection, Statement, TableKeyRange, Value};
 
 type Rows<'a> = Box<dyn Iterator<Item = Result<Vec<Value>>> + 'a>;
@@ -30,12 +31,7 @@ fn nested_loop<'a>(
 ) -> impl Iterator<Item = Result<Vec<Value>>> + 'a {
     outer.flat_map(move |left| {
         let joined = left.and_then(|left| {
-            let inner = scan::open(
-                statement,
-                &join.table,
-                scan::Bounds::Table(TableKeyRange::unbounded()),
-                ScanDirection::Forward,
-            )?;
+            let inner = open_inner(statement, join, &left)?;
             Ok(inner.map(move |right| {
                 let mut row = right?;
                 // Allocate once for the concatenation and move the inner values.
@@ -51,4 +47,43 @@ fn nested_loop<'a>(
         };
         rows.into_iter().flatten().chain(error)
     })
+}
+
+fn open_inner<'stmt, 'db>(
+    statement: &'stmt Statement<'db>,
+    join: &Join,
+    left: &[Value],
+) -> Result<impl Iterator<Item = Result<Vec<Value>>> + use<'stmt, 'db>> {
+    let direction = ScanDirection::Forward;
+    let table = &join.table;
+    match &join.access {
+        JoinAccess::Primary(probe) => {
+            if let Some(Value::Integer(key)) = probe_key(probe, left).as_deref() {
+                let bounds = scan::Bounds::Table(probe.kind.table_range(*key));
+                return scan::open(statement, table, bounds, direction);
+            }
+        }
+        JoinAccess::Secondary { index, probe } => {
+            if let Some(key) = probe_key(probe, left) {
+                let range = probe.kind.index_range(&key);
+                return scan::open(statement, table, scan::Bounds::Index(index, &range), direction);
+            }
+        }
+        JoinAccess::Full => {}
+    }
+    scan::open(statement, table, scan::Bounds::Table(TableKeyRange::unbounded()), direction)
+}
+
+fn probe_key<'a>(probe: &'a Probe, left: &'a [Value]) -> Option<std::borrow::Cow<'a, Value>> {
+    // If a probe key cannot be read or encoded, let the original ON expression
+    // handle it in evaluation order (and only if there are candidate pairs).
+    match probe.key.eval(left) {
+        Ok(value)
+            if value_type(&value) == Some(probe.column.data_type)
+                && !matches!(value.as_ref(), Value::Float(value) if value.is_nan()) =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }
 }
