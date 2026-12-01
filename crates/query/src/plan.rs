@@ -61,11 +61,12 @@ pub enum Source {
     From { table: TableSchema, access: Access, joins: Vec<Join> },
 }
 
-/// One inner join appends its table's columns to the accumulated left row.
-/// The ON predicate uses slots in that concatenated row.
+/// One inner join concatenates the two rows in SQL column order. The ON
+/// predicate uses slots in that concatenated row, not physical scan order.
 pub struct Join {
     pub table: TableSchema,
     pub qualifier: String,
+    pub prepend_inner: bool,
     pub access: JoinAccess,
     pub predicate: Option<Expr>,
 }
@@ -76,8 +77,9 @@ pub enum JoinAccess {
     Secondary { index: IndexSchema, probe: Probe },
 }
 
-/// Restrict the right-hand scan by comparing its column to a value known
-/// before that scan opens. The full ON predicate is still evaluated.
+/// Restrict the inner scan by comparing its column to a value known before
+/// the scan opens. `key` uses slots in the physical outer row; the original
+/// ON predicate is still evaluated in SQL column order.
 pub struct Probe {
     pub column: Column,
     pub key: Expr,

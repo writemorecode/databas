@@ -6,7 +6,7 @@ use crate::PlannerError;
 use crate::access::{ScanChoice, join_access, select_access, table_filter};
 use crate::expression::{Column, Expr};
 use crate::plan::{
-    Access, Assignment, Join, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
+    Access, Assignment, Join, JoinAccess, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
 };
 use crate::relational::{
     ColumnSchema, DataType, Database, InvalidArgumentError, RelationalError, TableSchema,
@@ -167,18 +167,37 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
     if empty {
         return Ok(Select::empty(columns));
     }
-    let (source, predicate, ordered) = if let Some(table) = base {
-        let joins = joined
+    let (source, predicate, ordered) = if let Some(mut table) = base {
+        let mut joins = joined
             .into_iter()
             .zip(query.joins.iter().zip(conditions))
             .map(|(table, (join, (start, predicate)))| {
                 let access = join_access(database, &table, start, predicate.as_ref())?;
-                Ok(Join { table, qualifier: join.table.qualifier().to_owned(), access, predicate })
+                Ok(Join {
+                    table,
+                    qualifier: join.table.qualifier().to_owned(),
+                    prepend_inner: false,
+                    access,
+                    predicate,
+                })
             })
             .collect::<Result<Vec<_>, PlannerError>>()?;
         // WHERE belongs after all ON predicates: moving it to the outer scan
         // could skip errors that would otherwise be evaluated by a join.
-        if !joins.is_empty() {
+        if let Some(first) = joins.first_mut() {
+            // Only the first pair has a single table on both sides. If the
+            // right table has no probe, try using the left table as the inner.
+            if matches!(first.access, JoinAccess::Full)
+                && let Some(reference) = &query.table
+            {
+                let access = join_access(database, &table, 0, first.predicate.as_ref())?;
+                if !matches!(access, JoinAccess::Full) {
+                    std::mem::swap(&mut table, &mut first.table);
+                    first.qualifier = reference.qualifier().to_owned();
+                    first.access = access;
+                    first.prepend_inner = true;
+                }
+            }
             (Source::From { table, access: Access::Full, joins }, predicate, false)
         } else {
             let order = match sort.as_slice() {

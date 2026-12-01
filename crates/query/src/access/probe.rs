@@ -1,4 +1,6 @@
-//! Select a right-hand probe without changing which ON expressions can fail.
+//! Select an inner scan probe without changing which ON expressions can fail.
+
+use std::ops::Range;
 
 use super::{has_primary_key, indexes_column, key_comparison, visit_conjuncts};
 use crate::PlannerError;
@@ -14,8 +16,9 @@ pub fn join_access(
     predicate: Option<&Expr>,
 ) -> Result<JoinAccess, PlannerError> {
     let Some(predicate) = predicate else { return Ok(JoinAccess::Full) };
+    let inner = start..start + table.row.columns.len();
     let mut candidates = Vec::new();
-    visit_conjuncts(predicate, &mut |expr| collect_guard(expr, start, &mut candidates));
+    visit_conjuncts(predicate, &mut |expr| collect_guard(expr, &inner, &mut candidates));
     if candidates.is_empty() {
         return Ok(JoinAccess::Full);
     }
@@ -29,7 +32,7 @@ pub fn join_access(
     if let Some(guard) = primary
         && guard.kind.is_equality()
     {
-        return Ok(JoinAccess::Primary(guard.probe()));
+        return Ok(JoinAccess::Primary(guard.probe(&inner)));
     }
 
     let indexes = database.index_schemas_for_table(table)?;
@@ -45,9 +48,9 @@ pub fn join_access(
     if let Some((index, guard)) = secondary
         && (guard.kind.is_equality() || primary.is_none())
     {
-        Ok(JoinAccess::Secondary { index: index.clone(), probe: guard.probe() })
+        Ok(JoinAccess::Secondary { index: index.clone(), probe: guard.probe(&inner) })
     } else if let Some(guard) = primary {
-        Ok(JoinAccess::Primary(guard.probe()))
+        Ok(JoinAccess::Primary(guard.probe(&inner)))
     } else {
         Ok(JoinAccess::Full)
     }
@@ -56,14 +59,14 @@ pub fn join_access(
 // A probe skips pairs where its comparison would be false. Earlier AND
 // terms must therefore be boolean and infallible even for skipped pairs.
 // In particular, this engine's mixed NULL comparisons can report errors.
-fn collect_guard<'a>(expr: &'a Expr, start: usize, out: &mut Vec<Guard<'a>>) -> bool {
+fn collect_guard<'a>(expr: &'a Expr, inner: &Range<usize>, out: &mut Vec<Guard<'a>>) -> bool {
     let Expr::Binary { left, op, right } = expr else { return false };
     let Some((left, left_type)) = Operand::bind(left) else { return false };
     let Some((right, right_type)) = Operand::bind(right) else { return false };
     if left_type != right_type || (key_comparison(*op, false).is_none() && *op != Op::NotEquals) {
         return false;
     }
-    let (column, key, reversed) = match (left.inner_column(start), right.inner_column(start)) {
+    let (column, key, reversed) = match (left.inner_column(inner), right.inner_column(inner)) {
         (Some(column), None) => (column, right, false),
         (None, Some(column)) => (column, left, true),
         _ => return true,
@@ -81,9 +84,16 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    fn probe(&self) -> Probe {
+    fn probe(&self, inner: &Range<usize>) -> Probe {
         let key = match self.key {
-            Operand::Column(column) => Expr::Column(column.clone()),
+            Operand::Column(column) => {
+                let mut column = column.clone();
+                // The probe runs before the inner slots are inserted.
+                if column.slot >= inner.end {
+                    column.slot -= inner.len();
+                }
+                Expr::Column(column)
+            }
             Operand::Literal(value) => Expr::Literal(value.clone()),
         };
         Probe { column: self.column.clone(), key, kind: self.kind }
@@ -107,9 +117,9 @@ impl<'a> Operand<'a> {
         }
     }
 
-    fn inner_column(self, start: usize) -> Option<&'a Column> {
+    fn inner_column(self, inner: &Range<usize>) -> Option<&'a Column> {
         match self {
-            Self::Column(column) if column.slot >= start => Some(column),
+            Self::Column(column) if inner.contains(&column.slot) => Some(column),
             _ => None,
         }
     }

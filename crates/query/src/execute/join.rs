@@ -36,8 +36,13 @@ fn nested_loop<'a>(
                 let mut row = right?;
                 // Allocate once for the concatenation and move the inner values.
                 let mut joined = Vec::with_capacity(left.len() + row.len());
-                joined.extend_from_slice(&left);
-                joined.append(&mut row);
+                if join.prepend_inner {
+                    joined.append(&mut row);
+                    joined.extend_from_slice(&left);
+                } else {
+                    joined.extend_from_slice(&left);
+                    joined.append(&mut row);
+                }
                 Ok(joined)
             }))
         });
