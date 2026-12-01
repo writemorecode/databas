@@ -29,10 +29,26 @@ individual rows can report execution errors. Use `EXPLAIN` to inspect access
 paths without running the statement. For SQL text and transaction commands,
 use the root crate's `Session` instead.
 
+`SELECT` supports `JOIN` and `INNER JOIN` with `ON` predicates, including
+chained joins and self-joins with `AS` aliases. For example:
+
+```sql
+SELECT o.id, c.name
+FROM orders AS o JOIN customers AS c ON o.customer_id == c.id
+ORDER BY o.id;
+```
+
+Joins use nested loops. The inner scan can use a primary key or a single-column
+secondary index for a safe equality or range comparison in `ON`; otherwise it
+scans the table. The first pair can swap scan order to use an index on the
+first table without changing the column order. `EXPLAIN` shows the chosen access
+path. Use `ORDER BY` when result order matters.
+
 ### Query execution tests
 
-Run the query fixtures with `cargo test --test query`. Each named case gets a
-fresh database in a temporary directory. The runner reports elapsed time per
+Use the query fixtures for SQL execution coverage. Run them with
+`cargo test --test query`. Each named case gets a fresh database in a
+temporary directory. The runner reports elapsed time per
 case and prints a unified diff with the fixture location and SQL on a mismatch.
 Case timing includes database creation and cleanup. The workspace test suite
 also runs these cases, and `cargo nextest run -p databas --test query` runs them
