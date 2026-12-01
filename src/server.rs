@@ -682,6 +682,13 @@ mod tests {
                 rows: vec![vec![Value::String("two".to_owned())]],
             }
         );
+        assert_eq!(
+            client.execute("SELECT a.name, b.id FROM items AS a INNER JOIN items AS b ON a.id == b.id WHERE a.id > 1;").unwrap(),
+            QueryResult::Rows {
+                columns: vec!["name".to_owned(), "id".to_owned()],
+                rows: vec![vec![Value::String("two".to_owned()), Value::Integer(2)]],
+            }
+        );
         let error = client.execute("SELECT FROM;").unwrap_err();
         assert!(matches!(
             error,

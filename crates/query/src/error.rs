@@ -49,8 +49,6 @@ pub enum PlannerError {
     UnsupportedWildcardPosition,
     #[error("wildcard projection requires a FROM table")]
     WildcardRequiresTable,
-    #[error("physical planning of joins not yet implemented")]
-    UnsupportedJoin,
     #[error("storage error: {0}")]
     Storage(#[from] RelationalError),
 }

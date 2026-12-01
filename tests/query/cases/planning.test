@@ -128,8 +128,8 @@ expect planning error
 
 sql
   SELECT i.id FROM items AS i JOIN items AS j ON i.id == j.id;
-expect planning error
-  physical planning of joins not yet implemented
+expect rows
+  ["id"]
 
 sql
   INSERT INTO items (id, id) VALUES (1, 2);
