@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::PlannerError;
-use crate::access::{select_source, table_filter};
+use crate::access::{ScanChoice, select_access, table_filter};
 use crate::expression::{Column, Expr};
 use crate::plan::{Assignment, Mutation, Plan, SchemaChange, Select, SortTerm, Source};
 use crate::relational::{
@@ -172,13 +172,15 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
             [term] => Some(term),
             _ => None,
         };
-        select_source(database, table, predicate, order)?
+        let Some(ScanChoice { access, predicate, ordered }) =
+            select_access(database, &table, predicate, order)?
+        else {
+            return Ok(Select::empty(columns));
+        };
+        (Source::Scan { table, access }, predicate, ordered)
     } else {
         (Source::OneRow, predicate, false)
     };
-    if matches!(source, Source::Empty) {
-        return Ok(Select::empty(columns));
-    }
     if ordered {
         sort.clear();
     }
