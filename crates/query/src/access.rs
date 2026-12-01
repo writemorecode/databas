@@ -2,7 +2,7 @@
 
 use crate::PlannerError;
 use crate::expression::{Column, Expr};
-use crate::plan::{Access, SortTerm, Source, TableFilter};
+use crate::plan::{Access, SortTerm, TableFilter};
 use crate::relational::{
     DataType, Database, IndexSchema, IndexValueRange, TableKeyBound, TableKeyRange, TableSchema,
     Value,
@@ -10,33 +10,39 @@ use crate::relational::{
 use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::select::Ordering;
 
-pub fn select_source(
+pub struct ScanChoice {
+    pub access: Access,
+    pub predicate: Option<Expr>,
+    pub ordered: bool,
+}
+
+pub fn select_access(
     database: &Database,
-    table: TableSchema,
+    table: &TableSchema,
     predicate: Option<Expr>,
     order: Option<&SortTerm>,
-) -> Result<(Source, Option<Expr>, bool), PlannerError> {
-    let Some(TableFilter { range, predicate }) = table_filter(&table, predicate) else {
-        return Ok((Source::Empty, None, true));
+) -> Result<Option<ScanChoice>, PlannerError> {
+    let Some(TableFilter { range, predicate }) = table_filter(table, predicate) else {
+        return Ok(None);
     };
-    let primary_order = order.filter(|term| term.column.slot == 0 && has_primary_key(&table));
+    let primary_order = order.filter(|term| term.column.slot == 0 && has_primary_key(table));
     if range.lower.is_some() || range.upper.is_some() {
         let singleton = matches!((range.lower, range.upper),
             (Some(TableKeyBound::Inclusive(a)), Some(TableKeyBound::Inclusive(b))) if a == b);
         let direction = primary_order.map_or(Ordering::Ascending, |term| term.direction.clone());
         let ordered = primary_order.is_some() || (order.is_some() && singleton);
         let access = Access::Primary { range, direction };
-        return Ok((Source::Scan { table, access }, predicate, ordered));
+        return Ok(Some(ScanChoice { access, predicate, ordered }));
     }
 
     let indexes = if predicate.is_some() || (order.is_some() && primary_order.is_none()) {
-        database.index_schemas_for_table(&table)?
+        database.index_schemas_for_table(table)?
     } else {
         Vec::new()
     };
     let ordered_index = order.and_then(|term| {
-        nonnullable(&table, &term.column)
-            .then(|| indexes.iter().find(|index| indexes_column(index, &table, &term.column)))
+        nonnullable(table, &term.column)
+            .then(|| indexes.iter().find(|index| indexes_column(index, table, &term.column)))
             .flatten()
             .map(|index| (index, term))
     });
@@ -44,7 +50,7 @@ pub fn select_source(
         && !indexes.is_empty()
     {
         let mut prefix = Vec::new();
-        comparison_prefix(&table, filter, &mut prefix);
+        comparison_prefix(table, filter, &mut prefix);
         let bounded_ordered = ordered_index.and_then(|(index, term)| {
             index_range(&prefix, &term.column).map(|range| (index, &term.column, range))
         });
@@ -53,7 +59,7 @@ pub fn select_source(
                 let column = comparison.column;
                 indexes
                     .iter()
-                    .find(|index| indexes_column(index, &table, column))
+                    .find(|index| indexes_column(index, table, column))
                     .map(|index| (index, column))
             })?;
             Some((index, column, index_range(&prefix, column)?))
@@ -62,7 +68,7 @@ pub fn select_source(
             let order = order.filter(|term| term.column.slot == column.slot);
             let direction = order.map_or(Ordering::Ascending, |term| term.direction.clone());
             let access = secondary(index, column, range, direction);
-            return Ok((Source::Scan { table, access }, predicate, order.is_some()));
+            return Ok(Some(ScanChoice { access, predicate, ordered: order.is_some() }));
         }
     }
 
@@ -75,7 +81,7 @@ pub fn select_source(
     } else {
         (Access::Full, false)
     };
-    Ok((Source::Scan { table, access }, predicate, ordered))
+    Ok(Some(ScanChoice { access, predicate, ordered }))
 }
 
 fn secondary(
