@@ -167,3 +167,35 @@ sql
 expect rows
   ["id"]
   [4]
+
+case nullable_index_preserves_sort_order_and_predicate_errors
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT NULLABLE);
+  INSERT INTO items (id, label) VALUES (1, 'b'), (3, 'a'), (4, 'a');
+  INSERT INTO items (id) VALUES (2), (5);
+  CREATE INDEX items_label ON items (label);
+expect ok
+
+sql
+  SELECT id, label FROM items ORDER BY label, id DESC;
+expect rows
+  ["id", "label"]
+  [5, null]
+  [2, null]
+  [4, "a"]
+  [3, "a"]
+  [1, "b"]
+
+sql
+  SELECT id, label FROM items ORDER BY label DESC LIMIT 1;
+expect rows
+  ["id", "label"]
+  [1, "b"]
+
+sql
+  SELECT id FROM items WHERE label >= 'b';
+expect rows
+  ["id"]
+  [1]
+  error: type mismatch in comparison Null >= String("b"): expected right operand to be NULL, got text
+  error: type mismatch in comparison Null >= String("b"): expected right operand to be NULL, got text

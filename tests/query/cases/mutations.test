@@ -112,3 +112,59 @@ expect rows
   ["id", "score"]
   [1, 10]
   [2, 20]
+
+case duplicate_key_rolls_back_implicit_multirow_insert
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT);
+  CREATE INDEX items_label ON items (label);
+  INSERT INTO items (id, label) VALUES (1, 'kept');
+expect ok
+
+sql
+  INSERT INTO items (id, label) VALUES (2, 'new'), (1, 'replacement'), (3, 'new');
+expect execution error
+  storage error: constraint violation: duplicate key
+
+sql
+  SELECT * FROM items WHERE label >= '' ORDER BY label;
+expect rows
+  ["id", "label"]
+  [1, "kept"]
+
+sql
+  INSERT INTO items (id, label) VALUES (2, 'new');
+expect affected 1
+
+case rollback_restores_dropped_table_and_index
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT);
+  INSERT INTO items (id, label) VALUES (1, 'old');
+  CREATE INDEX items_label ON items (label);
+  BEGIN;
+  DROP TABLE items;
+  CREATE TABLE items (id INT PRIMARY KEY, score INT);
+  INSERT INTO items (id, score) VALUES (2, 20);
+expect affected 1
+
+sql
+  SELECT * FROM items;
+expect rows
+  ["id", "score"]
+  [2, 20]
+
+sql
+  ROLLBACK;
+expect command
+
+sql
+  EXPLAIN SELECT id FROM items WHERE label == 'old';
+expect plan
+  Project expressions=[items.id]
+  `- Filter predicate=(items.label == old)
+     `- SecondaryIndexScan table=items index=items_label column=items.label range=[lower=old inclusive upper=old inclusive] direction=ASC
+
+sql
+  SELECT id FROM items WHERE label == 'old';
+expect rows
+  ["id"]
+  [1]
