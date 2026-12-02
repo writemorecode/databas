@@ -1,0 +1,187 @@
+case explain_shows_access_order_and_does_not_execute_mutations
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT, score INT, note TEXT NULLABLE);
+  INSERT INTO items (id, label, score) VALUES (1, 'a', 7);
+  CREATE INDEX items_label ON items (label);
+  CREATE INDEX items_score ON items (score);
+  CREATE INDEX items_note ON items (note);
+expect ok
+
+sql
+  EXPLAIN SELECT i.label FROM items AS i WHERE 1 <= i.id AND i.id < 9 AND i.score == 7 ORDER BY i.id DESC LIMIT 3;
+expect plan
+  Limit limit=3
+  `- Project expressions=[i.label]
+     `- Filter predicate=(i.score == 7)
+        `- PrimaryKeyRangeScan table=items range=[lower=1 inclusive upper=9 exclusive] direction=DESC
+
+sql
+  EXPLAIN SELECT id FROM items WHERE score == 7 AND label >= 'a' ORDER BY label DESC;
+expect plan
+  Project expressions=[items.id]
+  `- Filter predicate=((items.score == 7) AND (items.label >= a))
+     `- SecondaryIndexScan table=items index=items_label column=items.label range=[lower=a inclusive] direction=DESC
+
+sql
+  EXPLAIN SELECT id FROM items WHERE score >= 7 ORDER BY label DESC;
+expect plan
+  Project expressions=[items.id]
+  `- Sort terms=[items.label DESC]
+     `- Filter predicate=(items.score >= 7)
+        `- SecondaryIndexScan table=items index=items_score column=items.score range=[lower=7 inclusive] direction=ASC
+
+sql
+  EXPLAIN SELECT id FROM items ORDER BY label DESC;
+expect plan
+  Project expressions=[items.id]
+  `- SecondaryIndexScan table=items index=items_label column=items.label range=[unbounded] direction=DESC
+
+sql
+  EXPLAIN SELECT id FROM items ORDER BY note;
+expect plan
+  Project expressions=[items.id]
+  `- Sort terms=[items.note ASC]
+     `- FullTableScan table=items
+
+sql
+  EXPLAIN SELECT id FROM items WHERE note == 'a' ORDER BY note;
+expect plan
+  Project expressions=[items.id]
+  `- Sort terms=[items.note ASC]
+     `- Filter predicate=(items.note == a)
+        `- FullTableScan table=items
+
+sql
+  EXPLAIN SELECT id FROM items WHERE id == 1 ORDER BY label;
+expect plan
+  Project expressions=[items.id]
+  `- PrimaryKeyRangeScan table=items range=[lower=1 inclusive upper=1 inclusive] direction=ASC
+
+sql
+  EXPLAIN UPDATE items SET score = score + 1 WHERE label == 'a';
+expect plan
+  Update table=items assignments=[items.score = (items.score + 1)]
+  `- Filter predicate=(items.label == a)
+     `- FullTableScan table=items
+
+sql
+  EXPLAIN DELETE FROM items WHERE id == 1;
+expect plan
+  Delete table=items
+  `- PrimaryKeyRangeScan table=items range=[lower=1 inclusive upper=1 inclusive] direction=ASC
+
+sql
+  SELECT score FROM items;
+expect rows
+  ["score"]
+  [7]
+
+case rejected_statements_report_binding_errors_even_when_no_rows_would_run
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT);
+expect ok
+
+sql
+  SELECT id FROM missing LIMIT 0;
+expect planning error
+  table not found: missing
+
+sql
+  SELECT items.id FROM items AS i WHERE FALSE;
+expect planning error
+  table not in scope: items
+
+sql
+  SELECT id FROM items ORDER BY missing LIMIT 0;
+expect planning error
+  column missing not found
+
+sql
+  SELECT *;
+expect planning error
+  wildcard projection requires a FROM table
+
+sql
+  SELECT id FROM items WHERE * == id;
+expect planning error
+  wildcard is only supported in SELECT projection
+
+sql
+  SELECT COUNT(*) FROM items;
+expect planning error
+  unsupported aggregate function: COUNT
+
+sql
+  SELECT id FROM items AS i JOIN items AS j ON i.id == j.id;
+expect planning error
+  column id is ambiguous
+
+sql
+  SELECT i.id FROM items AS i JOIN items AS i ON i.id == i.id;
+expect planning error
+  duplicate table qualifier: i
+
+sql
+  SELECT i.id FROM items AS i JOIN items AS j ON i.id == k.id JOIN items AS k ON j.id == k.id;
+expect planning error
+  table not in scope: k
+
+sql
+  SELECT i.id FROM items AS i JOIN items AS j ON i.id == j.id;
+expect planning error
+  physical planning of joins not yet implemented
+
+sql
+  INSERT INTO items (id, id) VALUES (1, 2);
+expect planning error
+  duplicate insert column: id
+
+sql
+  INSERT INTO items (id, label) VALUES (1);
+expect planning error
+  insert row has 1 values for 2 columns
+
+sql
+  INSERT INTO items (id) VALUES (1 + 2);
+expect planning error
+  unsupported expression: 1 + 2
+
+sql
+  UPDATE items SET id = 2 WHERE FALSE;
+expect planning error
+  cannot update primary key column: id
+
+sql
+  UPDATE items SET label = 'a', label = 'b';
+expect planning error
+  duplicate update column: label
+
+sql
+  CREATE INDEX bad ON items (missing);
+expect planning error
+  column missing not found
+
+sql
+  CREATE INDEX bad ON items (label, label);
+expect planning error
+  duplicate index column: label
+
+sql
+  EXPLAIN INSERT INTO items (id) VALUES (1);
+expect planning error
+  unsupported statement: INSERT INTO items (id) VALUES (1);
+
+sql
+  SELECT i.id, j.label FROM items AS i JOIN items AS j ON FALSE;
+expect rows
+  ["id", "label"]
+
+sql
+  SELECT i.id, j.label FROM items AS i JOIN items AS j ON i.id == j.id LIMIT 0;
+expect rows
+  ["id", "label"]
+
+sql
+  SELECT i.id, j.label FROM items AS i JOIN items AS j ON i.id == j.id WHERE FALSE;
+expect rows
+  ["id", "label"]

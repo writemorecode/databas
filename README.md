@@ -34,7 +34,9 @@ use the root crate's `Session` instead.
 Run the query fixtures with `cargo test --test query`. Each named case gets a
 fresh database in a temporary directory. The runner reports elapsed time per
 case and prints a unified diff with the fixture location and SQL on a mismatch.
-The workspace test suite also runs these cases.
+Case timing includes database creation and cleanup. The workspace test suite
+also runs these cases, and `cargo nextest run -p databas --test query` runs them
+in parallel.
 
 ```sh
 cargo test --test query -- --list

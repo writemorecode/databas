@@ -85,8 +85,6 @@ version = "0.1.0"
 dependencies = [
  "databas-relational",
  "databas-sql-parser",
- "insta",
- "tempfile",
  "thiserror",
 ]
 
@@ -174,17 +172,6 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
-]
-
-[[package]]
-name = "insta"
-version = "1.49.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
-dependencies = [
- "once_cell",
- "similar",
- "tempfile",
 ]
 
 [[package]]
