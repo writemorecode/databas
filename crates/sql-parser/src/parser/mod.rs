@@ -17,6 +17,7 @@ use crate::lexer::token_kind::{Aggregate, Keyword, NumberKind, TokenKind};
 #[derive(Debug)]
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
+    source: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +63,7 @@ impl<'a> Iterator for Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Self {
-        Self { lexer: Lexer::new(source) }
+        Self { lexer: Lexer::new(source), source }
     }
 
     fn parse_non_negative_integer(&mut self) -> Result<Option<u32>, SQLError<'a>> {
@@ -247,6 +248,18 @@ impl<'a> Parser<'a> {
             SQLErrorKind::InvalidPrefixOperator { op: tok.kind },
             tok.offset,
         ))?;
+        // The magnitude of i32::MIN exceeds i32::MAX, so the lexer classifies
+        // it as a float. Use the spelling to distinguish it from decimal
+        // literals and other magnitudes rounded to the same float.
+        if op == Op::Sub
+            && let Some(Ok(Token { kind: TokenKind::Number(NumberKind::Float(_)), offset })) =
+                self.lexer.peek().copied()
+            && self.source.get(offset..self.lexer.position).and_then(|literal| literal.parse().ok())
+                == Some(i32::MIN.unsigned_abs())
+        {
+            self.lexer.next();
+            return Ok(Expression::Literal(Literal::Number(NumberKind::Integer(i32::MIN))));
+        }
         let rhs = self.expr_bp(r_bp)?;
         Ok(Expression::UnaryOp((op, Box::new(rhs))))
     }
