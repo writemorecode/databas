@@ -20,7 +20,13 @@ thiserror = "2.0.18"
 
 [dev-dependencies]
 databas-relational = { path = "crates/relational" }
+similar = "2.7.0"
 tempfile = "3.25.0"
+
+[[test]]
+name = "query"
+path = "tests/query/main.rs"
+harness = false
 
 [profile.release]
 panic = "abort"
