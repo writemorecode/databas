@@ -1,0 +1,114 @@
+case ddl_and_mutations_preserve_rows_and_secondary_indexes
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT, a INT, b INT);
+expect schema
+
+sql
+  INSERT INTO items (label, b, a, id) VALUES ('old', 20, 10, 1), ('old', 40, 30, 2), ('keep', 60, 50, 3);
+expect affected 3
+
+sql
+  CREATE INDEX items_label ON items (label);
+expect schema
+
+sql
+  SELECT id FROM items WHERE label == 'old' ORDER BY id;
+expect rows
+  ["id"]
+  [1]
+  [2]
+
+sql
+  UPDATE items SET label = 'new', a = b, b = a WHERE label == 'old';
+expect affected 2
+
+sql
+  SELECT * FROM items WHERE label == 'new' ORDER BY id;
+expect rows
+  ["id", "label", "a", "b"]
+  [1, "new", 20, 10]
+  [2, "new", 40, 30]
+
+sql
+  SELECT id FROM items WHERE label == 'old';
+expect rows
+  ["id"]
+
+sql
+  DELETE FROM items WHERE label == 'new' AND id < 2;
+expect affected 1
+
+sql
+  SELECT id FROM items WHERE label == 'new';
+expect rows
+  ["id"]
+  [2]
+
+sql
+  DROP INDEX items_label;
+expect schema
+
+sql
+  SELECT * FROM items ORDER BY id DESC;
+expect rows
+  ["id", "label", "a", "b"]
+  [3, "keep", 50, 60]
+  [2, "new", 40, 30]
+
+sql
+  DROP TABLE items;
+expect schema
+
+sql
+  SELECT * FROM items;
+expect planning error
+  table not found: items
+
+case failed_mutations_rollback_only_the_statement_in_an_explicit_transaction
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score INT);
+  CREATE INDEX items_score ON items (score);
+expect ok
+
+sql
+  BEGIN;
+  INSERT INTO items (id, score) VALUES (1, 10), (2, 20);
+expect affected 2
+
+sql
+  INSERT INTO items (id, score) VALUES (3, 30), (4, 'bad');
+expect execution error
+  storage error: constraint violation: column score expects Integer, got text
+
+sql
+  INSERT INTO items (id) VALUES (4);
+expect execution error
+  storage error: constraint violation: column score does not accept NULL values
+
+sql
+  UPDATE items SET score = 10 / (2 - id);
+expect execution error
+  division by zero
+
+sql
+  DELETE FROM items WHERE 10 / (2 - id) > 0;
+expect execution error
+  division by zero
+
+sql
+  SELECT score FROM items WHERE score > 0 ORDER BY score;
+expect rows
+  ["score"]
+  [10]
+  [20]
+
+sql
+  COMMIT;
+expect command
+
+sql
+  SELECT * FROM items ORDER BY id;
+expect rows
+  ["id", "score"]
+  [1, 10]
+  [2, 20]
