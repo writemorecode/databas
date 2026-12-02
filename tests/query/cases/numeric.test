@@ -1,0 +1,72 @@
+case insert_accepts_negative_integer_and_float_literals
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score FLOAT);
+expect schema
+
+sql
+  INSERT INTO items (id, score) VALUES (-1, -2.5);
+expect affected 1
+
+sql
+  SELECT * FROM items WHERE id == -1;
+expect rows
+  ["id", "score"]
+  [-1, -2.5]
+
+case minimum_integer_literal_keeps_its_type
+sql
+  SELECT -2147483648;
+expect rows
+  ["-2147483648"]
+  [-2147483648]
+
+sql
+  SELECT 1 WHERE - /* sign */ 02147483648 == (0 - 2147483647 - 1);
+expect rows
+  ["1"]
+  [1]
+
+sql
+  SELECT 1 WHERE -2147483648.0 < 0.0;
+expect rows
+  ["1"]
+  [1]
+
+sql
+  SELECT 1 WHERE -2147483648 / -1 == 0;
+expect rows
+  ["1"]
+  error: integer overflow while evaluating operator /
+
+sql
+  SELECT 1 WHERE -(-2147483648) == 0;
+expect rows
+  ["1"]
+  error: integer overflow while evaluating operator -
+
+case index_bounds_include_extreme_primary_keys
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score FLOAT);
+  CREATE INDEX items_score ON items (score);
+  INSERT INTO items (id, score) VALUES (-2147483648, -2.5), (0, 0.0), (2147483647, -2.5);
+expect affected 3
+
+sql
+  SELECT id FROM items WHERE id >= -2147483648 AND id < 2147483647 ORDER BY id DESC;
+expect rows
+  ["id"]
+  [0]
+  [-2147483648]
+
+sql
+  SELECT id FROM items WHERE score == -2.5 ORDER BY id DESC;
+expect rows
+  ["id"]
+  [2147483647]
+  [-2147483648]
+
+sql
+  SELECT id FROM items WHERE score > -2.5;
+expect rows
+  ["id"]
+  [0]

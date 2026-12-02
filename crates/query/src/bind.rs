@@ -12,6 +12,7 @@ use crate::relational::{
 };
 use crate::sql_parser::NumberKind;
 use crate::sql_parser::parser::expr::{ColumnReference, Expression, Literal};
+use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::Statement;
 use crate::sql_parser::parser::stmt::create_table::{ColumnConstraint, ColumnType};
 use crate::sql_parser::parser::stmt::select::{Ordering, SelectQuery};
@@ -84,13 +85,7 @@ pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, P
                             values: row.0.len(),
                         });
                     }
-                    row.0
-                        .iter()
-                        .map(|expr| match expr {
-                            Expression::Literal(literal) => Ok(literal_value(literal)),
-                            _ => Err(unsupported_expr(expr)),
-                        })
-                        .collect()
+                    row.0.iter().map(insert_value).collect()
                 })
                 .collect::<Result<_, _>>()?;
             Ok(Plan::Insert { table, columns, rows })
@@ -386,6 +381,20 @@ fn literal_value(literal: &Literal<'_>) -> Value {
         Literal::Number(NumberKind::Float(value)) => Value::Float(*value),
         Literal::Boolean(value) => Value::Boolean(*value),
     }
+}
+
+fn insert_value(expr: &Expression<'_>) -> Result<Value, PlannerError> {
+    if let Expression::Literal(literal) = expr {
+        return Ok(literal_value(literal));
+    }
+    // The parser represents a leading minus as an operator on a numeric literal.
+    if let Expression::UnaryOp((Op::Sub, operand)) = expr
+        && matches!(**operand, Expression::Literal(Literal::Number(_)))
+        && let Expr::Literal(value) = bind_expr(expr, &[])?.fold()
+    {
+        return Ok(value);
+    }
+    Err(unsupported_expr(expr))
 }
 
 fn unsupported_expr(expr: &Expression<'_>) -> PlannerError {
