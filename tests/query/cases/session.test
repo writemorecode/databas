@@ -1,0 +1,30 @@
+case multi_statement_setup
+# A block can contain several statements. The expectation checks its final result.
+sql
+  CREATE TABLE examples (id INT PRIMARY KEY, label TEXT NULLABLE);
+  INSERT INTO examples (id, label) VALUES (1, 'one');
+  INSERT INTO examples (id) VALUES (2);
+expect affected 1
+
+sql
+  SELECT id, label
+  FROM examples
+  ORDER BY id;
+expect rows
+  ["id", "label"]
+  [1, "one"]
+  [2, null]
+
+case rollback_leaves_table_empty
+# The same table name can be created again because this case has its own database.
+sql
+  CREATE TABLE examples (id INT PRIMARY KEY);
+  BEGIN;
+  INSERT INTO examples (id) VALUES (1);
+  ROLLBACK;
+expect command
+
+sql
+  SELECT id FROM examples;
+expect rows
+  ["id"]

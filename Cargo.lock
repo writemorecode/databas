@@ -74,6 +74,7 @@ dependencies = [
  "databas-sql-parser",
  "databas-storage",
  "rustyline",
+ "similar",
  "tempfile",
  "thiserror",
 ]

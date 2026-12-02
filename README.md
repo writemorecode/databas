@@ -29,6 +29,60 @@ individual rows can report execution errors. Use `EXPLAIN` to inspect access
 paths without running the statement. For SQL text and transaction commands,
 use the root crate's `Session` instead.
 
+### Query execution tests
+
+Run the query fixtures with `cargo test --test query`. Each named case gets a
+fresh database in a temporary directory. The runner reports elapsed time per
+case and prints a unified diff with the fixture location and SQL on a mismatch.
+The workspace test suite also runs these cases.
+
+```sh
+cargo test --test query -- --list
+cargo test --test query -- --file tests/query/cases/session.test multi_statement_setup rollback_leaves_table_empty
+```
+
+Add `.test` files under `tests/query/cases/`. A file can contain multiple
+`case NAME` declarations. Use letters, digits, underscores, and hyphens for
+names. Lines starting with `#` are fixture comments.
+
+```text
+case sorted_items
+# One SQL block may contain several statements, each ending in a semicolon.
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT);
+  INSERT INTO items (id, label) VALUES (2, 'two'), (1, 'one');
+expect affected 2
+
+sql
+  SELECT id, label FROM items ORDER BY id;
+expect rows
+  ["id", "label"]
+  [1, "one"]
+  [2, "two"]
+```
+
+Indent SQL and expected result lines by two spaces. A block runs through the
+same SQL session, shares its transaction state, and checks its final result.
+Use separate blocks when you want to check intermediate results. An earlier
+statement error ends the block. The available expectations are:
+
+- `expect ok` accepts a successful result with zero row errors.
+- `expect schema`, `expect affected N`, and `expect command` check a schema
+  change, an affected-row count, and a transaction command respectively.
+- `expect rows` compares the column names followed by one line per row, in
+  order. Use double quotes and Rust-style escapes for strings, `null` for NULL,
+  `true` or `false` for booleans, and a `u` suffix for unsigned integers.
+  A row error appears as `error: MESSAGE` in place of its row.
+- `expect plan` compares the plan returned by `EXPLAIN`.
+- `expect parse error`, `expect planning error`, `expect execution error`,
+  `expect transaction error`, `expect session error`, and `expect io error`
+  compare the error message in an indented block.
+
+Use `sql SESSION` to run a block in another session on the same database.
+The `stop` directive stops new lock requests for the case. A SQL block can
+end with `save NAME` to hold its successful output for a later `check NAME`
+followed by an `expect` block.
+
 ### Database file format
 
 Format version 15 reserves a common recovery trailer on each 4,096-byte
