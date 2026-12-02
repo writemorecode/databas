@@ -102,3 +102,31 @@ sql
 expect rows
   ["(1 / 0)"]
   error: division by zero
+
+case repeated_wildcards_keep_explicit_projection_order
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT NULLABLE);
+  INSERT INTO items (id) VALUES (2);
+  INSERT INTO items (id, label) VALUES (1, 'one');
+expect ok
+
+sql
+  SELECT i.label, *, i.id + 10, * FROM items AS i ORDER BY i.id DESC;
+expect rows
+  ["label", "id", "label", "(i.id + 10)", "id", "label"]
+  [null, 2, null, 12, 2, null]
+  ["one", 1, "one", 11, 1, "one"]
+
+case negated_float_comparisons_handle_unordered_values
+# Overflow to infinity, then subtract infinity from itself to produce NaN in the expression.
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score FLOAT);
+  INSERT INTO items (id, score) VALUES (1, 340000000000000000000000000000000000000.0);
+  UPDATE items SET score = score * 2.0;
+expect affected 1
+
+sql
+  SELECT NOT (score - score < 1.0), score - score >= 1.0 FROM items;
+expect rows
+  ["NOT ((items.score - items.score) < 1)", "((items.score - items.score) >= 1)"]
+  [true, false]

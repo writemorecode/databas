@@ -28,3 +28,34 @@ sql
   SELECT id FROM examples;
 expect rows
   ["id"]
+
+case parse_error_leaves_the_entire_batch_unexecuted
+sql
+  CREATE TABLE items (id INT PRIMARY KEY);
+expect schema
+
+sql
+  INSERT INTO items (id) VALUES (1);
+  SELECT 2
+expect parse error
+  Error at position 43: Expected colon or semicolon.
+
+sql
+  SELECT id FROM items;
+expect rows
+  ["id"]
+
+case row_error_stops_the_batch_after_prior_implicit_commits
+sql
+  CREATE TABLE items (id INT PRIMARY KEY);
+  INSERT INTO items (id) VALUES (1);
+  SELECT 1 / 0;
+  INSERT INTO items (id) VALUES (2);
+expect execution error
+  division by zero
+
+sql
+  SELECT id FROM items ORDER BY id;
+expect rows
+  ["id"]
+  [1]
