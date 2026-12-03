@@ -19,6 +19,8 @@ use crate::sql_parser::parser::stmt::Statement;
 use crate::sql_parser::parser::stmt::create_table::{ColumnConstraint, ColumnType};
 use crate::sql_parser::parser::stmt::select::{Ordering, SelectQuery};
 
+const MAX_JOINS: usize = 10;
+
 pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, PlannerError> {
     match statement {
         Statement::Select(query) => select(database, query).map(Plan::Select),
@@ -132,6 +134,11 @@ pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, P
 }
 
 fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, PlannerError> {
+    let joins = query.joins.len();
+    if joins > MAX_JOINS {
+        return Err(PlannerError::TooManyJoins { joins, max: MAX_JOINS });
+    }
+
     let base =
         query.table.as_ref().map(|reference| lookup_table(database, reference.name)).transpose()?;
     let joined = query

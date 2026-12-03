@@ -27,6 +27,8 @@ pub enum PlannerError {
     AmbiguousColumn { column: String },
     #[error("duplicate table qualifier: {qualifier}")]
     DuplicateTableQualifier { qualifier: String },
+    #[error("query has {joins} joins, but at most {max} are allowed")]
+    TooManyJoins { joins: usize, max: usize },
     #[error("duplicate insert column: {column}")]
     DuplicateInsertColumn { column: String },
     #[error("duplicate update column: {column}")]
