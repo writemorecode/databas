@@ -208,3 +208,64 @@ pub(super) fn check_baseline_images() -> RunResult<()> {
     }
     super::doublewrite::check_baseline_image()
 }
+
+pub(super) fn check_malformed_pages() -> RunResult<()> {
+    use crate::{
+        PAGE_SIZE, Transaction,
+        error::CorruptionKind,
+        page::{RawLeaf, Read, format},
+    };
+
+    let fs = MemoryFs::default();
+    let path = Path::new("malformed.db");
+    let storage = open(&FileSystem::Memory(fs.clone()), path, OpenMode::CreateNew)?;
+    let root = storage.write(Transaction::create_tree)?;
+    storage.write(|tx| tx.insert(root, b"key", &[0x35; 9000]))?;
+    storage.checkpoint()?;
+    let image = storage.simulation_page(root.into())?;
+    let leaf = RawLeaf::<Read<'_>>::open(&image).map_err(StorageError::from)?;
+    let overflow = leaf
+        .cell(0)
+        .map_err(StorageError::from)?
+        .first_overflow_page_id
+        .ok_or_else(|| RunError::Mismatch("missing overflow setup".into()))?;
+    drop(storage);
+
+    for (page, offset, byte) in [
+        (root.into(), format::KIND_OFFSET, u8::MAX),
+        (root.into(), format::LEAF_HEADER_SIZE, 0),
+        (overflow, format::SLOT_COUNT_OFFSET, 1),
+    ] {
+        let device = FileSystem::Memory(fs.fork_for_recovery());
+        let mut disk = LockedFile::open(&device, path, OpenMode::Existing)
+            .map_err(StorageError::from)?
+            .prepare(&device, path)?
+            .install()
+            .map_err(StorageError::from)?;
+        let mut image = [0; PAGE_SIZE];
+        disk.read_page(page, &mut image).map_err(StorageError::from)?;
+        if offset == format::LEAF_HEADER_SIZE {
+            format::write_u16(&mut image, offset, 0);
+        } else {
+            image[offset] = byte;
+        }
+        disk.write_page(page, &image).map_err(StorageError::from)?;
+        disk.sync().map_err(StorageError::from)?;
+        drop(disk);
+
+        let storage = open(&device, path, OpenMode::Existing)?;
+        let result = storage.validate_tree_page_formats(root.into());
+        let Err(StorageError::Corruption(error)) = result else {
+            return Err(RunError::Mismatch(format!("accepted malformed page {page}: {result:?}")));
+        };
+        let expected = match offset {
+            format::KIND_OFFSET => matches!(error.kind, CorruptionKind::UnknownPageKind { .. }),
+            format::LEAF_HEADER_SIZE => matches!(error.kind, CorruptionKind::SlotOffsetOutOfBounds),
+            _ => matches!(error.kind, CorruptionKind::InvalidOverflowHeader),
+        };
+        if !expected || error.page_id != Some(page) {
+            return Err(RunError::Mismatch(format!("wrong page diagnostic for {page}: {error}")));
+        }
+    }
+    Ok(())
+}

@@ -126,6 +126,26 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
     for index in [0, 2, 4] {
         storage.write(|tx| tx.insert(root, &keys[index], b"old"))?;
     }
+    for (direction, start, want) in [
+        (Direction::Forward, Bound::Unbounded, 0),
+        (Direction::Forward, Bound::Included(keys[2].clone()), 2),
+        (Direction::Forward, Bound::Excluded(keys[2].clone()), 4),
+        (Direction::Reverse, Bound::Unbounded, 4),
+        (Direction::Reverse, Bound::Included(keys[2].clone()), 2),
+        (Direction::Reverse, Bound::Excluded(keys[2].clone()), 0),
+    ] {
+        let bounds = match direction {
+            Direction::Forward => KeyBounds::new(start, Bound::Unbounded),
+            Direction::Reverse => KeyBounds::new(Bound::Unbounded, start),
+        };
+        if tree
+            .scan(bounds, direction)
+            .next_record()?
+            .is_none_or(|record| record.key() != keys[want])
+        {
+            return Err(RunError::Mismatch("scan bound chose the wrong starting slot".into()));
+        }
+    }
     let long_value = vec![0x4d; 9000];
     for (direction, expected) in [(Direction::Forward, [2, 4]), (Direction::Reverse, [2, 0])] {
         storage.write(|tx| tx.update(root, &keys[2], b"old"))?;
@@ -154,17 +174,55 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
         }
     }
 
+    let mut stale = tree.scan(KeyBounds::all(), Direction::Forward);
+    if stale.next_record()?.is_none() {
+        return Err(RunError::Mismatch("stale scan setup did not read a row".into()));
+    }
     storage.write(|tx| tx.destroy_tree(root))?;
     let replacement = storage.write(|tx| {
         let replacement = tx.create_tree()?;
         tx.insert(replacement, b"replacement", b"new")?;
         Ok(replacement)
     })?;
-    if replacement != root || tree.get(b"replacement").is_ok() {
+    if replacement != root || tree.get(b"replacement").is_ok() || stale.next_record().is_ok() {
         return Err(RunError::Mismatch("stale tree reader accepted the replacement root".into()));
     }
     if empty.next_record()?.is_some() {
         return Err(RunError::Mismatch("exhausted scan resumed after root reuse".into()));
+    }
+    check_payload_limits(&storage)
+}
+
+fn check_payload_limits(storage: &Storage) -> RunResult<()> {
+    use crate::error::{LimitExceededError, StorageError};
+
+    let root = storage.write(|tx| {
+        let root = tx.create_tree()?;
+        tx.insert(root, &[], &[])?;
+        for total in [511, 512, 513, 65_535] {
+            let key = (total as u16).to_be_bytes();
+            tx.insert(root, &key, &vec![0x42; total - key.len()])?;
+        }
+        Ok(root)
+    })?;
+    let tree = storage.tree(root)?;
+    let mut scan = tree.scan(KeyBounds::all(), Direction::Forward);
+    for total in [0, 511, 512, 513, 65_535] {
+        if scan.next_record()?.is_none_or(|record| {
+            record.key().len() + record.value().len() != total
+                || record.value().iter().any(|&byte| byte != 0x42)
+        }) {
+            return Err(RunError::Mismatch(format!("failed to read payload size {total}")));
+        }
+    }
+    let too_large = storage.write(|tx| tx.insert(root, b"!", &vec![0x42; 65_535]));
+    if scan.next_record()?.is_some()
+        || !matches!(
+            too_large,
+            Err(StorageError::LimitExceeded(LimitExceededError::CellTooLarge { .. }))
+        )
+    {
+        return Err(RunError::Mismatch("storage accepted an oversized payload".into()));
     }
     Ok(())
 }
