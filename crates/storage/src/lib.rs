@@ -23,7 +23,6 @@ mod page_cache;
 mod page_operation;
 mod page_patch;
 mod page_recovery;
-mod page_replacement;
 mod recovery;
 #[cfg(feature = "simulation")]
 pub mod simulation;

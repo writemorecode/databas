@@ -1,4 +1,4 @@
-//! Shared bit operations over owned or borrowed bytes. Index zero is the low bit of byte zero.
+//! Shared bit operations over bitmap bytes. Index zero is the low bit of byte zero.
 
 #[derive(Debug)]
 pub struct BitSet<T> {
@@ -10,10 +10,6 @@ impl<T: AsRef<[u8]>> BitSet<T> {
     pub(crate) fn new(bytes: T) -> Self {
         let len = bytes.as_ref().len().saturating_mul(8);
         Self { bytes, len }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
     }
 
     pub(crate) fn contains(&self, index: usize) -> bool {
@@ -59,12 +55,5 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> BitSet<T> {
         } else {
             *byte &= !mask;
         }
-    }
-}
-
-impl BitSet<Vec<u8>> {
-    /// Allocate exactly `len` logical bits, initially clear. Padding is not searchable.
-    pub(crate) fn zeroed(len: usize) -> Self {
-        Self { bytes: vec![0; len.div_ceil(8)], len }
     }
 }
