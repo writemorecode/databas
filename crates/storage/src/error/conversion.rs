@@ -105,9 +105,9 @@ impl From<PageError> for StorageError {
                 corruption(CorruptionComponent::Page, CorruptionKind::UnknownPageKind { actual })
             }
             PageError::InvalidPageKind { expected, actual } => {
-                let component = match expected.node_kind() {
-                    crate::page::format::NodeKind::Leaf => CorruptionComponent::LeafPage,
-                    crate::page::format::NodeKind::Interior => CorruptionComponent::InteriorPage,
+                let component = match expected {
+                    crate::page::format::PageKind::RawLeaf => CorruptionComponent::LeafPage,
+                    crate::page::format::PageKind::RawInterior => CorruptionComponent::InteriorPage,
                 };
                 corruption(
                     component,

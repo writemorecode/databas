@@ -26,6 +26,7 @@ pub use core::{
 };
 /// Errors returned while validating or manipulating encoded pages and cells.
 pub use error::{CellCorruption, PageCorruption, PageError, PageResult};
+pub use {interior::InteriorCell, leaf::LeafCell};
 
 /// Raw B+-tree leaf page storing byte keys and byte values.
 pub type RawLeaf<A> = Page<A, Leaf>;

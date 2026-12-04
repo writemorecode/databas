@@ -17,7 +17,7 @@ pub(super) fn overflow_roots(
         PageKind::RawLeaf => {
             let leaf = RawLeaf::<Read<'_>>::open(bytes)?;
             for slot in 0..leaf.slot_count() {
-                if let Some(id) = leaf.cell_payload_parts(slot)?.2 {
+                if let Some(id) = leaf.cell(slot)?.first_overflow_page_id {
                     roots.push(id);
                 }
             }
@@ -25,7 +25,7 @@ pub(super) fn overflow_roots(
         PageKind::RawInterior => {
             let interior = RawInterior::<Read<'_>>::open(bytes)?;
             for slot in 0..interior.slot_count() {
-                if let Some(id) = interior.cell_payload_parts(slot)?.2 {
+                if let Some(id) = interior.cell(slot)?.first_overflow_page_id {
                     roots.push(id);
                 }
             }
@@ -96,7 +96,7 @@ pub fn destroy_tree(cache: &PageCache, txn_id: TxnId, root: PageId) -> StorageRe
                 PageKind::RawInterior => {
                     let interior = bytes.open::<Interior>()?;
                     for slot in 0..interior.slot_count() {
-                        pending.push((interior.cell_payload_parts(slot)?.0, false));
+                        pending.push((interior.cell(slot)?.left_child, false));
                     }
                     pending.push((interior.rightmost_child(), false));
                 }

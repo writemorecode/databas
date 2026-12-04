@@ -1,5 +1,6 @@
 //! Read-only checks independent of search and separator repair.
 
+use crate::page::{InteriorCell, LeafCell};
 use std::{collections::HashSet, ops::Range};
 
 use crate::{
@@ -57,8 +58,12 @@ fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> 
                 }
                 let mut last = None;
                 for slot in 0..leaf.slot_count() {
-                    let (key_len, value_len, first, inline) =
-                        leaf.cell_payload_parts(slot).map_err(StorageError::from)?;
+                    let LeafCell {
+                        key_len,
+                        value_len,
+                        first_overflow_page_id: first,
+                        inline_range: inline,
+                    } = leaf.cell(slot).map_err(StorageError::from)?;
                     let key = read_key(
                         storage,
                         owned,
@@ -85,8 +90,12 @@ fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> 
                 let interior = RawInterior::<Read<'_>>::open(&bytes).map_err(StorageError::from)?;
                 let start = pending.len();
                 for slot in 0..interior.slot_count() {
-                    let (child, key_len, first, inline) =
-                        interior.cell_payload_parts(slot).map_err(StorageError::from)?;
+                    let InteriorCell {
+                        left_child: child,
+                        key_len,
+                        first_overflow_page_id: first,
+                        inline_range: inline,
+                    } = interior.cell(slot).map_err(StorageError::from)?;
                     let key = read_key(storage, owned, &bytes, inline, key_len, key_len, first)?;
                     if lower.as_ref().is_some_and(|lower| lower >= &key)
                         || upper.as_ref().is_some_and(|upper| &key >= upper)

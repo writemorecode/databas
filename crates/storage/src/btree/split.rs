@@ -1,3 +1,4 @@
+use crate::page::LeafCell;
 use std::borrow::Cow;
 
 use crate::error::{InternalError, InvariantViolation};
@@ -38,8 +39,7 @@ impl TreeCursor {
             ChildSlotRef::Slot(slot_index) => {
                 let updated_slot_index =
                     if inserted_slot_index <= slot_index { slot_index + 1 } else { slot_index };
-                let mut cell = interior_page.cell_mut(updated_slot_index)?;
-                cell.set_left_child(child_page_id);
+                interior_page.set_left_child(updated_slot_index, child_page_id)?;
             }
             ChildSlotRef::Rightmost => {
                 interior_page.set_rightmost_child(child_page_id);
@@ -159,8 +159,8 @@ impl TreeCursor {
     ) -> StorageResult<Vec<LeafSplitCell<'a>>> {
         let mut cells = Vec::with_capacity(leaf_snapshot.slot_count() as usize);
         for slot_index in 0..leaf_snapshot.slot_count() {
-            let (key_len, value_len, first_overflow_page_id, inline_range) =
-                leaf_snapshot.cell_payload_parts(slot_index)?;
+            let LeafCell { key_len, value_len, first_overflow_page_id, inline_range } =
+                leaf_snapshot.cell(slot_index)?;
             let inline_payload = &leaf_snapshot_bytes[inline_range];
             let cell = match first_overflow_page_id {
                 None => {

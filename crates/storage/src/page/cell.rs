@@ -1,67 +1,44 @@
-use crate::PageId;
+use std::ops::Range;
 
-use super::{core::Interior, interior};
+use crate::{PAGE_SIZE, PageId, SlotId};
 
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct InteriorCellFields {
-    left_child: PageId,
+use super::{
+    CellCorruption, PageError, PageResult,
+    format::{self, CELL_LENGTH_SIZE, MIN_INLINE_OVERFLOW_PAYLOAD_BYTES, USABLE_SPACE_END},
+};
+
+pub(super) struct CellHeader {
+    pub payload_len: usize,
+    pub first_overflow_page_id: Option<PageId>,
+    pub inline_range: Range<usize>,
 }
 
-mod private {
-    use super::Interior;
+impl CellHeader {
+    pub fn decode(
+        bytes: &[u8; PAGE_SIZE],
+        slot_index: SlotId,
+        offset: usize,
+        prefix_len: usize,
+    ) -> PageResult<Self> {
+        let start = offset + prefix_len;
+        if start > USABLE_SPACE_END {
+            return Err(PageError::CorruptCell {
+                slot_index,
+                kind: CellCorruption::LengthTooSmall,
+            });
+        }
 
-    pub trait Sealed {}
-
-    impl Sealed for Interior {}
-}
-
-pub trait CellMarker: private::Sealed {
-    #[doc(hidden)]
-    type Fields;
-}
-
-impl CellMarker for Interior {
-    type Fields = InteriorCellFields;
-}
-
-/// A typed immutable view over a single page cell.
-#[derive(Debug)]
-pub struct Cell<'a, N: CellMarker> {
-    _bytes: &'a [u8],
-    fields: N::Fields,
-}
-
-/// A typed mutable view over a single page cell.
-#[derive(Debug)]
-pub struct CellMut<'a, N: CellMarker> {
-    bytes: &'a mut [u8],
-    fields: N::Fields,
-}
-
-impl<'a> Cell<'a, Interior> {
-    pub(crate) fn new_interior(bytes: &'a [u8], parts: &interior::InteriorCellParts) -> Self {
-        Self { _bytes: bytes, fields: InteriorCellFields { left_child: parts.left_child } }
-    }
-}
-
-impl<'a> CellMut<'a, Interior> {
-    pub(crate) fn new_interior(bytes: &'a mut [u8], parts: &interior::InteriorCellParts) -> Self {
-        Self { bytes, fields: InteriorCellFields { left_child: parts.left_child } }
-    }
-}
-
-impl Cell<'_, Interior> {
-    /// Returns the left-child page id referenced by this interior cell.
-    pub(crate) fn left_child(&self) -> PageId {
-        self.fields.left_child
-    }
-}
-
-impl CellMut<'_, Interior> {
-    /// Updates the left-child page id stored in this interior cell.
-    pub(crate) fn set_left_child(&mut self, page_id: PageId) {
-        interior::write_left_child(self.bytes, page_id);
-        self.fields.left_child = page_id;
+        let payload_len = usize::from(format::read_u16(bytes, offset));
+        let first_overflow_page_id = format::read_optional_u64(bytes, offset + CELL_LENGTH_SIZE);
+        let invalid_length =
+            || PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds };
+        let inline_len = format::inline_payload_len(payload_len, first_overflow_page_id)
+            .ok_or_else(invalid_length)?;
+        if start + inline_len > USABLE_SPACE_END
+            || (first_overflow_page_id.is_some() && inline_len < MIN_INLINE_OVERFLOW_PAYLOAD_BYTES)
+        {
+            return Err(invalid_length());
+        }
+        Ok(Self { payload_len, first_overflow_page_id, inline_range: start..start + inline_len })
     }
 }

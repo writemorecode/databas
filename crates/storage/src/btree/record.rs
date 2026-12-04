@@ -1,3 +1,4 @@
+use crate::page::LeafCell;
 use std::fmt;
 use std::ops::Range;
 
@@ -58,10 +59,10 @@ impl Record {
         slot_index: u16,
     ) -> StorageResult<Self> {
         let pin = page_cache.fetch_page(page_id)?;
-        let (key_len, value_len, first_overflow_page_id, inline_range) = {
+        let LeafCell { key_len, value_len, first_overflow_page_id, inline_range } = {
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;
-            leaf.cell_payload_parts(slot_index)?
+            leaf.cell(slot_index)?
         };
 
         let storage = match first_overflow_page_id {

@@ -61,25 +61,6 @@ pub const LEAF_HEADER_SIZE: usize = SHARED_HEADER_SIZE;
 /// Total header size for an interior page.
 pub const INTERIOR_HEADER_SIZE: usize = SHARED_HEADER_SIZE + 8;
 
-/// Structural node kind carried by a page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeKind {
-    /// A leaf page.
-    Leaf,
-    /// An interior page.
-    Interior,
-}
-
-impl NodeKind {
-    /// Returns the total header size for this node kind.
-    pub(crate) const fn header_size(self) -> usize {
-        match self {
-            Self::Leaf => LEAF_HEADER_SIZE,
-            Self::Interior => INTERIOR_HEADER_SIZE,
-        }
-    }
-}
-
 /// Encoded page kind tag stored in the page header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -100,25 +81,11 @@ impl PageKind {
         }
     }
 
-    /// Returns the encoded page kind for a structural node kind.
-    pub(crate) const fn from_node_kind(node_kind: NodeKind) -> Self {
-        match node_kind {
-            NodeKind::Leaf => Self::RawLeaf,
-            NodeKind::Interior => Self::RawInterior,
-        }
-    }
-
-    /// Returns the node kind encoded in this page kind.
-    pub(crate) const fn node_kind(self) -> NodeKind {
-        match self {
-            Self::RawLeaf => NodeKind::Leaf,
-            Self::RawInterior => NodeKind::Interior,
-        }
-    }
-
-    /// Returns the total header size for this page kind.
     pub(crate) const fn header_size(self) -> usize {
-        self.node_kind().header_size()
+        match self {
+            Self::RawLeaf => LEAF_HEADER_SIZE,
+            Self::RawInterior => INTERIOR_HEADER_SIZE,
+        }
     }
 }
 

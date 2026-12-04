@@ -24,15 +24,15 @@ pub enum Interior {}
 /// Associates a typed page marker with its encoded [`format::PageKind`].
 pub trait NodeMarker {
     /// The structural node kind represented by this marker.
-    const KIND: format::NodeKind;
+    const KIND: format::PageKind;
 }
 
 impl NodeMarker for Leaf {
-    const KIND: format::NodeKind = format::NodeKind::Leaf;
+    const KIND: format::PageKind = format::PageKind::RawLeaf;
 }
 
 impl NodeMarker for Interior {
-    const KIND: format::NodeKind = format::NodeKind::Interior;
+    const KIND: format::PageKind = format::PageKind::RawInterior;
 }
 
 /// Shared immutable access to a page-sized byte buffer.
@@ -176,13 +176,6 @@ fn read_freeblock(
     Ok(Freeblock { offset: encoded_offset, size, next: format::read_optional_u16(bytes, offset) })
 }
 
-fn page_kind<N>() -> format::PageKind
-where
-    N: NodeMarker,
-{
-    format::PageKind::from_node_kind(N::KIND)
-}
-
 impl<A, N> Page<A, N> {
     fn new(access: A) -> Self {
         Self { access, _marker: PhantomData }
@@ -258,7 +251,7 @@ where
     pub(crate) fn debug_assert_valid(&self) {
         #[cfg(debug_assertions)]
         {
-            let validation = validate_page(self.bytes(), page_kind::<N>());
+            let validation = validate_page(self.bytes(), N::KIND);
             debug_assert!(
                 validation.is_ok(),
                 "page mutation produced invalid layout: {validation:?}"
@@ -321,14 +314,7 @@ where
 
     pub(crate) fn cell_len(&self, slot_index: SlotId) -> PageResult<usize> {
         let cell_offset = self.slot_offset(slot_index)? as usize;
-        match N::KIND {
-            format::NodeKind::Leaf => {
-                super::leaf::cell_len_at(self.bytes(), slot_index, cell_offset)
-            }
-            format::NodeKind::Interior => {
-                super::interior::cell_len_at(self.bytes(), slot_index, cell_offset)
-            }
-        }
+        cell_len_at(N::KIND, self.bytes(), slot_index, cell_offset)
     }
 }
 
@@ -656,7 +642,7 @@ where
 
     pub(crate) fn initialize(bytes: &'a mut [u8; PAGE_SIZE]) -> Self {
         bytes.fill(0);
-        bytes[KIND_OFFSET] = page_kind::<N>() as u8;
+        bytes[KIND_OFFSET] = N::KIND as u8;
         bytes[VERSION_OFFSET] = FORMAT_VERSION;
         format::write_u16(bytes, SLOT_COUNT_OFFSET, 0);
         format::write_u16(bytes, CONTENT_START_OFFSET, USABLE_SPACE_END_U16);
@@ -677,6 +663,18 @@ impl<'a> Page<Write<'a>, Interior> {
         let mut page = Self::initialize(bytes);
         format::write_u64(page.bytes_mut(), format::RIGHTMOST_CHILD_OFFSET, page_id);
         page
+    }
+}
+
+fn cell_len_at(
+    kind: format::PageKind,
+    bytes: &[u8; PAGE_SIZE],
+    slot: SlotId,
+    offset: usize,
+) -> PageResult<usize> {
+    match kind {
+        format::PageKind::RawLeaf => super::leaf::cell_len_at(bytes, slot, offset),
+        format::PageKind::RawInterior => super::interior::cell_len_at(bytes, slot, offset),
     }
 }
 
@@ -750,12 +748,7 @@ fn validate_page(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> Pa
             return Err(PageError::MalformedPage(PageCorruption::CellLengthPrefixOutOfBounds));
         }
 
-        let cell_len = match expected_kind.node_kind() {
-            format::NodeKind::Leaf => super::leaf::cell_len_at(bytes, slot_index, slot_offset)?,
-            format::NodeKind::Interior => {
-                super::interior::cell_len_at(bytes, slot_index, slot_offset)?
-            }
-        };
+        let cell_len = cell_len_at(expected_kind, bytes, slot_index, slot_offset)?;
         let cell_region = &mut occupied[slot_offset..slot_offset + cell_len];
         if cell_region.contains(&true) {
             return Err(PageError::MalformedPage(PageCorruption::OverlappingPageRegions));

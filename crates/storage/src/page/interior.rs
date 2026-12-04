@@ -4,11 +4,11 @@ use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
     CellCorruption, PageError, PageResult,
-    cell::{Cell, CellMut},
+    cell::CellHeader,
     core::{Interior, Page, PageAccess, PageAccessMut},
     format::{
         self, CELL_LENGTH_SIZE, CELL_OVERFLOW_PAGE_ID_SIZE, INTERIOR_CELL_PREFIX_SIZE,
-        MIN_INLINE_OVERFLOW_PAYLOAD_BYTES, RIGHTMOST_CHILD_OFFSET, USABLE_SPACE_END,
+        RIGHTMOST_CHILD_OFFSET,
     },
 };
 
@@ -17,75 +17,38 @@ const FIRST_OVERFLOW_PAGE_ID_OFFSET: usize = CELL_LENGTH_SIZE;
 const LEFT_CHILD_OFFSET: usize = FIRST_OVERFLOW_PAGE_ID_OFFSET + CELL_OVERFLOW_PAGE_ID_SIZE;
 const KEY_LENGTH_OFFSET: usize = LEFT_CHILD_OFFSET + PAGE_ID_SIZE;
 
-#[derive(Debug, Clone)]
-pub struct InteriorCellParts {
-    payload_len: usize,
-    first_overflow_page_id: Option<PageId>,
-    inline_payload_range: Range<usize>,
-    pub(crate) left_child: PageId,
+pub struct InteriorCell {
+    pub left_child: PageId,
+    pub key_len: usize,
+    pub first_overflow_page_id: Option<PageId>,
+    pub inline_range: Range<usize>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ParsedInteriorCell {
-    cell_offset: usize,
-    cell_len: usize,
-    parts: InteriorCellParts,
+impl InteriorCell {
+    fn decode(bytes: &[u8; PAGE_SIZE], slot: SlotId, offset: usize) -> PageResult<Self> {
+        let header = CellHeader::decode(bytes, slot, offset, INTERIOR_CELL_PREFIX_SIZE)?;
+        let key_len = format::read_u16(bytes, offset + KEY_LENGTH_OFFSET) as usize;
+        if key_len != header.payload_len {
+            return Err(PageError::CorruptCell {
+                slot_index: slot,
+                kind: CellCorruption::LengthOutOfBounds,
+            });
+        }
+        Ok(Self {
+            left_child: format::read_u64(bytes, offset + LEFT_CHILD_OFFSET),
+            key_len,
+            first_overflow_page_id: header.first_overflow_page_id,
+            inline_range: header.inline_range,
+        })
+    }
 }
 
-pub fn cell_len_at(
+pub(super) fn cell_len_at(
     bytes: &[u8; PAGE_SIZE],
-    slot_index: SlotId,
-    cell_offset: usize,
+    slot: SlotId,
+    offset: usize,
 ) -> PageResult<usize> {
-    if cell_offset + INTERIOR_CELL_PREFIX_SIZE > USABLE_SPACE_END {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthTooSmall });
-    }
-
-    let payload_len = format::read_u16(bytes, cell_offset) as usize;
-    let first_overflow_page_id =
-        format::read_optional_u64(bytes, cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET);
-    let key_len = format::read_u16(bytes, cell_offset + KEY_LENGTH_OFFSET) as usize;
-    if key_len != payload_len {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    }
-
-    let Some(inline_payload_len) = format::inline_payload_len(payload_len, first_overflow_page_id)
-    else {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    };
-    if first_overflow_page_id.is_some() && inline_payload_len < MIN_INLINE_OVERFLOW_PAYLOAD_BYTES {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    }
-
-    let cell_len = INTERIOR_CELL_PREFIX_SIZE + inline_payload_len;
-    if cell_offset + cell_len > USABLE_SPACE_END {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    }
-    Ok(cell_len)
-}
-
-pub fn cell_parts<A>(page: &Page<A, Interior>, slot_index: SlotId) -> PageResult<ParsedInteriorCell>
-where
-    A: PageAccess,
-{
-    let cell_offset = page.slot_offset(slot_index)? as usize;
-    let cell_len = cell_len_at(page.bytes(), slot_index, cell_offset)?;
-    let payload_len = format::read_u16(page.bytes(), cell_offset) as usize;
-    let first_overflow_page_id =
-        format::read_optional_u64(page.bytes(), cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET);
-    let inline_payload_len = cell_len - INTERIOR_CELL_PREFIX_SIZE;
-
-    Ok(ParsedInteriorCell {
-        cell_offset,
-        cell_len,
-        parts: InteriorCellParts {
-            payload_len,
-            first_overflow_page_id,
-            inline_payload_range: INTERIOR_CELL_PREFIX_SIZE
-                ..INTERIOR_CELL_PREFIX_SIZE + inline_payload_len,
-            left_child: format::read_u64(page.bytes(), cell_offset + LEFT_CHILD_OFFSET),
-        },
-    })
+    Ok(InteriorCell::decode(bytes, slot, offset)?.inline_range.end - offset)
 }
 
 pub fn write_cell_with_payload(
@@ -102,16 +65,10 @@ pub fn write_cell_with_payload(
         cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET,
         first_overflow_page_id,
     );
-    let cell_len = INTERIOR_CELL_PREFIX_SIZE + inline_payload.len();
-    write_left_child(&mut bytes[cell_offset..cell_offset + cell_len], left_child);
+    format::write_u64(bytes, cell_offset + LEFT_CHILD_OFFSET, left_child);
     format::write_u16(bytes, cell_offset + KEY_LENGTH_OFFSET, key_len);
     let payload_start = cell_offset + INTERIOR_CELL_PREFIX_SIZE;
     bytes[payload_start..payload_start + inline_payload.len()].copy_from_slice(inline_payload);
-}
-
-pub fn write_left_child(bytes: &mut [u8], page_id: PageId) {
-    bytes[LEFT_CHILD_OFFSET..LEFT_CHILD_OFFSET + PAGE_ID_SIZE]
-        .copy_from_slice(&page_id.to_le_bytes());
 }
 
 impl<A> Page<A, Interior>
@@ -123,28 +80,8 @@ where
         format::read_u64(self.bytes(), RIGHTMOST_CHILD_OFFSET)
     }
 
-    /// Returns a typed immutable view of the cell at `slot_index`.
-    pub(crate) fn cell(&self, slot_index: SlotId) -> PageResult<Cell<'_, Interior>> {
-        let parsed = cell_parts(self, slot_index)?;
-        let cell_bytes = &self.bytes()[parsed.cell_offset..parsed.cell_offset + parsed.cell_len];
-        Ok(Cell::new_interior(cell_bytes, &parsed.parts))
-    }
-
-    /// Returns full payload metadata and the page-relative inline payload range for one cell.
-    pub(crate) fn cell_payload_parts(
-        &self,
-        slot_index: SlotId,
-    ) -> PageResult<(PageId, usize, Option<PageId>, Range<usize>)> {
-        let parsed = cell_parts(self, slot_index)?;
-        let cell_offset = parsed.cell_offset;
-        let inline_payload_range = cell_offset + parsed.parts.inline_payload_range.start
-            ..cell_offset + parsed.parts.inline_payload_range.end;
-        Ok((
-            parsed.parts.left_child,
-            parsed.parts.payload_len,
-            parsed.parts.first_overflow_page_id,
-            inline_payload_range,
-        ))
+    pub(crate) fn cell(&self, slot: SlotId) -> PageResult<InteriorCell> {
+        InteriorCell::decode(self.bytes(), slot, usize::from(self.slot_offset(slot)?))
     }
 }
 
@@ -157,12 +94,11 @@ where
         format::write_u64(self.bytes_mut(), RIGHTMOST_CHILD_OFFSET, page_id);
     }
 
-    /// Returns a typed mutable view of the cell at `slot_index`.
-    pub(crate) fn cell_mut(&mut self, slot_index: SlotId) -> PageResult<CellMut<'_, Interior>> {
-        let parsed = cell_parts(self, slot_index)?;
-        let cell_bytes =
-            &mut self.bytes_mut()[parsed.cell_offset..parsed.cell_offset + parsed.cell_len];
-        Ok(CellMut::new_interior(cell_bytes, &parsed.parts))
+    pub(crate) fn set_left_child(&mut self, slot: SlotId, child: PageId) -> PageResult<()> {
+        let offset = usize::from(self.slot_offset(slot)?);
+        InteriorCell::decode(self.bytes(), slot, offset)?;
+        format::write_u64(self.bytes_mut(), offset + LEFT_CHILD_OFFSET, child);
+        Ok(())
     }
 
     /// Inserts an interior cell whose separator key may continue in an overflow chain.
