@@ -7,10 +7,9 @@ use std::{
 };
 
 use crate::Lsn;
-use std::sync::atomic::AtomicU32;
 use std::sync::{
     Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 use thiserror::Error;
@@ -21,7 +20,6 @@ use crate::logical_undo::LogicalUndo;
 use crate::page::{NodeMarker, Page, PageResult, Read};
 use crate::page_operation::LeafOperation;
 use crate::page_recovery::{PageInitKind, PageRecovery};
-use crate::page_replacement::ClockPolicy;
 use crate::storage_runtime::StorageRuntime;
 use crate::transaction_manager::{ActionBoundary, PageRestore, TransactionSavepoint, UndoStep};
 use crate::{PAGE_SIZE, PageId, TxnId, types::PAGE_CONTENT_END};
@@ -65,9 +63,9 @@ fn mutation_txn(txn_id: Option<TxnId>) -> StorageResult<TxnId> {
 }
 
 fn try_read_page_data(
-    data: &RwLock<[u8; PAGE_SIZE]>,
+    data: &RwLock<FrameData>,
     page_id: PageId,
-) -> PageCacheResult<RwLockReadGuard<'_, [u8; PAGE_SIZE]>> {
+) -> PageCacheResult<RwLockReadGuard<'_, FrameData>> {
     match data.try_read() {
         Ok(page) => Ok(page),
         Err(TryLockError::WouldBlock) => {
@@ -80,9 +78,9 @@ fn try_read_page_data(
 }
 
 fn try_write_page_data(
-    data: &RwLock<[u8; PAGE_SIZE]>,
+    data: &RwLock<FrameData>,
     page_id: PageId,
-) -> PageCacheResult<RwLockWriteGuard<'_, [u8; PAGE_SIZE]>> {
+) -> PageCacheResult<RwLockWriteGuard<'_, FrameData>> {
     match data.try_write() {
         Ok(page) => Ok(page),
         Err(TryLockError::WouldBlock) => Err(PageCacheError::PageMutableBorrowConflict { page_id }),
@@ -92,55 +90,67 @@ fn try_write_page_data(
     }
 }
 
-pub type FrameId = usize;
+type FrameId = usize;
 
-#[derive(Debug)]
-struct Frame {
-    page_id: AtomicU64,
-    data: RwLock<[u8; PAGE_SIZE]>,
-    dirty: AtomicBool,
-    lsn: AtomicU64,
-    /// Earliest WAL dependency for this dirty page, used to bound checkpoint
-    /// reclamation. Before a write is logged, this is a conservative lower bound.
-    oldest_unflushed_lsn: AtomicU64,
-    pin_count: AtomicU32,
+#[derive(Clone, Copy)]
+enum DirtyState {
+    Clean,
+    Dirty { first_lsn: Lsn },
 }
 
-impl Frame {
-    fn page_id(&self) -> Option<PageId> {
-        match self.page_id.load(Ordering::Acquire) {
-            u64::MAX => None,
-            page_id => Some(page_id),
-        }
-    }
+struct FrameData {
+    bytes: [u8; PAGE_SIZE],
+    state: DirtyState,
+}
 
-    fn set_page_id(&self, page_id: Option<PageId>) {
-        self.page_id.store(page_id.unwrap_or(u64::MAX), Ordering::Release);
+impl FrameData {
+    fn install(&mut self, lsn: Lsn, mut bytes: [u8; PAGE_SIZE]) {
+        PageRecovery::stamp_lsn(&mut bytes, lsn);
+        self.bytes = bytes;
+        let first_lsn = match self.state {
+            DirtyState::Clean => lsn,
+            DirtyState::Dirty { first_lsn } => first_lsn.min(lsn),
+        };
+        self.state = DirtyState::Dirty { first_lsn };
     }
+}
 
-    /// Creates an empty frame with zeroed page data and cleared metadata bits.
-    fn empty() -> Self {
-        Self {
-            page_id: AtomicU64::new(u64::MAX),
-            data: RwLock::new([0u8; PAGE_SIZE]),
-            dirty: AtomicBool::new(false),
-            lsn: AtomicU64::new(ZERO_LSN),
-            oldest_unflushed_lsn: AtomicU64::new(ZERO_LSN),
-            pin_count: AtomicU32::new(0),
-        }
-    }
+struct Resident {
+    page: PageId,
+    pins: u32,
+    referenced: bool,
 }
 
 struct CacheMeta {
     page_table: HashMap<PageId, FrameId>,
-    replacement: ClockPolicy,
+    slots: Vec<Option<Resident>>,
+    hand: FrameId,
     tree_mutation_epochs: HashMap<PageId, Arc<AtomicU64>>,
+}
+
+impl CacheMeta {
+    fn resident(&mut self, frame: FrameId) -> Option<&mut Resident> {
+        self.slots[frame].as_mut()
+    }
+
+    fn select_victim(&mut self) -> Option<FrameId> {
+        for _ in 0..self.slots.len().saturating_mul(2) {
+            let frame = self.hand;
+            self.hand = (self.hand + 1) % self.slots.len();
+            match self.resident(frame) {
+                Some(resident) if resident.pins != 0 => {}
+                Some(resident) if resident.referenced => resident.referenced = false,
+                _ => return Some(frame),
+            }
+        }
+        None
+    }
 }
 
 struct PageCacheInner {
     runtime: Arc<StorageRuntime>,
     meta: Mutex<CacheMeta>,
-    frames: Vec<Frame>,
+    frames: Vec<RwLock<FrameData>>,
     rollback_epoch: AtomicU64,
 }
 
@@ -177,18 +187,24 @@ impl PageCache {
             return Err(PageCacheError::InvalidFrameCount { frame_count });
         }
 
+        let allocation_error =
+            |source| PageCacheError::FrameAllocationFailed { frame_count, source };
         let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(frame_count)
-            .map_err(|source| PageCacheError::FrameAllocationFailed { frame_count, source })?;
-        frames.extend((0..frame_count).map(|_| Frame::empty()));
+        frames.try_reserve_exact(frame_count).map_err(allocation_error)?;
+        frames.resize_with(frame_count, || {
+            RwLock::new(FrameData { bytes: [0; PAGE_SIZE], state: DirtyState::Clean })
+        });
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(frame_count).map_err(allocation_error)?;
+        slots.resize_with(frame_count, || None);
 
         Ok(Self {
             inner: Arc::new(PageCacheInner {
                 runtime,
                 meta: Mutex::new(CacheMeta {
                     page_table: HashMap::new(),
-                    replacement: ClockPolicy::new(frame_count),
+                    slots,
+                    hand: 0,
                     tree_mutation_epochs: HashMap::new(),
                 }),
                 frames,
@@ -334,20 +350,16 @@ impl PageCache {
                 crate::disk_manager::DiskManagerError::InvalidPageId { page_id }.into(),
             ));
         }
-        if let Some(frame_id) = self.resident_frame_id(&meta, page_id)? {
-            let frame = &self.inner.frames[frame_id];
-            let pin_count = frame
-                .pin_count
-                .load(Ordering::Acquire)
-                .checked_add(1)
-                .ok_or(PageCacheError::PinCountOverflow { page_id })?;
-            frame.pin_count.store(pin_count, Ordering::Release);
-            meta.replacement.record_access(frame_id);
+        if let Some(frame_id) = Self::resident_frame_id(&meta, page_id)? {
+            let invalid = corrupt_mapping(&meta, page_id, frame_id);
+            let resident = meta.resident(frame_id).ok_or(invalid)?;
+            resident.pins =
+                resident.pins.checked_add(1).ok_or(PageCacheError::PinCountOverflow { page_id })?;
+            resident.referenced = true;
             return Ok(PinGuard::new(Arc::clone(&self.inner), frame_id, page_id));
         }
 
-        let frame_id =
-            self.select_victim_frame(&mut meta).ok_or(PageCacheError::NoEvictableFrame)?;
+        let frame_id = meta.select_victim().ok_or(PageCacheError::NoEvictableFrame)?;
         self.replace_frame(&mut meta, frame_id, page_id, None)?;
         Ok(PinGuard::new(Arc::clone(&self.inner), frame_id, page_id))
     }
@@ -366,15 +378,14 @@ impl PageCache {
         kind: PageInitKind,
     ) -> PageCacheResult<(PageId, PinGuard)> {
         let mut meta = self.inner.lock_meta()?;
-        let frame_id =
-            self.select_victim_frame(&mut meta).ok_or(PageCacheError::NoEvictableFrame)?;
+        let frame_id = meta.select_victim().ok_or(PageCacheError::NoEvictableFrame)?;
         let txn_id = mutation_txn(txn_id).map_err(runtime_error)?;
         let (page_id, init_lsn) =
             self.inner.runtime.new_page(txn_id, kind).map_err(runtime_error)?;
         // A recycled page can still be cached. Reuse its frame rather than
         // creating a second mapping that could later overwrite its new owner.
-        let frame_id = self.resident_frame_id(&meta, page_id)?.unwrap_or(frame_id);
-        if self.inner.frames[frame_id].pin_count.load(Ordering::Acquire) != 0 {
+        let frame_id = Self::resident_frame_id(&meta, page_id)?.unwrap_or(frame_id);
+        if meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0) {
             return Err(PageCacheError::PinnedPage { page_id });
         }
         self.replace_frame(&mut meta, frame_id, page_id, Some((kind, init_lsn)))?;
@@ -387,8 +398,8 @@ impl PageCache {
         page_id: PageId,
     ) -> PageCacheResult<()> {
         let meta = self.inner.lock_meta()?;
-        if let Some(frame_id) = self.resident_frame_id(&meta, page_id)?
-            && self.inner.frames[frame_id].pin_count.load(Ordering::Acquire) != 0
+        if let Some(frame_id) = Self::resident_frame_id(&meta, page_id)?
+            && meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0)
         {
             return Err(PageCacheError::PinnedPage { page_id });
         }
@@ -396,185 +407,118 @@ impl PageCache {
         self.inner.runtime.dealloc_page(txn_id, page_id).map_err(runtime_error)
     }
 
-    /// Flushes all dirty pages that are currently unpinned.
-    ///
-    /// Returns `PinnedPage` if a dirty page is pinned.
     pub(crate) fn flush_all(&self) -> PageCacheResult<()> {
-        let _meta = self.inner.lock_meta()?;
-        for (frame_id, frame) in self.inner.frames.iter().enumerate() {
-            let page_id = frame.page_id();
-            let pin_count = frame.pin_count.load(Ordering::Acquire);
-            let dirty = frame.dirty.load(Ordering::Acquire);
-
-            if !dirty {
-                continue;
+        let meta = self.inner.lock_meta()?;
+        for (frame, resident) in meta.slots.iter().enumerate() {
+            let Some(resident) = resident else { continue };
+            if resident.pins == 0 {
+                self.flush_frame(frame, resident.page)?;
+            } else if self.pinned_dependency(frame, resident.page)?.is_some() {
+                return Err(PageCacheError::PinnedPage { page_id: resident.page });
             }
-
-            let Some(page_id) = page_id else {
-                continue;
-            };
-
-            if pin_count > 0 {
-                return Err(PageCacheError::PinnedPage { page_id });
-            }
-
-            self.flush_frame_if_dirty(frame_id)?;
         }
-
         Ok(())
     }
 
-    /// Makes one bounded pass, releasing cache metadata between frames.
-    /// Pinned pages are deferred, not errors. The returned LSN bounds WAL
-    /// reclamation for skipped dirty pages, including in-flight writes.
+    /// Keep the first WAL dependency of each pinned dirty frame. A latched
+    /// writer can be between inspection and installation, so retain the current
+    /// history conservatively if the frame cannot be inspected.
     pub(crate) fn flush_checkpoint(&self) -> PageCacheResult<Option<Lsn>> {
         let mut oldest = None;
-        for frame_id in 0..self.inner.frames.len() {
-            let _meta = self.inner.lock_meta()?;
-            let frame = &self.inner.frames[frame_id];
-            if !frame.dirty.load(Ordering::Acquire) {
-                continue;
-            }
-            if frame.pin_count.load(Ordering::Acquire) > 0 {
-                let lsn = frame.oldest_unflushed_lsn.load(Ordering::Acquire);
+        for frame in 0..self.inner.frames.len() {
+            let meta = self.inner.lock_meta()?;
+            let Some(resident) = &meta.slots[frame] else { continue };
+            if resident.pins == 0 {
+                self.flush_frame(frame, resident.page)?;
+            } else if let Some(lsn) = self.pinned_dependency(frame, resident.page)? {
                 oldest = Some(oldest.map_or(lsn, |previous: Lsn| previous.min(lsn)));
-            } else {
-                self.flush_frame_if_dirty(frame_id)?;
             }
         }
         Ok(oldest)
     }
 
-    fn resident_frame_id(
-        &self,
-        meta: &CacheMeta,
-        page_id: PageId,
-    ) -> PageCacheResult<Option<FrameId>> {
-        let Some(&frame_id) = meta.page_table.get(&page_id) else {
-            return Ok(None);
-        };
-        self.validate_frame_id(page_id, frame_id)?;
-        debug_assert_eq!(
-            self.inner.frames[frame_id].page_id(),
-            Some(page_id),
-            "page table and resident frame must agree"
-        );
-        Ok(Some(frame_id))
-    }
-
-    fn validate_frame_id(&self, page_id: PageId, frame_id: FrameId) -> PageCacheResult<()> {
-        if frame_id >= self.inner.frames.len() {
-            return Err(PageCacheError::CorruptPageTableEntry {
-                page_id,
-                frame_id,
-                frame_count: self.inner.frames.len(),
-            });
+    fn pinned_dependency(&self, frame: FrameId, page_id: PageId) -> PageCacheResult<Option<Lsn>> {
+        match try_read_page_data(&self.inner.frames[frame], page_id) {
+            Ok(data) => match data.state {
+                DirtyState::Clean => Ok(None),
+                DirtyState::Dirty { first_lsn } => Ok(Some(first_lsn)),
+            },
+            Err(PageCacheError::PageImmutableBorrowConflict { .. }) => Ok(Some(ZERO_LSN)),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
-    fn select_victim_frame(&self, meta: &mut CacheMeta) -> Option<FrameId> {
-        let frames = &self.inner.frames;
-        meta.replacement
-            .select_victim(|frame_id| frames[frame_id].pin_count.load(Ordering::Acquire) > 0)
+    fn resident_frame_id(meta: &CacheMeta, page_id: PageId) -> PageCacheResult<Option<FrameId>> {
+        let Some(&frame) = meta.page_table.get(&page_id) else { return Ok(None) };
+        if meta.slots.get(frame).and_then(Option::as_ref).is_none_or(|slot| slot.page != page_id) {
+            return Err(corrupt_mapping(meta, page_id, frame));
+        }
+        Ok(Some(frame))
     }
 
-    /// Replaces frame contents with `new_page_id`, flushing old dirty data first.
     fn replace_frame(
         &self,
         meta: &mut CacheMeta,
-        frame_id: FrameId,
-        new_page_id: PageId,
+        frame: FrameId,
+        page_id: PageId,
         init: Option<(PageInitKind, Lsn)>,
     ) -> PageCacheResult<()> {
-        debug_assert_eq!(
-            self.inner.frames[frame_id].pin_count.load(Ordering::Acquire),
-            0,
-            "cannot replace a pinned frame"
-        );
-        debug_assert!(
-            meta.page_table.get(&new_page_id).is_none_or(|&resident| resident == frame_id),
-            "a page cannot occupy two cache frames"
-        );
-        self.flush_frame_if_dirty(frame_id)?;
+        let old_page = meta.slots[frame].as_ref().map(|slot| {
+            debug_assert_eq!(slot.pins, 0);
+            slot.page
+        });
+        if let Some(old_page) = old_page {
+            self.flush_frame(frame, old_page)?;
+        }
 
-        let frame = &self.inner.frames[frame_id];
-        let old_page_id = frame.page_id();
-
-        // New incarnations do not consult a former owner's disk bytes.
-        let data = if let Some((kind, lsn)) = init {
-            kind.image(lsn)
+        let (bytes, state) = if let Some((kind, lsn)) = init {
+            (kind.image(lsn), DirtyState::Dirty { first_lsn: lsn })
         } else {
-            let mut data = [0; PAGE_SIZE];
-            self.inner.runtime.read_page(new_page_id, &mut data).map_err(runtime_error)?;
-            data
+            let mut bytes = [0; PAGE_SIZE];
+            self.inner.runtime.read_page(page_id, &mut bytes).map_err(runtime_error)?;
+            (bytes, DirtyState::Clean)
         };
 
-        {
-            let mut frame_data =
-                try_write_page_data(&frame.data, old_page_id.unwrap_or(new_page_id))?;
-            *frame_data = data;
+        *try_write_page_data(&self.inner.frames[frame], page_id)? = FrameData { bytes, state };
+        if let Some(old_page) = old_page {
+            meta.page_table.remove(&old_page);
         }
-
-        frame.set_page_id(Some(new_page_id));
-        frame.dirty.store(init.is_some(), Ordering::Release);
-        // read_page verifies the checksum before exposing the stored page LSN.
-        frame.lsn.store(PageRecovery::read(&data).lsn, Ordering::Release);
-        frame.oldest_unflushed_lsn.store(init.map_or(ZERO_LSN, |(_, lsn)| lsn), Ordering::Release);
-        frame.pin_count.store(1, Ordering::Release);
-
-        if let Some(old_page_id) = old_page_id {
-            meta.page_table.remove(&old_page_id);
-        }
-        meta.replacement.record_insert(frame_id);
-        meta.page_table.insert(new_page_id, frame_id);
+        meta.page_table.insert(page_id, frame);
+        meta.slots[frame] = Some(Resident { page: page_id, pins: 1, referenced: true });
         Ok(())
     }
 
-    /// Writes a dirty resident frame to disk and clears its dirty bit.
-    fn flush_frame_if_dirty(&self, frame_id: FrameId) -> PageCacheResult<()> {
-        let frame = &self.inner.frames[frame_id];
-        if !frame.dirty.load(Ordering::Acquire) {
-            return Ok(());
+    fn flush_frame(&self, frame: FrameId, page_id: PageId) -> PageCacheResult<()> {
+        let mut data = try_write_page_data(&self.inner.frames[frame], page_id)?;
+        if let DirtyState::Dirty { .. } = data.state {
+            let runtime = &self.inner.runtime;
+            runtime
+                .flush_wal_through(PageRecovery::read(&data.bytes).lsn)
+                .map_err(runtime_error)?;
+            runtime.write_page(page_id, &data.bytes).map_err(runtime_error)?;
+            data.state = DirtyState::Clean;
         }
-
-        let Some(page_id) = frame.page_id() else {
-            return Ok(());
-        };
-
-        let page = try_read_page_data(&frame.data, page_id)?;
-        self.inner
-            .runtime
-            .flush_wal_through(frame.lsn.load(Ordering::Acquire))
-            .map_err(|err| PageCacheError::Storage(Box::new(err)))?;
-        self.inner.runtime.write_page(page_id, &page).map_err(runtime_error)?;
-        frame.dirty.store(false, Ordering::Release);
-        frame.oldest_unflushed_lsn.store(ZERO_LSN, Ordering::Release);
         Ok(())
     }
 
     fn restore_rollback_page(&self, restore: &PageRestore) -> PageCacheResult<()> {
         let pin = self.fetch_page_impl(restore.page_id, true)?;
-        let frame = &self.inner.frames[pin.frame_id];
-        let mut data = try_write_page_data(&frame.data, restore.page_id)?;
-        let current = PageRecovery::read(&data);
+        let mut data = try_write_page_data(&self.inner.frames[pin.frame_id], restore.page_id)?;
+        let current = PageRecovery::read(&data.bytes);
         current.require_incarnation(restore.page_id, restore.incarnation).map_err(runtime_error)?;
         debug_assert!(current.lsn < restore.wal_flush_lsn);
+        let mut restored = data.bytes;
         restore
             .patch
-            .apply(&mut data)
+            .apply(&mut restored)
             .map_err(|error| runtime_error(LogManagerError::from(error).into()))?;
-        PageRecovery::stamp_lsn(&mut data, restore.wal_flush_lsn);
-        let oldest = if frame.dirty.load(Ordering::Acquire) {
-            frame.oldest_unflushed_lsn.load(Ordering::Acquire).min(restore.wal_flush_lsn)
-        } else {
-            restore.wal_flush_lsn
-        };
-        frame.oldest_unflushed_lsn.store(oldest, Ordering::Release);
-        frame.lsn.store(restore.wal_flush_lsn, Ordering::Release);
-        frame.dirty.store(true, Ordering::Release);
+        data.install(restore.wal_flush_lsn, restored);
         Ok(())
     }
+}
+
+fn corrupt_mapping(meta: &CacheMeta, page_id: PageId, frame_id: FrameId) -> PageCacheError {
+    PageCacheError::CorruptPageTableEntry { page_id, frame_id, frame_count: meta.slots.len() }
 }
 
 /// Residency guard for a pinned page.
@@ -593,8 +537,6 @@ pub struct PinGuard {
 impl PinGuard {
     /// Creates a new pin guard for a specific frame.
     fn new(page_cache: Arc<PageCacheInner>, frame_id: FrameId, page_id: PageId) -> Self {
-        debug_assert_eq!(page_cache.frames[frame_id].page_id(), Some(page_id));
-        debug_assert!(page_cache.frames[frame_id].pin_count.load(Ordering::Acquire) > 0);
         Self { page_cache, frame_id, page_id }
     }
 
@@ -605,8 +547,7 @@ impl PinGuard {
     /// fails while a write guard is active.
     pub(crate) fn read(&self) -> PageCacheResult<PageReadGuard<'_>> {
         let frame = &self.page_cache.frames[self.frame_id];
-        debug_assert_eq!(frame.page_id(), Some(self.page_id), "pinned frame changed owner");
-        let page = try_read_page_data(&frame.data, self.page_id)?;
+        let page = try_read_page_data(frame, self.page_id)?;
         Ok(PageReadGuard { page })
     }
 
@@ -654,31 +595,17 @@ impl PinGuard {
         let runtime = &self.page_cache.runtime;
         runtime.validate_transaction_write(txn_id)?;
         let frame = &self.page_cache.frames[self.frame_id];
-        debug_assert_eq!(frame.page_id(), Some(self.page_id), "pinned frame changed owner");
-        let mut page = try_write_page_data(&frame.data, self.page_id)?;
-        let before = *page;
+        let mut page = try_write_page_data(frame, self.page_id)?;
+        let before = page.bytes;
         let mut after = before;
         let leaf_redo = edit(&mut after)?;
         if after[..PAGE_CONTENT_END] == before[..PAGE_CONTENT_END] {
             return Ok(());
         }
         after[PAGE_CONTENT_END..].copy_from_slice(&before[PAGE_CONTENT_END..]);
-        runtime.record_page_update(
-            txn_id,
-            self.page_id,
-            &before,
-            after,
-            leaf_redo,
-            |lsn, mut after| {
-                PageRecovery::stamp_lsn(&mut after, lsn);
-                *page = after;
-                frame.lsn.store(lsn, Ordering::Release);
-                if !frame.dirty.load(Ordering::Acquire) {
-                    frame.oldest_unflushed_lsn.store(lsn, Ordering::Release);
-                    frame.dirty.store(true, Ordering::Release);
-                }
-            },
-        )
+        runtime.record_page_update(txn_id, self.page_id, &before, after, leaf_redo, |lsn, after| {
+            page.install(lsn, after)
+        })
     }
 }
 
@@ -687,15 +614,14 @@ impl Drop for PinGuard {
     fn drop(&mut self) {
         // A poisoned cache is permanently fail-closed. Retaining this pin is
         // safer than mutating cache state whose invariants may no longer hold.
-        let Ok(_meta) = self.page_cache.lock_meta() else {
+        let Ok(mut meta) = self.page_cache.lock_meta() else { return };
+        let Some(resident) = meta.resident(self.frame_id) else {
+            debug_assert!(false, "pinned frame is vacant");
             return;
         };
-        let frame = &self.page_cache.frames[self.frame_id];
-        let pin_count = frame.pin_count.load(Ordering::Acquire);
-        debug_assert!(pin_count > 0, "pin count underflow");
-        if pin_count > 0 {
-            frame.pin_count.store(pin_count - 1, Ordering::Release);
-        }
+        debug_assert_eq!(resident.page, self.page_id);
+        debug_assert!(resident.pins > 0, "pin count underflow");
+        resident.pins = resident.pins.saturating_sub(1);
     }
 }
 
@@ -706,13 +632,13 @@ impl Drop for PinGuard {
 /// for the page to stay resident. Use this guard for raw byte inspection or to
 /// construct typed read-only page views.
 pub struct PageReadGuard<'a> {
-    page: RwLockReadGuard<'a, [u8; PAGE_SIZE]>,
+    page: RwLockReadGuard<'a, FrameData>,
 }
 
 impl PageReadGuard<'_> {
     /// Returns the pinned page bytes.
     pub(crate) fn page(&self) -> &[u8; PAGE_SIZE] {
-        &self.page
+        &self.page.bytes
     }
 
     /// Opens a typed immutable view over the page bytes.
