@@ -1,3 +1,4 @@
+use crate::page_recovery::PageRecovery;
 use std::ops::Bound;
 
 use super::payload::{compare_key_prefix, compare_overflow_key};
@@ -5,7 +6,7 @@ use super::root::{expect_page_kind, read_page_kind};
 use super::{
     AtomicOrdering, AtomicU64, BoundResult, ChildSlotRef, Direction, Interior, Leaf, Ordering,
     PAGE_SIZE, PageCache, PageId, PageKind, PathFrame, PinGuard, RawInterior, RawLeaf, Read,
-    Record, SearchResult, StorageResult, TreeCursor, TxnId,
+    Record, SearchResult, StorageResult, TreeReader,
 };
 use crate::page::{InteriorCell, LeafCell};
 
@@ -19,17 +20,16 @@ pub(super) struct Position {
     slot: u16,
 }
 
-impl TreeCursor {
+impl TreeReader {
     /// Creates a cursor anchored at `root_page_id` in page-level state.
     pub(crate) fn new(page_cache: PageCache, root_page_id: PageId) -> StorageResult<Self> {
         let mutation_epoch = page_cache.tree_mutation_epoch(root_page_id)?;
-        Ok(Self { page_cache, root_page_id, mutation_epoch, txn_id: None })
+        Ok(Self { page_cache, root_page_id, mutation_epoch })
     }
 
-    /// Associates subsequent mutations with an explicit transaction.
-    pub(crate) fn for_transaction(mut self, txn_id: TxnId) -> Self {
-        self.txn_id = Some(txn_id);
-        self
+    pub(super) fn root_recovery(&self) -> StorageResult<PageRecovery> {
+        let pin = self.page_cache.fetch_page(self.root_page_id())?;
+        Ok(PageRecovery::read(pin.read()?.page()))
     }
 
     /// Returns the root page id that anchors this tree.

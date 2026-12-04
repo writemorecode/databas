@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::error::{InternalError, InvariantViolation};
-use crate::storage::{TransactionSavepoint, error::StorageResult};
+use crate::storage::{Savepoint, Transaction, TransactionStatus, error::StorageResult};
 use crate::{
     Database, LockMode, RelationalError, RelationalResult, Statement, StatementTransactionMode,
     TableId, TxnId,
@@ -21,13 +21,13 @@ enum State {
 /// use [`Self::close`] to observe cleanup failures.
 pub struct ActiveTransaction<'db> {
     database: &'db Database,
-    id: TxnId,
+    physical: Transaction,
     state: State,
 }
 
 impl<'db> ActiveTransaction<'db> {
-    pub(crate) fn new(database: &'db Database, id: TxnId) -> Self {
-        Self { database, id, state: State::Active }
+    pub(crate) fn new(database: &'db Database, physical: Transaction) -> Self {
+        Self { database, physical, state: State::Active }
     }
 
     /// Returns the database handle that owns this transaction.
@@ -36,7 +36,7 @@ impl<'db> ActiveTransaction<'db> {
     }
 
     pub fn id(&self) -> TxnId {
-        self.id
+        self.physical.id()
     }
 
     pub fn is_active(&self) -> bool {
@@ -75,98 +75,113 @@ impl<'db> ActiveTransaction<'db> {
         self.require_usable()?;
         let ddl = mode == StatementTransactionMode::Ddl;
         if ddl {
-            self.database.locks.acquire_ddl(self.id).map_err(RelationalError::from)?;
+            self.database.locks.acquire_ddl(self.physical.id()).map_err(RelationalError::from)?;
         }
         let mut access = BTreeMap::<_, LockMode>::new();
         for &(table, mode) in tables {
             access.entry(table).and_modify(|held| *held = (*held).max(mode)).or_insert(mode);
         }
         for (&table, &mode) in &access {
-            if let Err(error) = self.database.locks.acquire(self.id, table, mode) {
+            if let Err(error) = self.database.locks.acquire(self.physical.id(), table, mode) {
                 self.rollback()?;
                 return Err(RelationalError::from(error).into());
             }
         }
-        let storage = &self.database.storage;
-        let savepoint = storage.statement_savepoint(self.id).map_err(RelationalError::from)?;
+        let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
         let result = {
-            let mut statement = Statement::new(storage, self.id, ddl, access);
+            let mut statement = Statement::new(&self.physical, ddl, access);
             catch_unwind(AssertUnwindSafe(|| work(&mut statement)))
         };
         match result {
             Ok(Ok(output))
-                if !storage.transaction_is_poisoned(self.id).map_err(RelationalError::from)? =>
+                if self.physical.status().map_err(RelationalError::from)?
+                    == TransactionStatus::Active =>
             {
                 Ok(output)
             }
             Ok(result) => {
-                self.restore(savepoint)?;
+                self.restore(&savepoint)?;
                 result.and_then(|_| Err(self.poisoned().into()))
             }
             Err(panic) => {
-                let _ = self.restore(savepoint);
+                let _ = self.restore(&savepoint);
                 resume_unwind(panic);
             }
         }
     }
 
-    fn restore(&mut self, savepoint: TransactionSavepoint) -> RelationalResult<()> {
-        self.database
-            .storage
-            .rollback_to_savepoint(savepoint)
+    fn restore(&mut self, savepoint: &Savepoint) -> RelationalResult<()> {
+        self.physical
+            .rollback_to(savepoint)
             .map_err(Into::into)
             .inspect_err(|_| self.state = State::RollbackOnly)
     }
 
     fn require_usable(&self) -> RelationalResult<()> {
-        match self.state {
-            State::Active => Ok(()),
-            State::RollbackOnly => Err(self.poisoned()),
-            State::Closed => Err(inactive()),
+        if self.state == State::Closed {
+            return Err(inactive());
         }
+        if self.state == State::RollbackOnly || self.physical.status()? != TransactionStatus::Active
+        {
+            return Err(self.poisoned());
+        }
+        Ok(())
     }
 
     fn poisoned(&self) -> RelationalError {
         RelationalError::Internal(InternalError::InvariantViolation(
-            InvariantViolation::TransactionPoisoned { txn_id: self.id },
+            InvariantViolation::TransactionPoisoned { txn_id: self.physical.id() },
         ))
     }
 
     pub fn commit(&mut self) -> RelationalResult<()> {
-        self.require_usable()?;
-        self.complete(self.database.storage.commit_transaction(self.id))
+        match self.state {
+            State::Closed => return Err(inactive()),
+            State::RollbackOnly => return Err(self.poisoned()),
+            State::Active => {}
+        }
+        let result = self.physical.commit();
+        self.complete(result)
     }
 
     pub fn rollback(&mut self) -> RelationalResult<()> {
         if !self.is_active() {
             return Err(inactive());
         }
-        self.state = State::RollbackOnly;
-        self.complete(self.database.storage.rollback_transaction(self.id))
+        if self.physical.status()? != TransactionStatus::CommitPending {
+            self.state = State::RollbackOnly;
+        }
+        let result = self.physical.rollback();
+        self.complete(result)
     }
 
     fn complete(&mut self, result: StorageResult<()>) -> RelationalResult<()> {
-        if result.is_ok() || !self.database.storage.transaction_is_active(self.id)? {
+        if result.is_ok() || self.physical.status()? == TransactionStatus::Closed {
             self.state = State::Closed;
-            // Only release relational locks once storage no longer needs them.
-            self.database.locks.finish(self.id)?;
+            self.database.locks.finish(self.physical.id())?;
         }
         Ok(result?)
     }
 
-    /// Rolls back unfinished work and reports failure without retrying in Drop.
-    pub fn close(mut self) -> RelationalResult<()> {
-        let result = if self.is_active() { self.rollback() } else { Ok(()) };
+    fn finish_on_close(&mut self) -> RelationalResult<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        let result = self.physical.close();
+        let result = self.complete(result);
         self.state = State::Closed;
         result
+    }
+
+    /// Completes cleanup and reports any storage or lock-release error.
+    pub fn close(mut self) -> RelationalResult<()> {
+        self.finish_on_close()
     }
 }
 
 impl Drop for ActiveTransaction<'_> {
     fn drop(&mut self) {
-        if self.is_active() {
-            let _ = self.rollback();
-        }
+        let _ = self.finish_on_close();
     }
 }
 

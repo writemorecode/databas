@@ -2,9 +2,8 @@
 //!
 //! Use [`Storage`] to open files and access trees. Physical transactions provide
 //! rollback and durability; callers must serialize conflicting tree access for
-//! isolation. Each mutation through a raw cursor without an explicit transaction
-//! commits its own physical transaction. Page, cache, WAL, and runtime details
-//! are private.
+//! isolation. Open a physical transaction with `Storage::begin` or run a
+//! single atomic operation with `Storage::write`.
 
 mod bitset;
 mod btree;
@@ -35,11 +34,5 @@ pub(crate) use types::SlotId;
 pub use types::{CheckpointOutcome, Lsn, PageId, TreeId, TxnId};
 pub(crate) use types::{PAGE_SIZE, PAGE_SIZE_U16};
 
-pub use btree::{Direction, KeyBounds, Record, Scan, Tree, TreeCursor};
-pub use engine::{Storage, StorageOptions};
-
-pub use std::sync::{
-    Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-};
-pub use transaction_manager::TransactionSavepoint;
+pub use btree::{Direction, KeyBounds, Record, Scan, Tree};
+pub use engine::{Savepoint, Storage, StorageOptions, Transaction, TransactionStatus};

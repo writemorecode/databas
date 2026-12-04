@@ -19,6 +19,7 @@ pub fn rollback_to_savepoint(
     pager: &PageCache,
     savepoint: TransactionSavepoint,
 ) -> StorageResult<()> {
+    runtime.validate_savepoint(savepoint)?;
     let txn_id = savepoint.txn_id;
     while undo_one(runtime, pager, txn_id, Some(savepoint))? {}
     runtime.flush_transaction_wal(txn_id).inspect_err(|_| {
@@ -55,7 +56,7 @@ fn undo_one(
             }
             UndoStep::Logical { inverse, boundary } => {
                 let result =
-                    crate::btree::TreeCursor::apply_inverse(pager.clone(), txn_id, &inverse)
+                    crate::btree::TreeWriter::apply_inverse(pager.clone(), txn_id, &inverse)
                         .and_then(|()| runtime.validate_transaction_write(txn_id));
                 runtime.finish_logical_undo(txn_id, boundary, result.is_ok())?;
                 result?;

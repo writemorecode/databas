@@ -4,7 +4,7 @@
 use std::{io, path::Path};
 
 use crate::{
-    PAGE_SIZE, PageId, Storage, StorageOptions,
+    PAGE_SIZE, Storage, StorageOptions, TreeId,
     disk_manager::DiskManager,
     error::{InternalError, InvariantViolation, StorageError},
     filesystem::{
@@ -25,12 +25,10 @@ const DATABASE: &str = "restart.db";
 pub(super) fn sweep_unpublished_wal() -> RunResult<()> {
     let fs = MemoryFs::default();
     let storage = open(&fs, OpenMode::CreateNew)?;
-    let mut committed = storage.create_tree()?;
-    let root = committed.root_page_id();
-    committed.insert(b"key", b"committed")?;
-    let txn = storage.begin_transaction()?;
-    let mut loser = storage.transaction_tree_cursor(txn, root)?;
-    loser.update(b"key", &[0x5c; 5000])?;
+    let root = storage.write(crate::Transaction::create_tree)?;
+    storage.write(|tx| tx.insert(root, b"key", b"committed"))?;
+    let txn = storage.begin()?;
+    txn.update(root, b"key", &[0x5c; 5000])?;
     storage.flush()?;
 
     fs.arm(Fault {
@@ -49,11 +47,10 @@ pub(super) fn sweep_unpublished_wal() -> RunResult<()> {
         ));
     }
     let failed = fs.restart(false);
-    drop(loser);
-    drop(committed);
+    drop(txn);
     drop(storage);
     sweep_recovery_cuts(&failed, "unpublished WAL", |_, storage| {
-        let tree = storage.tree_cursor(root)?;
+        let tree = storage.tree(root)?;
         let value = tree.get(b"key")?.map(|record| record.value().to_vec());
         if value.as_deref() != Some(b"committed") {
             return Err(RunError::Mismatch("lost the committed value".into()));
@@ -65,20 +62,18 @@ pub(super) fn sweep_unpublished_wal() -> RunResult<()> {
 pub(super) fn sweep_retained_structure() -> RunResult<()> {
     let fs = MemoryFs::default();
     let storage = open(&fs, OpenMode::CreateNew)?;
-    let mut tree = storage.create_tree()?;
-    let root = tree.root_page_id();
+    let root = storage.write(crate::Transaction::create_tree)?;
     let value = [0x5c; 499];
     let mut expected = vec![(1..=6).map(|key| (vec![key], value.to_vec())).collect()];
     for key in 1..=6 {
-        tree.insert(&[key], &value)?;
+        storage.write(|tx| tx.insert(root, &[key], &value))?;
     }
     storage.checkpoint()?;
 
-    let txn = storage.begin_transaction()?;
-    let savepoint = storage.statement_savepoint(txn)?;
-    let mut loser = storage.transaction_tree_cursor(txn, root)?;
-    loser.insert(&[7], &value)?;
-    let before_split = storage.statement_savepoint(txn)?;
+    let mut txn = storage.begin()?;
+    let savepoint = txn.savepoint()?;
+    txn.insert(root, &[7], &value)?;
+    let before_split = txn.savepoint()?;
     fs.arm(Fault {
         skip: 0,
         effect: Effect::Error {
@@ -87,19 +82,19 @@ pub(super) fn sweep_retained_structure() -> RunResult<()> {
             after: false,
         },
     });
-    if loser.insert(&[8], &value).is_ok() || fs.take_hit().is_none() {
+    if txn.insert(root, &[8], &value).is_ok() || fs.take_hit().is_none() {
         return Err(RunError::Mismatch("resize fault did not interrupt the split".into()));
     }
     if !matches!(
-        storage.commit_transaction(txn),
+        txn.commit(),
         Err(StorageError::Internal(InternalError::InvariantViolation(
             InvariantViolation::UnfinishedTreeAction { .. }
         )))
     ) {
         return Err(RunError::Mismatch("commit did not reject an unfinished split".into()));
     }
-    storage.rollback_to_savepoint(before_split)?;
-    loser.insert(&[8], &value)?; // Splits before inserting; moves the earlier row too.
+    txn.rollback_to(&before_split)?;
+    txn.insert(root, &[8], &value)?; // Splits before inserting; moves the earlier row too.
     storage.checkpoint()?; // WAL retained for undo even though the pages are durable.
     let probe = FileSystem::Memory(fs.fork_for_recovery());
     let path = Path::new(DATABASE);
@@ -121,16 +116,15 @@ pub(super) fn sweep_retained_structure() -> RunResult<()> {
         check_layout(fs, root, PageKind::RawInterior, 3)
     })?;
 
-    storage.rollback_to_savepoint(savepoint)?;
-    storage.commit_transaction(txn)?;
+    txn.rollback_to(&savepoint)?;
+    txn.commit()?;
     storage.checkpoint()?;
     oracle::reconcile(&storage, &[root], &mut expected, None)?;
     check_layout(&fs, root, PageKind::RawInterior, 3)?;
 
-    let txn = storage.begin_transaction()?;
-    let mut loser = storage.transaction_tree_cursor(txn, root)?;
-    loser.update(&[6], &[0x11; 499])?;
-    loser.delete(&[1])?; // Merges and shrinks the root without preserving old slots.
+    let mut txn = storage.begin()?;
+    txn.update(root, &[6], &[0x11; 499])?;
+    txn.delete(root, &[1])?; // Merges and shrinks the root without preserving old slots.
     storage.checkpoint()?;
     // Unlinked children must not be reusable while the transaction is open.
     check_layout(&fs, root, PageKind::RawLeaf, 3)?;
@@ -138,20 +132,19 @@ pub(super) fn sweep_retained_structure() -> RunResult<()> {
         oracle::reconcile(storage, &[root], &mut expected, None)?;
         check_layout(fs, root, PageKind::RawLeaf, 1)
     })?;
-    storage.rollback_transaction(txn)?;
+    txn.rollback()?;
     storage.checkpoint()?;
     oracle::reconcile(&storage, &[root], &mut expected, None)?;
     check_layout(&fs, root, PageKind::RawLeaf, 1)?;
 
-    let txn = storage.begin_transaction()?;
-    let mut newborn = storage.transaction_create_tree(txn)?;
-    let newborn_root = newborn.root_page_id();
+    let mut txn = storage.begin()?;
+    let newborn_root = txn.create_tree()?;
     for key in 1..=8 {
-        newborn.insert(&[key], &value)?;
+        txn.insert(newborn_root, &[key], &value)?;
     }
     storage.checkpoint()?;
     check_layout(&fs, newborn_root, PageKind::RawInterior, 4)?;
-    storage.rollback_transaction(txn)?;
+    txn.rollback()?;
     storage.checkpoint()?;
     check_layout(&fs, root, PageKind::RawLeaf, 1)
 }
@@ -161,29 +154,27 @@ pub(super) fn sweep_retained_structure() -> RunResult<()> {
 pub(super) fn sweep_split_prefixes() -> RunResult<()> {
     let fs = MemoryFs::default();
     let storage = open(&fs, OpenMode::CreateNew)?;
-    let mut tree = storage.create_tree()?;
-    let root = tree.root_page_id();
+    let root = storage.write(crate::Transaction::create_tree)?;
     let value = [0x53; 8000];
     let mut expected = vec![(1..=7).map(|key| (vec![key], value.to_vec())).collect()];
     for key in 1..=7 {
-        tree.insert(&[key], &value)?;
+        storage.write(|tx| tx.insert(root, &[key], &value))?;
     }
     storage.checkpoint()?;
     check_layout(&fs, root, PageKind::RawLeaf, 15)?;
 
     let run_split = |fs: &MemoryFs, cut| -> RunResult<u64> {
         let storage = open(fs, OpenMode::Existing)?;
-        let txn = storage.begin_transaction()?;
-        let mut cursor = storage.transaction_tree_cursor(txn, root)?;
+        let txn = storage.begin()?;
         let before = fs.io_count();
         if let Some(skip) = cut {
             fs.arm(Fault { skip, effect: Effect::PowerLoss { after: true } });
-            let _ = cursor.insert(&[8], &value);
+            let _ = txn.insert(root, &[8], &value);
             if fs.take_hit().is_none() {
                 return Err(RunError::Mismatch(format!("split cut {skip} did not trigger")));
             }
         } else {
-            cursor.insert(&[8], &value)?;
+            txn.insert(root, &[8], &value)?;
         }
         Ok(fs.io_count() - before)
     };
@@ -211,7 +202,7 @@ pub(super) fn sweep_split_prefixes() -> RunResult<()> {
     Ok(())
 }
 
-fn check_layout(fs: &MemoryFs, root: PageId, kind: PageKind, reserved: usize) -> RunResult<()> {
+fn check_layout(fs: &MemoryFs, root: TreeId, kind: PageKind, reserved: usize) -> RunResult<()> {
     let (actual_kind, actual) = read_layout(fs, root)?;
     if actual_kind != kind as u8 || actual != reserved {
         return Err(RunError::Mismatch(format!(
@@ -221,7 +212,7 @@ fn check_layout(fs: &MemoryFs, root: PageId, kind: PageKind, reserved: usize) ->
     Ok(())
 }
 
-fn read_layout(fs: &MemoryFs, root: PageId) -> RunResult<(u8, usize)> {
+fn read_layout(fs: &MemoryFs, root: TreeId) -> RunResult<(u8, usize)> {
     let fs = FileSystem::Memory(fs.fork_for_recovery());
     let path = Path::new(DATABASE);
     let mut disk = DiskManager::open(&fs, path, OpenMode::Existing).map_err(StorageError::from)?;
@@ -229,7 +220,7 @@ fn read_layout(fs: &MemoryFs, root: PageId) -> RunResult<(u8, usize)> {
     let repair = disk.prepare_doublewrite(&fs, path)?;
     disk.repair_doublewrite(repair).map_err(StorageError::from)?;
     let mut page = [0; PAGE_SIZE];
-    disk.read_page(root, &mut page).map_err(StorageError::from)?;
+    disk.read_page(root.into(), &mut page).map_err(StorageError::from)?;
     let allocator = PageAllocator::load(&mut disk)?;
     let actual = (0..disk.page_count())
         .filter(|&id| !PageAllocator::is_metadata(id) && allocator.is_allocated(id))

@@ -2,13 +2,12 @@ use crate::TxnId;
 use crate::logical_undo::{Inverse, LogicalUndo};
 use crate::page_cache::PageCache;
 use crate::page_operation::{LeafOperation, LeafPayload};
-use crate::page_recovery::PageRecovery;
 
 use super::payload::cell_corruption;
 use super::{
     CorruptionComponent, CorruptionError, CorruptionKind, INTERIOR_CELL_PREFIX_SIZE,
     LEAF_CELL_PREFIX_SIZE, Leaf, MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, PageError, PageId, PathFrame,
-    RawInterior, RawLeaf, SearchResult, StorageError, StorageResult, TreeCursor, Write,
+    RawInterior, RawLeaf, SearchResult, StorageError, StorageResult, TreeWriter, Write,
     local_payload_len, overflow, page, payload_uses_overflow,
 };
 
@@ -25,32 +24,19 @@ struct Deletion {
     empty: bool,
 }
 
-impl TreeCursor {
-    fn mutate(&mut self, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
+impl TreeWriter {
+    fn mutate(&self, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
         self.mark_tree_mutated();
-        if let Some(txn_id) = self.txn_id {
-            return self.logged_edit(txn_id, key, edit);
-        }
-
-        let result = self.page_cache.clone().autocommit(|txn_id| {
-            self.txn_id = Some(txn_id);
-            let result = self.logged_edit(txn_id, key, edit);
-            self.txn_id = None;
-            result
-        });
-        if result.is_err() {
-            self.mark_tree_mutated();
-        }
-        result
+        self.logged_edit(self.txn_id, key, edit)
     }
 
     fn logged_edit(&self, txn_id: TxnId, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
-        self.page_cache.validate_transaction_write(Some(txn_id))?;
+        self.page_cache.validate_transaction_write(txn_id)?;
         let root = self.root_page_id();
         let identity = self.root_recovery()?;
         if !self.page_cache.can_retain_structure(txn_id, identity.incarnation)? {
             self.apply_physical_edit(key, edit)?;
-            return self.page_cache.validate_transaction_write(Some(txn_id));
+            return self.page_cache.validate_transaction_write(txn_id);
         }
 
         let action = match edit {
@@ -143,18 +129,13 @@ impl TreeCursor {
         txn_id: TxnId,
         inverse: &LogicalUndo,
     ) -> StorageResult<()> {
-        let cursor = Self::new(cache, inverse.root)?.for_transaction(txn_id);
+        let cursor = Self::new(cache, inverse.root, txn_id)?;
         cursor.root_recovery()?.require_incarnation(inverse.root, inverse.incarnation)?;
         match &inverse.action {
             Inverse::Delete => cursor.delete_preserving_searchability(&inverse.key).map(|_| ()),
             Inverse::Insert(value) => cursor.insert_inner(&inverse.key, value),
             Inverse::Replace(value) => cursor.update_inner(&inverse.key, value),
         }
-    }
-
-    pub(super) fn root_recovery(&self) -> StorageResult<PageRecovery> {
-        let pin = self.page_cache.fetch_page(self.root_page_id())?;
-        Ok(PageRecovery::read(pin.read()?.page()))
     }
 
     fn apply_physical_edit(&self, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
@@ -303,7 +284,7 @@ impl TreeCursor {
     }
 
     /// Inserts a new raw key/value record into the tree.
-    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+    pub fn insert(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         self.mutate(key, Edit::Insert(value))
     }
 
@@ -344,7 +325,7 @@ impl TreeCursor {
     }
 
     /// Replaces the value stored for an existing `key`.
-    pub fn update(&mut self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+    pub fn update(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         self.mutate(key, Edit::Replace(value))
     }
 
@@ -388,7 +369,7 @@ impl TreeCursor {
     }
 
     /// Deletes the record identified by `key`.
-    pub fn delete(&mut self, key: &[u8]) -> StorageResult<()> {
+    pub fn delete(&self, key: &[u8]) -> StorageResult<()> {
         self.mutate(key, Edit::Delete)
     }
 

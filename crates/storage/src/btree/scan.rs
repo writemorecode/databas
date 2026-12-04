@@ -2,7 +2,7 @@ use std::ops::{Bound, RangeBounds};
 
 use crate::{Lsn, TreeId};
 
-use super::{PageCache, Record, StorageResult, TreeCursor, root::read_page_kind, search::Position};
+use super::{PageCache, Record, StorageResult, TreeReader, root::read_page_kind, search::Position};
 
 /// Key order for an ordered scan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,14 +28,14 @@ impl KeyBounds {
 #[derive(Clone)]
 pub struct Tree<'scope> {
     cache: &'scope PageCache,
-    cursor: TreeCursor,
+    cursor: TreeReader,
     incarnation: Lsn,
 }
 
 impl<'scope> Tree<'scope> {
     pub(crate) fn open(cache: &'scope PageCache, root: TreeId) -> StorageResult<Self> {
         let root = root.into();
-        let cursor = TreeCursor::new(cache.clone(), root)?;
+        let cursor = TreeReader::new(cache.clone(), root)?;
         let pin = cache.fetch_page(root)?;
         let page = pin.read()?;
         read_page_kind(page.page(), root)?;

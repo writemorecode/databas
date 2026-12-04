@@ -23,13 +23,13 @@ pub(super) fn check_incompatible_opens() -> RunResult<()> {
     let wal = target.with_added_extension("wal");
     let doublewrite = target.with_added_extension("doublewrite");
     let storage = open(&fs, target, OpenMode::CreateNew)?;
-    let root = storage.create_tree()?.root_page_id();
+    let root = storage.write(crate::Transaction::create_tree)?;
     drop(storage);
     let original_wal = bytes(&fs, &wal)?;
 
     let foreign = Path::new("other.db");
     let other = open(&fs, foreign, OpenMode::CreateNew)?;
-    other.create_tree()?;
+    other.write(crate::Transaction::create_tree)?;
     let foreign_wal = bytes(&fs, &foreign.with_added_extension("wal"))?;
     other.checkpoint()?;
     let replacement = bytes(&fs, &foreign.with_added_extension("wal"))?;
@@ -58,7 +58,7 @@ pub(super) fn check_incompatible_opens() -> RunResult<()> {
     overwrite(&fs, &doublewrite, &bytes(&fs, &foreign.with_added_extension("doublewrite"))?)?;
     require_rejection(&fs, target, OpenMode::Existing)?;
     overwrite(&fs, &doublewrite, &good_slots)?;
-    open(&fs, target, OpenMode::Existing)?.validate_tree_page_formats(root)?;
+    open(&fs, target, OpenMode::Existing)?.validate_tree_page_formats(root.into())?;
 
     // A staged header cannot override an intact incompatible home, nor may
     // an incompatible staged header be installed over a good home. With the
@@ -203,11 +203,11 @@ pub(super) fn check_baseline_images() -> RunResult<()> {
         }
         let mut expected = vec![expected];
         let storage = open(&fs, path, OpenMode::Existing)?;
-        super::oracle::reconcile(&storage, &[1], &mut expected, None)?;
+        super::oracle::reconcile(&storage, &[1.try_into()?], &mut expected, None)?;
         storage.checkpoint()?;
         drop(storage);
         let storage = open(&fs, path, OpenMode::Existing)?;
-        super::oracle::reconcile(&storage, &[1], &mut expected, None)?;
+        super::oracle::reconcile(&storage, &[1.try_into()?], &mut expected, None)?;
     }
     super::doublewrite::check_baseline_image()
 }

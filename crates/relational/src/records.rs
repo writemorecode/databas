@@ -29,7 +29,7 @@ pub fn change_row(
     key: TableKey,
     change: RowChange<'_>,
 ) -> RelationalResult<()> {
-    let mut cursor = catalog.cursor(table.root)?;
+    let transaction = catalog.transaction()?;
     let encoded_key = encode_table_key(key);
     let values = match change {
         RowChange::Insert(values) | RowChange::Update(values) => Some(values),
@@ -37,7 +37,7 @@ pub fn change_row(
     };
     let updated = match change {
         RowChange::Insert(values) => {
-            cursor.insert(&encoded_key, &encode_row(values)?)?;
+            transaction.insert(table.root, &encoded_key, &encode_row(values)?)?;
             None
         }
         RowChange::Update(values) => Some(encode_row(values)?),
@@ -46,7 +46,8 @@ pub fn change_row(
     // Use the current stored row, not caller-provided bytes, to remove index
     // entries. This also handles rows changed earlier in this statement.
     let old_keys = if !indexes.is_empty() && !matches!(change, RowChange::Insert(_)) {
-        let old = cursor
+        let old = transaction
+            .tree(table.root)?
             .get(&encoded_key)?
             .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
         let refs = record_refs(&table.schema, key, old.value())?;
@@ -68,26 +69,25 @@ pub fn change_row(
                 })
             })
             .transpose()?;
-        let mut cursor = catalog.cursor(index.root)?;
         if let Some(old) = old {
             if new.as_ref() == Some(old) {
-                if cursor.get(old)?.is_none() {
+                if transaction.tree(index.root)?.get(old)?.is_none() {
                     return Err(RelationalError::InvalidArgument(
                         InvalidArgumentError::KeyNotFound,
                     ));
                 }
                 continue;
             }
-            cursor.delete(old)?;
+            transaction.delete(index.root, old)?;
         }
         if let Some(new) = new {
-            cursor.insert(&new, &encoded_key)?;
+            transaction.insert(index.root, &new, &encoded_key)?;
         }
     }
     if let Some(bytes) = updated {
-        cursor.update(&encoded_key, &bytes)?;
+        transaction.update(table.root, &encoded_key, &bytes)?;
     } else if matches!(change, RowChange::Delete) {
-        cursor.delete(&encoded_key)?;
+        transaction.delete(table.root, &encoded_key)?;
     }
     Ok(())
 }
@@ -98,13 +98,13 @@ pub fn backfill(
     index: &IndexMeta,
 ) -> RelationalResult<()> {
     let mut rows = catalog.read_tree(table.root)?.scan(KeyBounds::all(), Direction::Forward);
-    let mut entries = catalog.cursor(index.root)?;
+    let transaction = catalog.transaction()?;
     while let Some(record) = rows.next_record()? {
         let key = decode_table_key(record.key())?;
         let refs = record_refs(&table.schema, key, record.value())?;
         let entry =
             entry_key(&table.schema, &index.schema, key, refs.len(), |i| refs.get(i).copied())?;
-        entries.insert(&entry, &encode_table_key(key))?;
+        transaction.insert(index.root, &entry, &encode_table_key(key))?;
     }
     Ok(())
 }

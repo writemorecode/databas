@@ -41,13 +41,31 @@ pub use record::Record;
 pub use root::{initialize_empty_root, validate_tree_page_formats};
 pub use scan::{Direction, KeyBounds, Scan, Tree};
 
-/// Public handle to a single raw B+-tree rooted at `root_page_id`.
+/// Shared navigation over the stable physical root address.
 #[derive(Clone)]
-pub struct TreeCursor {
+pub struct TreeReader {
     page_cache: PageCache,
     root_page_id: PageId,
     mutation_epoch: Arc<AtomicU64>,
-    txn_id: Option<TxnId>,
+}
+
+pub struct TreeWriter {
+    reader: TreeReader,
+    txn_id: TxnId,
+}
+
+impl TreeWriter {
+    pub fn new(cache: PageCache, root: PageId, txn_id: TxnId) -> StorageResult<Self> {
+        Ok(Self { reader: TreeReader::new(cache, root)?, txn_id })
+    }
+}
+
+impl std::ops::Deref for TreeWriter {
+    type Target = TreeReader;
+
+    fn deref(&self) -> &TreeReader {
+        &self.reader
+    }
 }
 
 /// Identifies which child pointer of an interior page led to a descended path.

@@ -20,7 +20,7 @@ use crate::logical_undo::LogicalUndo;
 use crate::page_operation::{LeafOperation, PageOperation};
 use crate::page_patch::PagePatch;
 use crate::page_recovery::{PageInitKind, PageRecovery};
-use crate::{PAGE_SIZE, PageId};
+use crate::{PAGE_SIZE, PageId, TransactionStatus};
 
 #[derive(Debug, Clone)]
 struct UndoEntry {
@@ -66,6 +66,7 @@ pub struct ActionBoundary {
 pub struct TransactionSavepoint {
     pub(crate) txn_id: TxnId,
     undo_len: usize,
+    marker: Lsn,
 }
 
 #[derive(Debug)]
@@ -73,6 +74,7 @@ pub struct TransactionManager {
     max_txn_id: TxnId,
     transactions: HashMap<TxnId, ActiveTransaction>,
     unflushed_outcome: Option<PendingOutcome>,
+    abandoned: Option<TxnId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +138,7 @@ impl ActiveTransaction {
 
 impl TransactionManager {
     pub(crate) fn new(max_txn_id: TxnId) -> Self {
-        Self { max_txn_id, transactions: HashMap::new(), unflushed_outcome: None }
+        Self { max_txn_id, transactions: HashMap::new(), unflushed_outcome: None, abandoned: None }
     }
 
     pub(crate) fn oldest_begin_lsn(&self) -> Option<Lsn> {
@@ -202,7 +204,9 @@ impl TransactionManager {
 
     /// Block newer changes while an uncertain outcome can still advance a bitmap LSN.
     pub(crate) fn validate_can_append(&self) -> StorageResult<()> {
-        if let Some(PendingOutcome { txn_id, .. }) = self.unflushed_outcome {
+        if let Some(txn_id) =
+            self.abandoned.or_else(|| self.unflushed_outcome.map(|state| state.txn_id))
+        {
             return Err(invariant(InvariantViolation::UncertainTransactionOutcome { txn_id }));
         }
         Ok(())
@@ -326,10 +330,6 @@ impl TransactionManager {
         }
     }
 
-    pub(crate) fn transaction_is_active(&self, txn_id: TxnId) -> bool {
-        self.transactions.contains_key(&txn_id)
-    }
-
     pub(crate) fn validate_transaction_write(&self, txn_id: TxnId) -> StorageResult<()> {
         self.validate_can_append()?;
         let active = self.transaction(txn_id)?;
@@ -339,12 +339,81 @@ impl TransactionManager {
         Ok(())
     }
 
-    pub(crate) fn transaction_is_poisoned(&self, txn_id: TxnId) -> StorageResult<bool> {
-        Ok(self.transaction(txn_id)?.poisoned)
+    pub(crate) fn statement_savepoint(&self, txn_id: TxnId) -> StorageResult<TransactionSavepoint> {
+        let active = self.transaction(txn_id)?;
+        let marker = active.undo.last().map_or(active.begin_lsn, |entry| entry.lsn);
+        Ok(TransactionSavepoint { txn_id, undo_len: active.undo.len(), marker })
     }
 
-    pub(crate) fn statement_savepoint(&self, txn_id: TxnId) -> StorageResult<TransactionSavepoint> {
-        Ok(TransactionSavepoint { txn_id, undo_len: self.transaction(txn_id)?.undo.len() })
+    pub(crate) fn validate_savepoint(&self, mark: TransactionSavepoint) -> StorageResult<()> {
+        self.validate_can_append()?;
+        let txn_id = mark.txn_id;
+        let active = self.transaction(txn_id)?;
+        let undo_len = mark.undo_len;
+        let marker = match undo_len.checked_sub(1) {
+            Some(index) => active.undo.get(index).map(|entry| entry.lsn),
+            None => Some(active.begin_lsn),
+        };
+        if Some(mark.marker) != marker {
+            return Err(invariant(InvariantViolation::InvalidTransactionSavepoint {
+                txn_id,
+                undo_len,
+                active_undo_len: active.undo.len(),
+            }));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mutation_boundary(&self, txn_id: TxnId) -> StorageResult<TransactionSavepoint> {
+        self.validate_transaction_write(txn_id)?;
+        if self.transaction(txn_id)?.open_action.is_some() {
+            return Err(invariant(InvariantViolation::UnfinishedTreeAction { txn_id }));
+        }
+        self.statement_savepoint(txn_id)
+    }
+
+    pub(crate) fn mark_failed_prefix(&mut self, mark: TransactionSavepoint) -> StorageResult<()> {
+        let active = self.active_mut(mark.txn_id)?;
+        if active.open_action.is_none() && active.undo.len() > mark.undo_len {
+            active.open_action =
+                Some(ActionBoundary { undo_len: mark.undo_len, predecessor: mark.marker });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(&self, txn_id: TxnId) -> TransactionStatus {
+        if let Some(state) = self.pending_outcome(txn_id) {
+            return match state.outcome {
+                Outcome::Commit => TransactionStatus::CommitPending,
+                Outcome::Rollback => TransactionStatus::RollbackPending,
+            };
+        }
+        match self.transactions.get(&txn_id) {
+            Some(active) if active.poisoned || active.open_action.is_some() => {
+                TransactionStatus::RollbackOnly
+            }
+            Some(_) => TransactionStatus::Active,
+            None => TransactionStatus::Closed,
+        }
+    }
+
+    pub(crate) fn require_readable(&self, txn_id: TxnId) -> StorageResult<()> {
+        if let Some(abandoned) = self.abandoned {
+            return Err(invariant(InvariantViolation::UncertainTransactionOutcome {
+                txn_id: abandoned,
+            }));
+        }
+        self.transaction(txn_id)?;
+        if self.status(txn_id) != TransactionStatus::Active {
+            return Err(invariant(InvariantViolation::TransactionPoisoned { txn_id }));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn abandon(&mut self, txn_id: TxnId) {
+        if self.transactions.contains_key(&txn_id) {
+            self.abandoned = Some(txn_id);
+        }
     }
 
     /// Trees created by this transaction remain entirely physically undoable.
@@ -418,6 +487,9 @@ impl TransactionManager {
         txn_id: TxnId,
         savepoint: Option<TransactionSavepoint>,
     ) -> StorageResult<UndoStep> {
+        if let Some(mark) = savepoint {
+            self.validate_savepoint(mark)?;
+        }
         self.transaction(txn_id)?;
         match self.pending_outcome(txn_id).map(|pending| pending.outcome) {
             Some(Outcome::Commit) => {
@@ -429,13 +501,6 @@ impl TransactionManager {
         self.validate_can_append()?;
         let undo_len = savepoint.map_or(0, |savepoint| savepoint.undo_len);
         let active = self.active_mut(txn_id)?;
-        if undo_len > active.undo.len() {
-            return Err(invariant(InvariantViolation::InvalidTransactionSavepoint {
-                txn_id,
-                undo_len,
-                active_undo_len: active.undo.len(),
-            }));
-        }
         if active.open_action.is_some_and(|boundary| active.undo.len() <= boundary.undo_len) {
             active.open_action = None;
         }

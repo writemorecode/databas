@@ -1,16 +1,19 @@
 use std::path::Path;
 
 use crate::PageId;
-use crate::btree::{TreeCursor, initialize_empty_root, validate_tree_page_formats};
+use crate::btree::validate_tree_page_formats;
 use crate::database_header::{DATABASE_HEADER_PAGE_ID, DatabaseHeader};
 use crate::disk_manager::DiskManager;
 use crate::error::StorageResult;
 use crate::filesystem::{FileSystem, OpenMode};
-use crate::log_manager::{LogManager, TxnId};
+use crate::log_manager::LogManager;
 use crate::page_cache::PageCache;
 use crate::storage_runtime::StorageRuntime;
-use crate::transaction_manager::{self, TransactionSavepoint};
+use crate::transaction_manager;
 use std::sync::Arc;
+
+mod transaction;
+pub use transaction::{Savepoint, Transaction, TransactionStatus};
 
 const DEFAULT_PAGE_CACHE_SIZE: usize = 16384;
 
@@ -35,7 +38,6 @@ impl Default for StorageOptions {
 pub struct Storage {
     runtime: Arc<StorageRuntime>,
     page_cache: PageCache,
-    opened_page_count: u64,
 }
 
 impl Storage {
@@ -93,9 +95,7 @@ impl Storage {
         if let Some(repair) = repair {
             disk_manager.repair_doublewrite(repair)?;
         }
-        let opened_page_count = disk_manager.page_count();
-        let (runtime, needs_checkpoint) =
-            StorageRuntime::new(path.to_path_buf(), disk_manager, log, scan)?;
+        let (runtime, needs_checkpoint) = StorageRuntime::new(disk_manager, log, scan)?;
         let runtime = Arc::new(runtime);
         let page_cache = PageCache::new(Arc::clone(&runtime), options.cache_frames)?;
         if needs_checkpoint {
@@ -107,17 +107,7 @@ impl Storage {
             runtime.validate_allocation_bounds()?;
             runtime.checkpoint(|| Ok(recovery_cache.flush_checkpoint()?))?;
         }
-        Ok(Self { runtime, page_cache, opened_page_count })
-    }
-
-    /// Returns the database-file path associated with this storage.
-    pub fn path(&self) -> &Path {
-        self.runtime.path()
-    }
-
-    /// Returns the page count observed when this storage was opened.
-    pub fn opened_page_count(&self) -> u64 {
-        self.opened_page_count
+        Ok(Self { runtime, page_cache })
     }
 
     /// Flushes all dirty, currently unpinned pages to disk.
@@ -132,40 +122,27 @@ impl Storage {
         self.runtime.checkpoint(|| Ok(self.page_cache.flush_checkpoint()?))
     }
 
-    pub fn begin_transaction(&self) -> StorageResult<TxnId> {
-        self.runtime.begin_transaction()
+    /// Begins an owned physical transaction.
+    pub fn begin(&self) -> StorageResult<Transaction> {
+        Transaction::begin(self.clone())
     }
 
-    pub fn commit_transaction(&self, txn_id: TxnId) -> StorageResult<()> {
-        self.runtime.commit_transaction(txn_id)
-    }
-
-    pub fn transaction_is_active(&self, txn_id: TxnId) -> StorageResult<bool> {
-        self.runtime.transaction_is_active(txn_id)
-    }
-
-    pub fn transaction_is_poisoned(&self, txn_id: TxnId) -> StorageResult<bool> {
-        self.runtime.transaction_is_poisoned(txn_id)
-    }
-
-    pub fn statement_savepoint(&self, txn_id: TxnId) -> StorageResult<TransactionSavepoint> {
-        self.runtime.statement_savepoint(txn_id)
-    }
-
-    pub fn rollback_to_savepoint(&self, savepoint: TransactionSavepoint) -> StorageResult<()> {
-        transaction_manager::rollback_to_savepoint(&self.runtime, &self.page_cache, savepoint)
-    }
-
-    pub fn rollback_transaction(&self, txn_id: TxnId) -> StorageResult<()> {
-        transaction_manager::rollback_transaction(&self.runtime, &self.page_cache, txn_id)
-    }
-
-    /// Creates a new empty raw tree in an implicit physical transaction.
-    pub fn create_tree(&self) -> StorageResult<TreeCursor> {
-        self.page_cache.autocommit(|txn_id| {
-            let root_page_id = initialize_empty_root(&self.page_cache, Some(txn_id))?;
-            TreeCursor::new(self.page_cache.clone(), root_page_id)
-        })
+    /// Runs work in one physical transaction and commits its successful result.
+    pub fn write<T>(
+        &self,
+        work: impl FnOnce(&Transaction) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        let mut transaction = self.begin()?;
+        match work(&transaction) {
+            Ok(output) => {
+                transaction.commit()?;
+                Ok(output)
+            }
+            Err(error) => {
+                transaction.rollback()?;
+                Err(error)
+            }
+        }
     }
 
     /// Reports whether a known tree root's page is allocated. A file may have
@@ -174,53 +151,9 @@ impl Storage {
         self.runtime.page_is_live(root_page_id)
     }
 
-    pub fn transaction_create_tree(&self, txn_id: TxnId) -> StorageResult<TreeCursor> {
-        self.runtime.validate_transaction_write(txn_id)?;
-        let root_page_id = initialize_empty_root(&self.page_cache, Some(txn_id))?;
-        self.runtime.validate_transaction_write(txn_id)?;
-        Ok(TreeCursor::new(self.page_cache.clone(), root_page_id)?.for_transaction(txn_id))
-    }
-
-    /// Reclaims a whole tree, including its root and overflow chains.
-    ///
-    /// The caller must hold exclusive logical access and remove the catalog
-    /// reference in this same transaction. On error, roll back the transaction
-    /// or its statement savepoint. Cursors may not outlive that access scope.
-    pub fn transaction_destroy_tree(
-        &self,
-        txn_id: TxnId,
-        root_page_id: PageId,
-    ) -> StorageResult<()> {
-        self.runtime.validate_transaction_write(txn_id)?;
-        crate::btree::destroy_tree(&self.page_cache, txn_id, root_page_id)?;
-        self.runtime.validate_transaction_write(txn_id)
-    }
-
     /// Opens a read handle to a live tree. The caller serializes conflicting access.
     pub fn tree(&self, root: crate::TreeId) -> StorageResult<crate::Tree<'_>> {
         crate::Tree::open(&self.page_cache, root)
-    }
-
-    /// Returns a raw cursor rooted at an existing tree. The caller must
-    /// serialize raw mutations with other access to that tree.
-    pub fn tree_cursor(&self, root_page_id: PageId) -> StorageResult<TreeCursor> {
-        TreeCursor::new(self.page_cache.clone(), root_page_id)
-    }
-
-    /// Opens a cursor for an active, writable transaction.
-    ///
-    /// Hold exclusive logical access to the tree through transaction completion,
-    /// and serialize completion with all mutations through its cursors. After
-    /// a failed mutation, roll back the statement savepoint or the transaction
-    /// before using the tree again. A retained cursor rejects mutations after
-    /// its transaction ends.
-    pub fn transaction_tree_cursor(
-        &self,
-        txn_id: TxnId,
-        root_page_id: PageId,
-    ) -> StorageResult<TreeCursor> {
-        self.runtime.validate_transaction_write(txn_id)?;
-        Ok(self.tree_cursor(root_page_id)?.for_transaction(txn_id))
     }
 
     /// Validates every B+-tree page reachable from `root_page_id`.

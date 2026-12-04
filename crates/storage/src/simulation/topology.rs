@@ -4,7 +4,7 @@ use crate::page::{InteriorCell, LeafCell};
 use std::{collections::HashSet, ops::Range};
 
 use crate::{
-    PAGE_SIZE, PageId, Storage,
+    PAGE_SIZE, PageId, Storage, TreeId,
     error::StorageError,
     overflow,
     page::{
@@ -28,10 +28,10 @@ struct Level {
     next: Option<PageId>,
 }
 
-pub(super) fn verify(storage: &Storage, roots: &[PageId]) -> RunResult<()> {
+pub(super) fn verify(storage: &Storage, roots: &[TreeId]) -> RunResult<()> {
     let mut owned = HashSet::new();
     for &root in roots {
-        verify_tree(storage, root, &mut owned)?;
+        verify_tree(storage, root.into(), &mut owned)?;
     }
     let mut leaked =
         storage.simulation_allocated_pages()?.into_iter().filter(|id| !owned.contains(id));

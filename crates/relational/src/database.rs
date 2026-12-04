@@ -38,7 +38,7 @@ impl Database {
     }
 
     fn from_storage(storage: Storage) -> RelationalResult<Self> {
-        Catalog::new(&storage, None).initialize()?;
+        Catalog::initialize(&storage)?;
         Ok(Self { storage, locks: LockManager::default() })
     }
 
@@ -61,7 +61,7 @@ impl Database {
     /// Reads catalog metadata for planning without acquiring a table lock.
     /// Use the statement's lookup methods for a catalog stable under DDL.
     pub fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
-        Ok(Catalog::new(&self.storage, None).table(name)?.schema)
+        Ok(Catalog::new(&self.storage).table(name)?.schema)
     }
 
     /// Returns secondary indexes for a table ID in catalog order.
@@ -69,7 +69,7 @@ impl Database {
         &self,
         table: &TableSchema,
     ) -> RelationalResult<Vec<IndexSchema>> {
-        Ok(Catalog::new(&self.storage, None)
+        Ok(Catalog::new(&self.storage)
             .table_indexes(table.table_id)?
             .into_iter()
             .map(|index| index.schema)
@@ -79,12 +79,14 @@ impl Database {
     /// Begins a transaction whose locks survive until commit or full rollback.
     /// DDL admission fails while any other transaction is active.
     pub fn begin(&self, mode: StatementTransactionMode) -> RelationalResult<ActiveTransaction<'_>> {
-        let id = self.storage.begin_transaction()?;
-        if let Err(error) = self.locks.begin(id, mode == StatementTransactionMode::Ddl) {
-            self.storage.rollback_transaction(id)?;
+        let mut transaction = self.storage.begin()?;
+        if let Err(error) =
+            self.locks.begin(transaction.id(), mode == StatementTransactionMode::Ddl)
+        {
+            transaction.rollback()?;
             return Err(error.into());
         }
-        Ok(ActiveTransaction::new(self, id))
+        Ok(ActiveTransaction::new(self, transaction))
     }
 
     /// Executes and commits a single statement. Errors roll back the transaction;

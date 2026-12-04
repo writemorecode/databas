@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use crate::disk_manager::DiskManager;
 use crate::error::{InternalError, StorageError, StorageResult};
 use crate::log_manager::{LogManager, Lsn, RecoveryLogScan, TxnId};
@@ -22,7 +20,6 @@ struct Journal {
 
 /// Shared files and transaction state used by restart and the live pager.
 pub struct StorageRuntime {
-    path: PathBuf,
     checkpoint: Mutex<()>,
     disk: Mutex<DiskManager>,
     journal: Mutex<Journal>,
@@ -31,7 +28,6 @@ pub struct StorageRuntime {
 
 impl StorageRuntime {
     pub(crate) fn new(
-        path: PathBuf,
         mut disk: DiskManager,
         log: LogManager,
         scan: RecoveryLogScan,
@@ -41,7 +37,6 @@ impl StorageRuntime {
         Ok((
             Self {
                 checkpoint: Mutex::new(()),
-                path,
                 allocator: Mutex::new(allocator),
                 disk: Mutex::new(disk),
                 journal: Mutex::new(Journal { log, transactions }),
@@ -73,10 +68,6 @@ impl StorageRuntime {
 
     fn journal(&self) -> StorageResult<MutexGuard<'_, Journal>> {
         Self::lock(&self.journal, "storage journal")
-    }
-
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.path
     }
 
     pub(crate) fn new_page(
@@ -217,14 +208,6 @@ impl StorageRuntime {
         self.journal()?.transactions.validate_transaction_write(txn_id)
     }
 
-    pub(crate) fn transaction_is_active(&self, txn_id: TxnId) -> StorageResult<bool> {
-        Ok(self.journal()?.transactions.transaction_is_active(txn_id))
-    }
-
-    pub(crate) fn transaction_is_poisoned(&self, txn_id: TxnId) -> StorageResult<bool> {
-        self.journal()?.transactions.transaction_is_poisoned(txn_id)
-    }
-
     pub(crate) fn commit_transaction(&self, txn_id: TxnId) -> StorageResult<()> {
         self.finish_transaction(txn_id, Outcome::Commit)
     }
@@ -245,8 +228,29 @@ impl StorageRuntime {
         Ok(())
     }
 
-    pub(crate) fn statement_savepoint(&self, txn_id: TxnId) -> StorageResult<TransactionSavepoint> {
-        self.journal()?.transactions.statement_savepoint(txn_id)
+    pub(crate) fn transaction_status(&self, id: TxnId) -> StorageResult<crate::TransactionStatus> {
+        Ok(self.journal()?.transactions.status(id))
+    }
+
+    pub(crate) fn require_readable_transaction(&self, id: TxnId) -> StorageResult<()> {
+        self.journal()?.transactions.require_readable(id)
+    }
+
+    pub(crate) fn validate_savepoint(&self, mark: TransactionSavepoint) -> StorageResult<()> {
+        self.journal()?.transactions.validate_savepoint(mark)
+    }
+
+    pub(crate) fn mutation_boundary(&self, id: TxnId) -> StorageResult<TransactionSavepoint> {
+        self.journal()?.transactions.mutation_boundary(id)
+    }
+
+    pub(crate) fn mark_failed_prefix(&self, mark: TransactionSavepoint) -> StorageResult<()> {
+        self.journal()?.transactions.mark_failed_prefix(mark)
+    }
+
+    pub(crate) fn abandon_transaction(&self, id: TxnId) -> StorageResult<()> {
+        self.journal()?.transactions.abandon(id);
+        Ok(())
     }
 
     pub(crate) fn has_surviving_root(

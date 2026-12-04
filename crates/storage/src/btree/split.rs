@@ -8,10 +8,10 @@ use super::root::read_page_kind;
 use super::{
     ChildEntry, ChildSlotRef, CorruptionKind, Interior, LeafSplitCell, PAGE_SIZE, PageError,
     PageId, PageKind, PathFrame, PendingSplit, PinGuard, RawInterior, RawLeaf, Read, StorageError,
-    StorageResult, TreeCursor, Write, page,
+    StorageResult, TreeWriter, Write, page,
 };
 
-impl TreeCursor {
+impl TreeWriter {
     /// Bubbles one pending split up the recorded tree path until it lands.
     pub(super) fn propagate_split(
         &self,

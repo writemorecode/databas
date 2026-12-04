@@ -11,11 +11,11 @@ use crate::cursor::{decode_table_key, encode_table_key, index_target, storage_di
 use crate::records::{
     RowChange, backfill, change_row, decode_record, invalid_record, validate_row,
 };
-use crate::storage::{KeyBounds, Storage};
+use crate::storage::{KeyBounds, Transaction};
 use crate::{
     IndexSchema, IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError,
     RelationalResult, Row, ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange,
-    TableSchema, TupleSchema, TxnId, Value,
+    TableSchema, TupleSchema, Value,
 };
 
 struct ResolvedTable {
@@ -29,7 +29,6 @@ struct ResolvedTable {
 /// against the current catalog before their storage trees are used.
 pub struct Statement<'db> {
     catalog: Catalog<'db>,
-    id: TxnId,
     ddl: bool,
     access: BTreeMap<TableId, LockMode>,
     tables: RefCell<HashMap<TableId, Rc<ResolvedTable>>>,
@@ -37,14 +36,12 @@ pub struct Statement<'db> {
 
 impl<'db> Statement<'db> {
     pub(crate) fn new(
-        storage: &'db Storage,
-        id: TxnId,
+        transaction: &'db Transaction,
         ddl: bool,
         access: BTreeMap<TableId, LockMode>,
     ) -> Self {
         Self {
-            catalog: Catalog::new(storage, Some(id)),
-            id,
+            catalog: Catalog::in_transaction(transaction),
             ddl,
             access,
             tables: RefCell::default(),
@@ -72,7 +69,7 @@ impl<'db> Statement<'db> {
 
     pub fn create_table(&mut self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
         self.require_ddl()?;
-        self.catalog.create_table(self.id, name, row)
+        self.catalog.create_table(name, row)
     }
 
     /// Creates a non-unique secondary index and backfills existing rows.
@@ -84,7 +81,7 @@ impl<'db> Statement<'db> {
     ) -> RelationalResult<IndexSchema> {
         self.require_ddl()?;
         let table = self.catalog.table(table_name)?;
-        let index = self.catalog.create_index(self.id, name, &table.schema, columns)?;
+        let index = self.catalog.create_index(name, &table.schema, columns)?;
         backfill(self.catalog, &table, &index)?;
         Ok(index.schema)
     }
@@ -92,12 +89,12 @@ impl<'db> Statement<'db> {
     /// Drops a table and all of its secondary indexes.
     pub fn drop_table(&mut self, name: &str) -> RelationalResult<()> {
         self.require_ddl()?;
-        self.catalog.drop_table(self.id, name)
+        self.catalog.drop_table(name)
     }
 
     pub fn drop_index(&mut self, name: &str) -> RelationalResult<()> {
         self.require_ddl()?;
-        self.catalog.drop_index(self.id, name)
+        self.catalog.drop_index(name)
     }
 
     /// Streams rows in primary-key order. After a write to the scanned tree,
