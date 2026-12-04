@@ -2,7 +2,7 @@
 //! same cache-backed undo path used by live rollback. No cursor is exposed
 //! until all losers are compensated and the recovered pages are durable.
 
-use crate::disk_manager::DiskManager;
+use crate::disk_manager::PageFile;
 use crate::error::StorageResult;
 use crate::log_manager::{LogManager, RecoveryLogScan};
 use crate::page_allocator::PageAllocator;
@@ -22,7 +22,7 @@ pub struct Restart {
 pub fn repeat_history(
     mut log: LogManager,
     RecoveryLogScan { records, max_txn_id, redo_from, .. }: RecoveryLogScan,
-    disk: &mut DiskManager,
+    disk: &mut PageFile,
 ) -> StorageResult<Restart> {
     let analysis = analysis::Analysis::new(&records)?;
     let mut transactions = TransactionManager::new(max_txn_id);

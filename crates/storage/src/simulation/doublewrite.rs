@@ -8,7 +8,7 @@ use std::{
 use crate::{
     Lsn, PAGE_SIZE,
     database_header::DatabaseHeader,
-    disk_manager::{DiskManager, DiskManagerResult},
+    disk_manager::{DiskManagerResult, LockedFile, PageFile},
     error::{StorageError, StorageResult},
     filesystem::{
         FileSystem, OpenMode,
@@ -40,9 +40,7 @@ fn scenario() -> DiskManagerResult<(MemoryFs, Vec<Page>)> {
     let device = MemoryFs::default();
     let fs = FileSystem::Memory(device.clone());
     let path = Path::new(PATH);
-    let mut disk = DiskManager::open(&fs, path, OpenMode::CreateNew)?;
-    disk.lock_exclusive()?;
-    disk.create_doublewrite(&fs, path)?;
+    let mut disk = LockedFile::open(&fs, path, OpenMode::CreateNew)?.create(&fs, path)?;
     let mut expected = vec![
         header(25),
         data(22, 25, 1),
@@ -81,17 +79,13 @@ fn scenario() -> DiskManagerResult<(MemoryFs, Vec<Page>)> {
     Ok((cut, expected))
 }
 
-fn repair(fs: &MemoryFs) -> StorageResult<DiskManager> {
+fn repair(fs: &MemoryFs) -> StorageResult<PageFile> {
     let fs = FileSystem::Memory(fs.clone());
     let path = Path::new(PATH);
-    let mut disk = DiskManager::open(&fs, path, OpenMode::Existing)?;
-    disk.lock_exclusive()?;
-    let pending = disk.prepare_doublewrite(&fs, path)?;
-    disk.repair_doublewrite(pending)?;
-    Ok(disk)
+    Ok(LockedFile::open(&fs, path, OpenMode::Existing)?.prepare(&fs, path)?.install()?)
 }
 
-fn verify(disk: &mut DiskManager, expected: &[Page]) -> RunResult<()> {
+fn verify(disk: &mut PageFile, expected: &[Page]) -> RunResult<()> {
     for (id, page) in expected.iter().enumerate() {
         let mut actual = [0; PAGE_SIZE];
         disk.read_page(id as u64, &mut actual).map_err(StorageError::from)?;

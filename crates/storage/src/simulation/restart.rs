@@ -5,7 +5,7 @@ use std::{io, path::Path};
 
 use crate::{
     PAGE_SIZE, Storage, StorageOptions, TreeId,
-    disk_manager::DiskManager,
+    disk_manager::LockedFile,
     error::{InternalError, InvariantViolation, StorageError},
     filesystem::{
         FileSystem, OpenMode,
@@ -215,10 +215,11 @@ fn check_layout(fs: &MemoryFs, root: TreeId, kind: PageKind, reserved: usize) ->
 fn read_layout(fs: &MemoryFs, root: TreeId) -> RunResult<(u8, usize)> {
     let fs = FileSystem::Memory(fs.fork_for_recovery());
     let path = Path::new(DATABASE);
-    let mut disk = DiskManager::open(&fs, path, OpenMode::Existing).map_err(StorageError::from)?;
-    disk.lock_exclusive().map_err(StorageError::from)?;
-    let repair = disk.prepare_doublewrite(&fs, path)?;
-    disk.repair_doublewrite(repair).map_err(StorageError::from)?;
+    let mut disk = LockedFile::open(&fs, path, OpenMode::Existing)
+        .map_err(StorageError::from)?
+        .prepare(&fs, path)?
+        .install()
+        .map_err(StorageError::from)?;
     let mut page = [0; PAGE_SIZE];
     disk.read_page(root.into(), &mut page).map_err(StorageError::from)?;
     let allocator = PageAllocator::load(&mut disk)?;

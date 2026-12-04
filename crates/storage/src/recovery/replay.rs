@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::disk_manager::DiskManager;
+use crate::disk_manager::PageFile;
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
@@ -32,7 +32,7 @@ impl AllocationReplay {
 
     fn publish(
         &mut self,
-        disk: &mut DiskManager,
+        disk: &mut PageFile,
         allocator: &mut PageAllocator,
         txn_id: TxnId,
         lsn: Lsn,
@@ -51,7 +51,7 @@ impl AllocationReplay {
 pub(super) fn redo(
     records: &[RecoveryLogRecord],
     redo_from: Lsn,
-    disk: &mut DiskManager,
+    disk: &mut PageFile,
     allocator: &mut PageAllocator,
 ) -> StorageResult<AllocationReplay> {
     let mut allocations = AllocationReplay::default();
@@ -99,7 +99,7 @@ pub(super) fn redo(
 }
 
 fn set_allocation(
-    disk: &mut DiskManager,
+    disk: &mut PageFile,
     allocator: &mut PageAllocator,
     page_id: PageId,
     allocated: bool,

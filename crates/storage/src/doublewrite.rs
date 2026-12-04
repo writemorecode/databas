@@ -3,14 +3,14 @@
 //! Slots are appended and synced before their corresponding home writes. All
 //! occupied slots stay reserved until a successful home-file sync, followed by
 //! synced retirement of the entire batch. Startup validates the staged prefix
-//! in append order. DiskManager selects one snapshot per address and compares
+//! in append order. PageFile selects one snapshot per address and compares
 //! its recovery trailer only with a checksum-verified home trailer. An incomplete
 //! staging suffix cannot have authorized home I/O. Slot checksums cover both
 //! the destination and data.
 //!
 //! Home writes are no-force until an explicit sync or the batch fills. Staging
 //! currently syncs each slot; grouping those syncs is a later optimization.
-//! This protects torn home writes, not arbitrary corruption. DiskManager seals
+//! This protects torn home writes, not arbitrary corruption. PageFile seals
 //! each immutable snapshot (including its incarnation and page LSN) with an
 //! address-bound checksum before staging.
 
@@ -35,15 +35,16 @@ const MAX_SLOTS: usize = 32;
 
 type PendingPages = Vec<(PageId, [u8; PAGE_SIZE])>;
 
-/// Reject bootstrap mismatches across filesystem objects, not just pathnames.
-/// This binding is not a durable database UUID/incarnation. Empty recreations
-/// are rejected explicitly. Databases with occupied
-/// slots must be recovered before being moved/copied, and unsupported platforms
-/// fail closed rather than silently omitting the filesystem identity check.
+pub struct StagedDoublewrite(File);
+
+enum Batch {
+    Open(usize),
+    Failed,
+}
+
 pub struct Doublewrite {
     file: File,
-    poisoned: bool,
-    occupied: usize,
+    batch: Batch,
 }
 
 impl Doublewrite {
@@ -54,9 +55,71 @@ impl Doublewrite {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs.sync_parent(&sidecar)?;
-        Ok(Self { file, poisoned: false, occupied: 0 })
+        Ok(Self { file, batch: Batch::Open(0) })
     }
 
+    pub(crate) fn ensure_healthy(&self) -> std::io::Result<()> {
+        self.occupied().map(|_| ())
+    }
+
+    fn occupied(&self) -> std::io::Result<usize> {
+        match self.batch {
+            Batch::Open(occupied) => Ok(occupied),
+            Batch::Failed => {
+                Err(std::io::Error::other("doublewrite is poisoned; reopen the database"))
+            }
+        }
+    }
+
+    pub(crate) fn write_page(
+        &mut self,
+        home: &mut File,
+        page_id: PageId,
+        page: &[u8; PAGE_SIZE],
+    ) -> std::io::Result<()> {
+        if self.occupied()? == MAX_SLOTS {
+            self.sync(home)?;
+        }
+        let slot = self.occupied()?;
+        self.batch = Batch::Failed;
+        self.stage(slot, page_id, page)?;
+        write_home(home, page_id, page)?;
+        self.batch = Batch::Open(slot + 1);
+        Ok(())
+    }
+
+    pub(crate) fn sync(&mut self, home: &File) -> std::io::Result<()> {
+        if self.occupied()? == 0 {
+            return home.sync_all();
+        }
+        self.batch = Batch::Failed;
+        home.sync_all()?;
+        retire(&self.file)?;
+        self.batch = Batch::Open(0);
+        Ok(())
+    }
+
+    fn stage(
+        &mut self,
+        slot: usize,
+        page_id: PageId,
+        page: &[u8; PAGE_SIZE],
+    ) -> std::io::Result<()> {
+        let mut bytes = [0; SLOT_LEN];
+        bytes[..8].copy_from_slice(SLOT_MAGIC);
+        bytes[8..16].copy_from_slice(&page_id.to_le_bytes());
+        bytes[16..24].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
+        bytes[SLOT_HEADER_LEN..SLOT_LEN - 4].copy_from_slice(page);
+        let checksum = CRC.checksum(&bytes[..SLOT_LEN - 4]);
+        bytes[SLOT_LEN - 4..].copy_from_slice(&checksum.to_le_bytes());
+        self.file.seek(SeekFrom::Start((HEADER_LEN + slot * SLOT_LEN) as u64))?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl StagedDoublewrite {
     pub(crate) fn open(
         fs: &FileSystem,
         path: &Path,
@@ -77,22 +140,22 @@ impl Doublewrite {
         if actual != header(database.identity()?) {
             return Err(invalid("incompatible or foreign doublewrite header"));
         }
-        Ok(Some(Self { file, poisoned: false, occupied: 0 }))
+        Ok(Some(Self(file)))
     }
 
     /// Validate a contiguous prefix before repairing anything. Later retained
     /// sectors after an incomplete slot are not evidence of durable staging.
     pub(crate) fn pending(&mut self) -> std::io::Result<PendingPages> {
-        let len = self.file.len()?;
+        let len = self.0.len()?;
         // Bound scanning/allocation independently of an untrusted crash-tail
         // length. No home write can be authorized by a slot beyond MAX_SLOTS.
         let complete_slots =
             (len.saturating_sub(HEADER_LEN as u64) / SLOT_LEN as u64).min(MAX_SLOTS as u64);
         let mut pending = Vec::new();
-        self.file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
+        self.0.seek(SeekFrom::Start(HEADER_LEN as u64))?;
         let mut bytes = [0; SLOT_LEN];
         for _ in 0..complete_slots {
-            self.file.read_exact(&mut bytes)?;
+            self.0.read_exact(&mut bytes)?;
             let checksum = u32::from_le_bytes(
                 bytes[SLOT_LEN - 4..]
                     .try_into()
@@ -111,62 +174,29 @@ impl Doublewrite {
             page.copy_from_slice(&bytes[SLOT_HEADER_LEN..SLOT_LEN - 4]);
             pending.push((page_id, page));
         }
-        self.poisoned = true;
         Ok(pending)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.occupied == 0
+    /// Publish repaired home images before releasing their staged copies.
+    pub(crate) fn install(self, home: &File) -> std::io::Result<Doublewrite> {
+        home.sync_all()?;
+        retire(&self.0)?;
+        Ok(Doublewrite { file: self.0, batch: Batch::Open(0) })
     }
+}
 
-    pub(crate) fn full(&self) -> bool {
-        self.occupied == MAX_SLOTS
-    }
+fn retire(file: &File) -> std::io::Result<()> {
+    file.set_len(HEADER_LEN as u64)?;
+    file.sync_all()
+}
 
-    pub(crate) fn ensure_healthy(&self) -> std::io::Result<()> {
-        if self.poisoned {
-            return Err(std::io::Error::other("doublewrite is poisoned; reopen the database"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn poison(&mut self) {
-        self.poisoned = true;
-    }
-
-    pub(crate) fn stage(&mut self, page_id: PageId, page: &[u8; PAGE_SIZE]) -> std::io::Result<()> {
-        self.ensure_healthy()?;
-        self.poisoned = true;
-        if self.full() {
-            return Err(invalid("doublewrite batch is full"));
-        }
-        let mut bytes = [0; SLOT_LEN];
-        bytes[..8].copy_from_slice(SLOT_MAGIC);
-        bytes[8..16].copy_from_slice(&page_id.to_le_bytes());
-        bytes[16..24].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
-        bytes[SLOT_HEADER_LEN..SLOT_LEN - 4].copy_from_slice(page);
-        let checksum = CRC.checksum(&bytes[..SLOT_LEN - 4]);
-        bytes[SLOT_LEN - 4..].copy_from_slice(&checksum.to_le_bytes());
-        self.file.seek(SeekFrom::Start((HEADER_LEN + self.occupied * SLOT_LEN) as u64))?;
-        self.file.write_all(&bytes)?;
-        self.file.sync_all()?;
-        self.occupied += 1;
-        Ok(())
-    }
-
-    pub(crate) fn home_written(&mut self) {
-        // Allow another append, NOT reuse: this slot stays reserved until sync.
-        self.poisoned = false;
-    }
-
-    /// The caller must have synced the home file, including required extensions.
-    pub(crate) fn retire(&mut self) -> std::io::Result<()> {
-        self.file.set_len(HEADER_LEN as u64)?;
-        self.file.sync_all()?;
-        self.poisoned = false;
-        self.occupied = 0;
-        Ok(())
-    }
+pub fn write_home(
+    file: &mut File,
+    page_id: PageId,
+    bytes: &[u8; PAGE_SIZE],
+) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(page_id * PAGE_SIZE as u64))?;
+    file.write_all(bytes)
 }
 
 fn header(identity: [u8; 16]) -> [u8; HEADER_LEN] {
