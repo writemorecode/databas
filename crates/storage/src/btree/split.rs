@@ -6,15 +6,15 @@ use crate::error::{InternalError, InvariantViolation};
 use super::payload::{cell_corruption, materialize_payload};
 use super::root::read_page_kind;
 use super::{
-    ChildEntry, ChildSlotRef, CorruptionKind, CursorState, Interior, Leaf, LeafSplitCell,
-    PAGE_SIZE, PageError, PageId, PageKind, PathFrame, PendingSplit, PinGuard, RawInterior,
-    RawLeaf, Read, StorageError, StorageResult, TreeCursor, Write, page,
+    ChildEntry, ChildSlotRef, CorruptionKind, Interior, Leaf, LeafSplitCell, PAGE_SIZE, PageError,
+    PageId, PageKind, PathFrame, PendingSplit, PinGuard, RawInterior, RawLeaf, Read, StorageError,
+    StorageResult, TreeCursor, Write, page,
 };
 
 impl TreeCursor {
     /// Bubbles one pending split up the recorded tree path until it lands.
     pub(super) fn propagate_split(
-        &mut self,
+        &self,
         tree_path: &[PathFrame],
         mut pending: PendingSplit,
     ) -> StorageResult<()> {
@@ -243,13 +243,12 @@ impl TreeCursor {
 
     /// Rebuilds a split leaf pair from ordered materialized cells.
     fn split_leaf_cells(
-        &mut self,
+        &self,
         leaf_page_id: PageId,
         leaf_pin_guard: &PinGuard,
         prev_page_id: Option<PageId>,
         next_page_id: Option<PageId>,
         cells: &[LeafSplitCell<'_>],
-        target_key: Option<&[u8]>,
     ) -> StorageResult<PendingSplit> {
         let old_roots =
             super::reclaim::overflow_roots(leaf_pin_guard.read()?.page(), leaf_page_id)?;
@@ -313,43 +312,23 @@ impl TreeCursor {
             .key()
             .to_vec();
 
-        if let Some(target_key) = target_key {
-            let target_page_id =
-                if target_key <= separator.as_slice() { leaf_page_id } else { right_page_id };
-            let target_cells =
-                if target_page_id == leaf_page_id { left_cells } else { right_cells };
-            let target_slot_index = target_cells
-                .iter()
-                .position(|cell| cell.key() == target_key)
-                .ok_or(StorageError::Internal(
-                InternalError::InvariantViolation(InvariantViolation::LeafSplitTargetMissing),
-            ))?;
-            let target_slot_index = u16::try_from(target_slot_index).map_err(|_out_of_range| {
-                StorageError::Internal(InternalError::InvariantViolation(
-                    InvariantViolation::LeafSplitTargetSlotOutOfRange {
-                        slot_index: target_slot_index,
-                    },
-                ))
-            })?;
-            self.set_positioned_state(target_page_id, target_slot_index);
-        }
         Ok(PendingSplit { separator, left_page_id: leaf_page_id, right_page_id })
     }
 
     pub(super) fn split_existing_leaf(
-        &mut self,
+        &self,
         page_id: PageId,
         pin: &PinGuard,
     ) -> StorageResult<PendingSplit> {
         let snapshot = *pin.read()?.page();
         let leaf = RawLeaf::<Read<'_>>::open(&snapshot)?;
         let cells = self.read_leaf_cells_from_snapshot(page_id, &snapshot, &leaf)?;
-        self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells, None)
+        self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells)
     }
 
     /// Splits a full leaf page while inserting a new key/value cell.
     pub(super) fn insert_with_leaf_page_split(
-        &mut self,
+        &self,
         leaf_page_id: PageId,
         leaf_pin_guard: &PinGuard,
         key: &[u8],
@@ -372,19 +351,12 @@ impl TreeCursor {
         };
         cells.insert(idx, LeafSplitCell::owned(key.to_vec(), value.to_vec()));
 
-        self.split_leaf_cells(
-            leaf_page_id,
-            leaf_pin_guard,
-            prev_page_id,
-            next_page_id,
-            &cells,
-            Some(key),
-        )
+        self.split_leaf_cells(leaf_page_id, leaf_pin_guard, prev_page_id, next_page_id, &cells)
     }
 
     /// Splits a full leaf page while replacing one existing cell value.
     pub(super) fn update_with_leaf_page_split(
-        &mut self,
+        &self,
         leaf_page_id: PageId,
         leaf_pin_guard: &PinGuard,
         slot_index: u16,
@@ -404,16 +376,8 @@ impl TreeCursor {
             .get_mut(slot_index as usize)
             .ok_or_else(|| cell_corruption(leaf_page_id, CorruptionKind::CellLengthOutOfBounds))?;
         target.value = Cow::Owned(value.to_vec());
-        let target_key = target.key().to_vec();
 
-        self.split_leaf_cells(
-            leaf_page_id,
-            leaf_pin_guard,
-            prev_page_id,
-            next_page_id,
-            &cells,
-            Some(&target_key),
-        )
+        self.split_leaf_cells(leaf_page_id, leaf_pin_guard, prev_page_id, next_page_id, &cells)
     }
 
     /// Splits a full interior page while inserting a propagated separator.
@@ -478,7 +442,7 @@ impl TreeCursor {
     }
 
     /// Installs a new interior root in the existing root page after the old root split.
-    pub(super) fn install_new_root(&mut self, pending: &PendingSplit) -> StorageResult<()> {
+    pub(super) fn install_new_root(&self, pending: &PendingSplit) -> StorageResult<()> {
         let root_page_id = self.root_page_id();
         debug_assert_eq!(
             pending.left_page_id, root_page_id,
@@ -505,7 +469,6 @@ impl TreeCursor {
             pending.right_page_id,
         );
         self.insert_interior_payload_at(&mut root_page, 0, left_page_id, &pending.separator)?;
-        self.remap_positioned_page(root_page_id, left_page_id);
         Ok(())
     }
 
@@ -535,13 +498,5 @@ impl TreeCursor {
             }
         }
         Ok(())
-    }
-
-    fn remap_positioned_page(&mut self, from_page_id: PageId, to_page_id: PageId) {
-        if let CursorState::Positioned { page_id, slot_index } = self.state
-            && page_id == from_page_id
-        {
-            self.set_positioned_state(to_page_id, slot_index);
-        }
     }
 }

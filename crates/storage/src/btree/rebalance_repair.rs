@@ -8,7 +8,7 @@ use super::{
 
 impl TreeCursor {
     /// Replaces an empty interior root with its sole child while preserving the root page id.
-    pub(super) fn shrink_root_if_empty(&mut self) -> StorageResult<()> {
+    pub(super) fn shrink_root_if_empty(&self) -> StorageResult<()> {
         let root_page_id = self.root_page_id();
         let pin = self.page_cache.fetch_page(root_page_id)?;
         let child_page_id = {
@@ -38,7 +38,6 @@ impl TreeCursor {
         self.page_cache.dealloc_page(self.txn_id, child_page_id)?;
 
         self.clear_root_sibling_links(root_page_id)?;
-        self.set_page_state(root_page_id);
         Ok(())
     }
 
@@ -87,7 +86,7 @@ impl TreeCursor {
     }
 
     /// Refreshes separators throughout the reachable subtree rooted at the current root.
-    pub(super) fn refresh_subtree_separators(&mut self) -> StorageResult<()> {
+    pub(super) fn refresh_subtree_separators(&self) -> StorageResult<()> {
         loop {
             let root_page_id = self.root_page_id();
             let Some(pending) = self.refresh_subtree_separators_once(root_page_id)? else {
@@ -99,7 +98,7 @@ impl TreeCursor {
 
     /// Refreshes one subtree and returns a split that must be inserted by its parent.
     fn refresh_subtree_separators_once(
-        &mut self,
+        &self,
         page_id: PageId,
     ) -> StorageResult<Option<PendingSplit>> {
         let pin = self.page_cache.fetch_page(page_id)?;

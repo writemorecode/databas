@@ -133,8 +133,8 @@ fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> 
         }
         *level = Level { previous: Some(id), next };
     }
-    if let Some(level) = levels.into_iter().find(|level| level.next.is_some()) {
-        return Err(invalid(level.previous.unwrap(), "last sibling has a next link"));
+    if let Some(previous) = levels.into_iter().find_map(|level| level.next.and(level.previous)) {
+        return Err(invalid(previous, "last sibling has a next link"));
     }
     Ok(())
 }

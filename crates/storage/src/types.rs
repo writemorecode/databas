@@ -20,3 +20,24 @@ pub enum CheckpointOutcome {
     /// Active transactions, busy pages, or newer records retain history.
     Partial,
 }
+
+/// Address of a persistent tree root. Opening a tree checks its liveness.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TreeId(PageId);
+
+impl TryFrom<PageId> for TreeId {
+    type Error = crate::error::StorageError;
+
+    fn try_from(page_id: PageId) -> Result<Self, Self::Error> {
+        if crate::page_allocator::PageAllocator::is_metadata(page_id) {
+            return Err(crate::disk_manager::DiskManagerError::InvalidPageId { page_id }.into());
+        }
+        Ok(Self(page_id))
+    }
+}
+
+impl From<TreeId> for PageId {
+    fn from(root: TreeId) -> Self {
+        root.0
+    }
+}

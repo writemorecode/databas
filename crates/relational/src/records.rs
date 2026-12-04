@@ -2,7 +2,7 @@
 
 use crate::catalog::{Catalog, IndexMeta, TableMeta};
 use crate::cursor::{append_table_key, decode_table_key, encode_table_key};
-use crate::storage::Record;
+use crate::storage::{Direction, KeyBounds, Record};
 use crate::tuple::{ValueRef, decode_refs, decode_row, encode_index, encode_row};
 use crate::{
     ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, DataType, IndexSchema,
@@ -97,7 +97,7 @@ pub fn backfill(
     table: &TableMeta,
     index: &IndexMeta,
 ) -> RelationalResult<()> {
-    let mut rows = catalog.cursor(table.root)?;
+    let mut rows = catalog.read_tree(table.root)?.scan(KeyBounds::all(), Direction::Forward);
     let mut entries = catalog.cursor(index.root)?;
     while let Some(record) = rows.next_record()? {
         let key = decode_table_key(record.key())?;

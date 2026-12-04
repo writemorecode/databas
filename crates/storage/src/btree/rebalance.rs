@@ -542,7 +542,7 @@ impl TreeCursor {
     ///
     /// Returns `true` when a merge removed one child from the parent page.
     fn rebalance_leaf_page(
-        &mut self,
+        &self,
         leaf_page_id: PageId,
         parent_page_id: PageId,
     ) -> StorageResult<bool> {
@@ -594,7 +594,6 @@ impl TreeCursor {
                 self.remove_child_from_parent(parent_page_id, leaf_page_id)?;
                 self.reclaim_page_overflow(leaf_page_id)?;
                 self.page_cache.dealloc_page(self.txn_id, leaf_page_id)?;
-                self.set_page_state(left_page_id);
                 return Ok(true);
             }
             if let Some(split_index) = Self::choose_leaf_fitting_split(cells) {
@@ -610,7 +609,6 @@ impl TreeCursor {
                 self.remove_child_from_parent(parent_page_id, right_page_id)?;
                 self.reclaim_page_overflow(right_page_id)?;
                 self.page_cache.dealloc_page(self.txn_id, right_page_id)?;
-                self.set_page_state(leaf_page_id);
                 return Ok(true);
             }
             if let Some(split_index) = Self::choose_leaf_fitting_split(cells) {
@@ -789,7 +787,7 @@ impl TreeCursor {
 
     /// Runs post-delete rebalancing from the modified leaf toward the root.
     pub(super) fn rebalance_after_leaf_delete(
-        &mut self,
+        &self,
         leaf_page_id: PageId,
         tree_path: &[PathFrame],
     ) -> StorageResult<()> {

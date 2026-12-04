@@ -12,7 +12,7 @@ use format::{
 };
 
 use crate::cursor::{decode_table_key, encode_table_key};
-use crate::storage::{Storage, TreeCursor};
+use crate::storage::{Direction, KeyBounds, Storage, Tree, TreeCursor};
 use crate::tuple::{ValueRef, decode_refs};
 use crate::{
     CatalogId, ColumnSchema, ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind,
@@ -131,6 +131,10 @@ impl<'db> Catalog<'db> {
             Some(id) => self.storage.transaction_tree_cursor(id, root)?,
             None => self.storage.tree_cursor(root)?,
         })
+    }
+
+    pub fn read_tree(&self, root: PageId) -> RelationalResult<Tree<'db>> {
+        Ok(self.storage.tree(root.try_into()?)?)
     }
 
     pub fn table(&self, name: &str) -> RelationalResult<TableMeta> {
@@ -368,9 +372,9 @@ impl<'db> Catalog<'db> {
         name: &'static str,
         decode: fn(&[ValueRef<'_>]) -> Result<T, CatalogError>,
     ) -> RelationalResult<Vec<T>> {
-        let mut cursor = self.cursor(root)?;
+        let mut scan = self.read_tree(root)?.scan(KeyBounds::all(), Direction::Forward);
         let mut rows = Vec::new();
-        while let Some(record) = cursor.next_record()? {
+        while let Some(record) = scan.next_record()? {
             decode_table_key(record.key())?;
             let values = decode_refs(record.value()).map_err(|e| invalid_row(name, e))?;
             rows.push(decode(&values).map_err(|e| invalid_row(name, e))?);
