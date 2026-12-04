@@ -21,7 +21,7 @@ use crate::page::{NodeMarker, Page, PageResult, Read};
 use crate::page_operation::LeafOperation;
 use crate::page_recovery::{PageInitKind, PageRecovery};
 use crate::storage_runtime::StorageRuntime;
-use crate::transaction_manager::{ActionBoundary, PageRestore, TransactionSavepoint, UndoStep};
+use crate::transaction_manager::{ActionBoundary, PageRestore};
 use crate::{PAGE_SIZE, PageId, TxnId, types::PAGE_CONTENT_END};
 
 #[derive(Debug, Error)]
@@ -230,75 +230,22 @@ impl PageCache {
                 Ok(value)
             }
             Err(error) => {
-                self.rollback_transaction(txn_id)?;
+                crate::transaction_manager::rollback_transaction(
+                    &self.inner.runtime,
+                    self,
+                    txn_id,
+                )?;
                 Err(error)
             }
         }
-    }
-
-    pub(crate) fn rollback_transaction(&self, txn_id: TxnId) -> StorageResult<()> {
-        let runtime = &self.inner.runtime;
-        runtime.start_abort(txn_id)?;
-        while self.undo_one(txn_id, None)? {}
-        runtime.finish_rollback(txn_id)
-    }
-
-    pub(crate) fn rollback_to_savepoint(
-        &self,
-        savepoint: TransactionSavepoint,
-    ) -> StorageResult<()> {
-        let txn_id = savepoint.txn_id;
-        while self.undo_one(txn_id, Some(savepoint))? {}
-        self.inner.runtime.flush_transaction_wal(txn_id).inspect_err(|_| {
-            let _ = self.inner.runtime.record_transaction_failure(txn_id);
-        })
-    }
-
-    pub(crate) fn undo_restart_losers(&self) -> StorageResult<()> {
-        let runtime = &self.inner.runtime;
-        let mut losers = runtime.loser_heads()?;
-        while let Some((_, txn_id)) = losers.pop() {
-            if self.undo_one(txn_id, None)? {
-                losers.push((runtime.undo_head(txn_id)?, txn_id));
-            } else {
-                runtime.finish_rollback(txn_id)?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn rollback_epoch(&self) -> u64 {
         self.inner.rollback_epoch.load(Ordering::Acquire)
     }
 
-    fn undo_one(
-        &self,
-        txn_id: TxnId,
-        savepoint: Option<TransactionSavepoint>,
-    ) -> StorageResult<bool> {
-        let runtime = &self.inner.runtime;
-        let result = (|| {
-            self.inner.rollback_epoch.fetch_add(1, Ordering::AcqRel);
-            match runtime.prepare_undo(txn_id, savepoint)? {
-                UndoStep::Done => return Ok(false),
-                UndoStep::Allocation => {}
-                UndoStep::Page(restore) => {
-                    self.restore_rollback_page(&restore)?;
-                    runtime.finish_page_undo(txn_id)?;
-                }
-                UndoStep::Logical { inverse, boundary } => {
-                    let result =
-                        crate::btree::TreeCursor::apply_inverse(self.clone(), txn_id, &inverse)
-                            .and_then(|()| runtime.validate_transaction_write(txn_id));
-                    runtime.finish_logical_undo(txn_id, boundary, result.is_ok())?;
-                    result?;
-                }
-            }
-            Ok(true)
-        })();
-        result.inspect_err(|_| {
-            let _ = runtime.record_transaction_failure(txn_id);
-        })
+    pub(crate) fn invalidate_scans_for_rollback(&self) {
+        self.inner.rollback_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn can_retain_structure(
@@ -501,7 +448,7 @@ impl PageCache {
         Ok(())
     }
 
-    fn restore_rollback_page(&self, restore: &PageRestore) -> PageCacheResult<()> {
+    pub(crate) fn restore_rollback_page(&self, restore: &PageRestore) -> PageCacheResult<()> {
         let pin = self.fetch_page_impl(restore.page_id, true)?;
         let mut data = try_write_page_data(&self.inner.frames[pin.frame_id], restore.page_id)?;
         let current = PageRecovery::read(&data.bytes);

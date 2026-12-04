@@ -36,7 +36,6 @@ pub fn repeat_history(
     if needs_checkpoint {
         let mut allocations = replay::redo(&records, redo_from, disk, &mut allocator)?;
         analysis.restore_losers(&mut transactions, |id| allocations.take_pending(id))?;
-        log.retain_transaction_heads(|id| transactions.transaction_is_active(id));
     } else {
         allocator.validate_bounds(disk.page_count())?;
     }
