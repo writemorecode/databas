@@ -4,7 +4,7 @@
 //! only with raw byte keys and raw byte values stored in `RawLeaf` pages
 //! and separator byte keys stored in `RawInterior` pages.
 
-use std::{borrow::Cow, cmp::Ordering};
+use std::cmp::Ordering;
 
 use std::sync::{
     Arc,
@@ -97,11 +97,9 @@ struct PendingSplit {
     right_page_id: PageId,
 }
 
-/// Temporary description of one leaf cell while rebuilding split pages.
-#[derive(Debug, Clone)]
-struct LeafSplitCell<'a> {
-    key: Cow<'a, [u8]>,
-    value: Cow<'a, [u8]>,
+enum LeafSplitCell<'a> {
+    Stored { key_len: usize, value_len: usize, inline: &'a [u8], overflow: Option<PageId> },
+    New { key: &'a [u8], value: &'a [u8] },
 }
 
 /// Child pointer plus the maximum key reachable through that child.
@@ -111,38 +109,36 @@ struct ChildEntry {
     max_key: Option<Vec<u8>>,
 }
 
-impl<'a> LeafSplitCell<'a> {
-    fn borrowed(key: &'a [u8], value: &'a [u8]) -> Self {
-        Self { key: Cow::Borrowed(key), value: Cow::Borrowed(value) }
-    }
-
-    fn owned(key: Vec<u8>, value: Vec<u8>) -> Self {
-        Self { key: Cow::Owned(key), value: Cow::Owned(value) }
-    }
-
-    /// Returns the key length this cell will occupy after the split.
-    fn key_len(&self) -> usize {
-        self.key.len()
-    }
-
-    /// Returns the value length this cell will occupy after the split.
-    fn value_len(&self) -> usize {
-        self.value.len()
-    }
-
-    /// Returns the total encoded size of the cell including fixed fields.
+impl LeafSplitCell<'_> {
     fn encoded_size(&self) -> usize {
-        LEAF_CELL_PREFIX_SIZE + local_payload_len(self.key_len() + self.value_len())
+        LEAF_CELL_PREFIX_SIZE
+            + match self {
+                Self::Stored { inline, .. } => inline.len(),
+                Self::New { key, value } => local_payload_len(key.len() + value.len()),
+            }
     }
 
-    /// Returns the key bytes from either the page snapshot or owned storage.
-    fn key(&self) -> &[u8] {
-        self.key.as_ref()
+    fn key(&self, cache: &PageCache, page: PageId) -> StorageResult<Vec<u8>> {
+        match self {
+            Self::Stored { key_len, inline, overflow, .. } => {
+                let mut key = inline[..inline.len().min(*key_len)].to_vec();
+                if key.len() < *key_len {
+                    let first = overflow.ok_or_else(|| {
+                        payload::cell_corruption(page, CorruptionKind::CellLengthOutOfBounds)
+                    })?;
+                    payload::append_overflow_prefix(cache, first, &mut key, *key_len)?;
+                }
+                Ok(key)
+            }
+            Self::New { key, .. } => Ok(key.to_vec()),
+        }
     }
 
-    /// Returns the value bytes from either the page snapshot or owned storage.
-    fn value(&self) -> &[u8] {
-        self.value.as_ref()
+    fn overflow(&self) -> Option<PageId> {
+        match self {
+            Self::Stored { overflow, .. } => *overflow,
+            Self::New { .. } => None,
+        }
     }
 }
 

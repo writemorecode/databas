@@ -318,19 +318,8 @@ impl TreeWriter {
         prev_page_id: Option<PageId>,
         next_page_id: Option<PageId>,
     ) -> StorageResult<()> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let old_roots = super::reclaim::overflow_roots(pin.read()?.page(), page_id)?;
-        let mut image = [0; PAGE_SIZE];
-        let mut leaf = RawLeaf::<Write<'_>>::initialize(&mut image);
-        leaf.set_prev_page_id(prev_page_id);
-        leaf.set_next_page_id(next_page_id);
-        for cell in cells {
-            let slot_index = leaf.slot_count();
-            self.insert_leaf_payload_at(&mut leaf, slot_index, cell.key(), cell.value())?;
-        }
-        pin.replace_body(self.txn_id, &image)?;
-        drop(pin);
-        super::reclaim::reclaim_chains(&self.page_cache, self.txn_id, old_roots)
+        let image = self.build_leaf_page(cells, prev_page_id, next_page_id)?;
+        self.page_cache.fetch_page(page_id)?.replace_body(self.txn_id, &image)
     }
 
     /// Reinitializes an interior page from ordered `children` and sibling links.
@@ -532,10 +521,6 @@ impl TreeWriter {
         Ok(())
     }
 
-    pub(super) fn sort_leaf_cells(cells: &mut [LeafSplitCell<'_>]) {
-        cells.sort_by(|left, right| left.key().cmp(right.key()));
-    }
-
     /// Rebalances an underoccupied leaf against siblings.
     ///
     /// Returns `true` when a merge removed one child from the parent page.
@@ -551,7 +536,7 @@ impl TreeWriter {
         let mut left_leaf_snapshot = [0; PAGE_SIZE];
         let left_cells = if child_index > 0 {
             let left_page_id = parent_children[child_index - 1];
-            let cells = self.snapshot_leaf_pair_cells_sorted(
+            let cells = self.snapshot_leaf_pair_cells(
                 left_page_id,
                 &mut left_snapshot,
                 leaf_page_id,
@@ -570,7 +555,7 @@ impl TreeWriter {
         let mut right_snapshot = [0; PAGE_SIZE];
         let right_cells = if child_index + 1 < parent_children.len() {
             let right_page_id = parent_children[child_index + 1];
-            let cells = self.snapshot_leaf_pair_cells_sorted(
+            let cells = self.snapshot_leaf_pair_cells(
                 leaf_page_id,
                 &mut right_leaf_snapshot,
                 right_page_id,
@@ -590,7 +575,6 @@ impl TreeWriter {
             if Self::leaf_cells_fit(cells) {
                 self.merge_leaf_pages(left_page_id, leaf_page_id, cells)?;
                 self.remove_child_from_parent(parent_page_id, leaf_page_id)?;
-                self.reclaim_page_overflow(leaf_page_id)?;
                 self.page_cache.dealloc_page(self.txn_id, leaf_page_id)?;
                 return Ok(true);
             }
@@ -605,7 +589,6 @@ impl TreeWriter {
             if Self::leaf_cells_fit(cells) {
                 self.merge_leaf_pages(leaf_page_id, right_page_id, cells)?;
                 self.remove_child_from_parent(parent_page_id, right_page_id)?;
-                self.reclaim_page_overflow(right_page_id)?;
                 self.page_cache.dealloc_page(self.txn_id, right_page_id)?;
                 return Ok(true);
             }

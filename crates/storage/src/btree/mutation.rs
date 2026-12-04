@@ -317,8 +317,13 @@ impl TreeWriter {
             return Ok(());
         }
 
-        let pending =
-            self.insert_with_leaf_page_split(leaf_page_id, &leaf_pin_guard, key, value)?;
+        let pending = self.split_leaf_with_edit(
+            leaf_page_id,
+            &leaf_pin_guard,
+            SearchResult::InsertAt(slot_index),
+            key,
+            value,
+        )?;
         drop(leaf_pin_guard);
         self.propagate_split(&tree_path, pending)?;
         self.refresh_path_separators(&tree_path)
@@ -361,8 +366,13 @@ impl TreeWriter {
             return Ok(());
         }
 
-        let pending =
-            self.update_with_leaf_page_split(leaf_page_id, &leaf_pin_guard, slot_index, value)?;
+        let pending = self.split_leaf_with_edit(
+            leaf_page_id,
+            &leaf_pin_guard,
+            SearchResult::Found(slot_index),
+            key,
+            value,
+        )?;
         drop(leaf_pin_guard);
         self.propagate_split(&tree_path, pending)?;
         self.refresh_path_separators(&tree_path)
