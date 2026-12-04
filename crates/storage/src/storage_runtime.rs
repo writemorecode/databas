@@ -150,13 +150,6 @@ impl StorageRuntime {
         Ok(())
     }
 
-    /// Conservative dependency for a write guard that has not logged yet.
-    pub(crate) fn next_wal_lsn(&self) -> StorageResult<Lsn> {
-        // Exhaustion is reported by the mutation's normal logging path, which
-        // restores bytes and poisons its transaction. Until then retain all WAL.
-        Ok(Self::lock(&self.log, "log manager")?.next_lsn().unwrap_or(0))
-    }
-
     pub(crate) fn checkpoint<F>(&self, flush_cache: F) -> StorageResult<CheckpointOutcome>
     where
         F: FnOnce() -> StorageResult<Option<Lsn>>,
@@ -206,17 +199,17 @@ impl StorageRuntime {
         txn_id: TxnId,
         page_id: PageId,
         before: &[u8; PAGE_SIZE],
-        after: &[u8; PAGE_SIZE],
+        after: [u8; PAGE_SIZE],
         leaf_redo: Option<LeafOperation>,
-    ) -> StorageResult<Lsn> {
+        install: impl FnOnce(Lsn, [u8; PAGE_SIZE]),
+    ) -> StorageResult<()> {
         let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
         let mut log = Self::lock(&self.log, "log manager")?;
-        let result =
-            transactions.record_page_update(&mut log, txn_id, page_id, before, after, leaf_redo);
-        if result.is_err() {
-            transactions.record_failure(txn_id);
-        }
-        result
+        let lsn = transactions
+            .record_page_update(&mut log, txn_id, page_id, before, &after, leaf_redo)?;
+        // A checkpoint that captures this LSN must also see the dirty frame.
+        install(lsn, after);
+        Ok(())
     }
 
     pub(crate) fn record_transaction_failure(&self, txn_id: TxnId) -> StorageResult<()> {
