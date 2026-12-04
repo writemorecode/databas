@@ -295,7 +295,7 @@ impl Simulation {
         tx.remaining -= 1;
         let encoded = workload::key(key);
         let result = cursor(tx, tree)?.get(&encoded)?;
-        Ok(result.map(|record| record.with_value(<[u8]>::to_vec)).transpose()?)
+        Ok(result.map(|record| record.value().to_vec()))
     }
 
     fn engine(&self) -> RunResult<&Storage> {

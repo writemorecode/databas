@@ -3,8 +3,6 @@ use super::{
     PageId, StorageError, StorageResult, overflow,
 };
 
-type MaterializedLeafCell = (Box<[u8]>, Box<[u8]>);
-
 pub(super) fn cell_corruption(page_id: PageId, kind: CorruptionKind) -> StorageError {
     StorageError::Corruption(CorruptionError {
         component: CorruptionComponent::Cell,
@@ -65,7 +63,7 @@ fn append_overflow_bytes(
     Ok(page_id)
 }
 
-fn append_overflow_chain_exact(
+pub(super) fn append_overflow_chain_exact(
     page_cache: &PageCache,
     first_overflow_page_id: PageId,
     payload: &mut Vec<u8>,
@@ -124,29 +122,6 @@ pub(super) fn materialize_payload(
         return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
     }
     Ok(payload)
-}
-
-pub(super) fn materialize_leaf_cell(
-    page_cache: &PageCache,
-    page_id: PageId,
-    inline_payload: &[u8],
-    first_overflow_page_id: PageId,
-    key_len: usize,
-    value_len: usize,
-) -> StorageResult<MaterializedLeafCell> {
-    let mut payload = materialize_payload(
-        page_cache,
-        page_id,
-        inline_payload,
-        Some(first_overflow_page_id),
-        key_len + value_len,
-    )?;
-    if payload.len() < key_len {
-        return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
-    }
-
-    let value = payload.split_off(key_len);
-    Ok((payload.into_boxed_slice(), value.into_boxed_slice()))
 }
 
 pub(super) fn compare_key_prefix(

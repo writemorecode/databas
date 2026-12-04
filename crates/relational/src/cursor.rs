@@ -28,11 +28,9 @@ pub fn decode_table_key(key: &[u8]) -> RelationalResult<TableKey> {
 }
 
 pub fn index_target(entry: &Record) -> RelationalResult<TableKey> {
-    entry.with_value(|bytes| {
-        decode_key(bytes, CorruptionComponent::IndexEntry, |actual| {
-            CorruptionKind::InvalidIndexTableKeyValueLength { actual }
-        })
-    })?
+    decode_key(entry.value(), CorruptionComponent::IndexEntry, |actual| {
+        CorruptionKind::InvalidIndexTableKeyValueLength { actual }
+    })
 }
 
 fn decode_key(

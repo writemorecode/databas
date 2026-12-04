@@ -68,8 +68,7 @@ fn scan(mut cursor: TreeCursor, reverse: bool) -> RunResult<Contents> {
     if found {
         let mut record = cursor.current()?;
         while let Some(row) = record {
-            let (key, value) = row.with_key_value(|key, value| (key.to_vec(), value.to_vec()))?;
-            drop(row);
+            let (key, value) = (row.key().to_vec(), row.value().to_vec());
             let out_of_order = if reverse {
                 actual.first_key_value().is_some_and(|(last, _)| last <= &key)
             } else {

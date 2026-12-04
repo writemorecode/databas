@@ -10,10 +10,9 @@ use crate::{
 };
 
 pub fn decode_record(table: &TableSchema, key: TableKey, record: &Record) -> RelationalResult<Row> {
-    record.with_value(|bytes| {
-        let values = decode_row(bytes).map_err(|e| invalid_record(table, key, e.to_string()))?;
-        Ok(Row { key, values })
-    })?
+    let values =
+        decode_row(record.value()).map_err(|e| invalid_record(table, key, e.to_string()))?;
+    Ok(Row { key, values })
 }
 
 #[derive(Clone, Copy)]
@@ -50,17 +49,13 @@ pub fn change_row(
         let old = cursor
             .get(&encoded_key)?
             .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
-        old.with_value(|bytes| {
-            let refs = record_refs(&table.schema, key, bytes)?;
-            indexes
-                .iter()
-                .map(|index| {
-                    entry_key(&table.schema, &index.schema, key, refs.len(), |i| {
-                        refs.get(i).copied()
-                    })
-                })
-                .collect::<RelationalResult<Vec<_>>>()
-        })??
+        let refs = record_refs(&table.schema, key, old.value())?;
+        indexes
+            .iter()
+            .map(|index| {
+                entry_key(&table.schema, &index.schema, key, refs.len(), |i| refs.get(i).copied())
+            })
+            .collect::<RelationalResult<Vec<_>>>()?
     } else {
         Vec::new()
     };
@@ -105,13 +100,10 @@ pub fn backfill(
     let mut rows = catalog.cursor(table.root)?;
     let mut entries = catalog.cursor(index.root)?;
     while let Some(record) = rows.next_record()? {
-        let (key, entry) = record.with_key_value(|key, bytes| {
-            let key = decode_table_key(key)?;
-            let refs = record_refs(&table.schema, key, bytes)?;
-            let entry =
-                entry_key(&table.schema, &index.schema, key, refs.len(), |i| refs.get(i).copied())?;
-            Ok::<_, RelationalError>((key, entry))
-        })??;
+        let key = decode_table_key(record.key())?;
+        let refs = record_refs(&table.schema, key, record.value())?;
+        let entry =
+            entry_key(&table.schema, &index.schema, key, refs.len(), |i| refs.get(i).copied())?;
         entries.insert(&entry, &encode_table_key(key))?;
     }
     Ok(())
