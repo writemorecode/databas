@@ -199,9 +199,9 @@ fn check_payload_limits(storage: &Storage) -> RunResult<()> {
     let root = storage.write(|tx| {
         let root = tx.create_tree()?;
         tx.insert(root, &[], &[])?;
-        for total in [511, 512, 513, 65_535] {
-            let key = (total as u16).to_be_bytes();
-            tx.insert(root, &key, &vec![0x42; total - key.len()])?;
+        for total in [511u16, 512, 513, 65_535] {
+            let key = total.to_be_bytes();
+            tx.insert(root, &key, &vec![0x42; usize::from(total) - key.len()])?;
         }
         Ok(root)
     })?;

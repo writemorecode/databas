@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use super::{ChildEntry, LeafSplitCell, PageKind, TreeWriter, page};
+use super::{LeafSplitCell, PageKind, SeparatedChild, TreeWriter, page};
 
 #[derive(Clone, Copy)]
 enum Policy {
@@ -57,19 +57,10 @@ fn split(
 }
 
 fn interior_weights(
-    children: &[ChildEntry],
-) -> Option<impl ExactSizeIterator<Item = usize> + Clone + '_> {
-    let (_, separated) = children.split_last()?;
-    if separated.iter().any(|child| child.max_key.is_none()) {
-        return None;
-    }
-    Some(children.iter().enumerate().map(move |(index, child)| {
-        if index == separated.len() {
-            0
-        } else {
-            child.max_key.as_ref().map_or(0, super::Separator::encoded_size)
-        }
-    }))
+    children: &[SeparatedChild],
+) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
+    (0..children.len() + 1)
+        .map(|slot| children.get(slot).map_or(0, |child| child.separator.encoded_size()))
 }
 
 impl TreeWriter {
@@ -93,16 +84,15 @@ impl TreeWriter {
         split(PageKind::RawLeaf, Policy::Fit, cells.iter().map(LeafSplitCell::encoded_size))
     }
 
-    pub(super) fn interior_children_fit(children: &[ChildEntry]) -> bool {
-        interior_weights(children)
-            .is_some_and(|weights| fits(PageKind::RawInterior, children.len() - 1, weights.sum()))
+    pub(super) fn interior_children_fit(children: &[SeparatedChild]) -> bool {
+        fits(PageKind::RawInterior, children.len(), interior_weights(children).sum())
     }
 
-    pub(super) fn choose_interior_rebalance_split(children: &[ChildEntry]) -> Option<usize> {
-        split(PageKind::RawInterior, Policy::Redistribute, interior_weights(children)?)
+    pub(super) fn choose_interior_rebalance_split(children: &[SeparatedChild]) -> Option<usize> {
+        split(PageKind::RawInterior, Policy::Redistribute, interior_weights(children))
     }
 
-    pub(super) fn choose_interior_fitting_split(children: &[ChildEntry]) -> Option<usize> {
-        split(PageKind::RawInterior, Policy::Fit, interior_weights(children)?)
+    pub(super) fn choose_interior_fitting_split(children: &[SeparatedChild]) -> Option<usize> {
+        split(PageKind::RawInterior, Policy::Fit, interior_weights(children))
     }
 }
