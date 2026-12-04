@@ -1,12 +1,12 @@
 use crate::{Lsn, page_recovery::PageRecovery};
 use std::ops::Bound;
 
-use super::payload::{compare_key_prefix, compare_overflow_key};
-use super::root::{expect_page_kind, page_error_with_id, read_page_kind};
+use super::payload::{cell_corruption, compare_key_prefix};
+use super::root::{page_error_with_id, read_page_kind};
 use super::{
-    AtomicOrdering, AtomicU64, ChildSlotRef, Direction, Interior, Leaf, Ordering, PAGE_SIZE,
-    PageCache, PageId, PageKind, PathFrame, PinGuard, RawLeaf, Read, Record, SearchResult,
-    StorageResult, TreeReader,
+    AtomicOrdering, AtomicU64, ChildSlotRef, CorruptionKind, Direction, Interior, Leaf, Ordering,
+    PAGE_SIZE, PageCache, PageId, PageKind, PathFrame, PinGuard, RawLeaf, Read, Record,
+    SearchResult, StorageResult, TreeReader,
 };
 
 pub fn advance_mutation_epoch(epoch: &AtomicU64) {
@@ -28,7 +28,10 @@ impl TreeReader {
 
     pub(super) fn root_recovery(&self) -> StorageResult<PageRecovery> {
         let pin = self.page_cache.fetch_page(self.root_page_id())?;
-        Ok(PageRecovery::read(pin.read()?.page()))
+        let guard = pin.read()?;
+        let stamp = PageRecovery::read(guard.page());
+        stamp.live_incarnation(self.root_page_id())?;
+        Ok(stamp)
     }
 
     /// Returns the root page id that anchors this tree.
@@ -46,8 +49,8 @@ impl TreeReader {
         advance_mutation_epoch(&self.mutation_epoch);
     }
 
-    pub(super) fn record_at(&self, position: Position) -> StorageResult<Record> {
-        Record::new(&self.page_cache, position.page, position.slot)
+    pub(super) fn record_at(&self, position: Position, pin: PinGuard) -> StorageResult<Record> {
+        Record::from_pin(&self.page_cache, pin, position.page, position.slot)
     }
 
     pub(super) fn search_leaf_slot(
@@ -98,8 +101,14 @@ impl TreeReader {
                 // A prefix comparison needs only the validated overflow address
                 // and key length once it leaves the frame.
                 drop(page);
-                let result =
-                    compare_overflow_key(&self.page_cache, id, key, prefix_len, overflow, len)?;
+                let first = overflow
+                    .ok_or_else(|| cell_corruption(id, CorruptionKind::CellLengthOutOfBounds))?;
+                let result = crate::overflow::compare_tail(
+                    &self.page_cache,
+                    first,
+                    &key[prefix_len..],
+                    len - prefix_len,
+                )?;
                 page = pin.read()?;
                 result
             };
@@ -219,7 +228,7 @@ impl TreeReader {
         bound: Bound<&[u8]>,
         direction: Direction,
         incarnation: Lsn,
-    ) -> StorageResult<Option<Position>> {
+    ) -> StorageResult<Option<(Position, PinGuard)>> {
         let key = match bound {
             Bound::Included(key) | Bound::Excluded(key) => key,
             Bound::Unbounded => {
@@ -246,31 +255,37 @@ impl TreeReader {
             };
             (slot.filter(|slot| *slot < leaf.slot_count()), leaf_sibling(&leaf, direction))
         };
-        drop(pin);
-        match slot {
-            Some(slot) => Ok(Some(Position { page: page_id, slot })),
-            None => self.leaf_edge(sibling, direction),
+        if let Some(slot) = slot {
+            return Ok(Some((Position { page: page_id, slot }, pin)));
         }
+        drop(pin);
+        self.leaf_edge(sibling, direction)
     }
 
     fn leaf_edge(
         &self,
         mut next: Option<PageId>,
         direction: Direction,
-    ) -> StorageResult<Option<Position>> {
+    ) -> StorageResult<Option<(Position, PinGuard)>> {
         while let Some(page_id) = next {
             let pin = self.page_cache.fetch_page(page_id)?;
-            let page = pin.read()?;
-            expect_page_kind(page.page(), page_id, PageKind::RawLeaf, "raw leaf")?;
-            let leaf = page.open::<Leaf>()?;
-            if leaf.slot_count() != 0 {
-                let slot = match direction {
-                    Direction::Forward => 0,
-                    Direction::Reverse => leaf.slot_count() - 1,
+            let (slot, sibling) = {
+                let page = pin.read()?;
+                let leaf = page.open::<Leaf>()?;
+                let slot = if leaf.slot_count() == 0 {
+                    None
+                } else {
+                    Some(match direction {
+                        Direction::Forward => 0,
+                        Direction::Reverse => leaf.slot_count() - 1,
+                    })
                 };
-                return Ok(Some(Position { page: page_id, slot }));
+                (slot, leaf_sibling(&leaf, direction))
+            };
+            if let Some(slot) = slot {
+                return Ok(Some((Position { page: page_id, slot }, pin)));
             }
-            next = leaf_sibling(&leaf, direction);
+            next = sibling;
         }
         Ok(None)
     }
@@ -279,9 +294,9 @@ impl TreeReader {
         &self,
         position: Position,
         direction: Direction,
-    ) -> StorageResult<Option<Position>> {
+    ) -> StorageResult<Option<(Position, PinGuard)>> {
+        let pin = self.page_cache.fetch_page(position.page)?;
         let (slot, sibling) = {
-            let pin = self.page_cache.fetch_page(position.page)?;
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;
             let slot = match direction {
@@ -293,10 +308,11 @@ impl TreeReader {
             };
             (slot, leaf_sibling(&leaf, direction))
         };
-        match slot {
-            Some(slot) => Ok(Some(Position { page: position.page, slot })),
-            None => self.leaf_edge(sibling, direction),
+        if let Some(slot) = slot {
+            return Ok(Some((Position { page: position.page, slot }, pin)));
         }
+        drop(pin);
+        self.leaf_edge(sibling, direction)
     }
 
     /// Searches this tree for an exact byte key.

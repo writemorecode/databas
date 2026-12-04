@@ -96,11 +96,12 @@ struct PendingOutcome {
     lsn: Lsn,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InverseState {
+#[derive(Debug)]
+enum UndoProgress {
     Idle,
-    Writable,
-    Failed,
+    Installing(PageRestore),
+    WritingInverse,
+    FailedInverse,
 }
 
 #[derive(Debug)]
@@ -112,8 +113,7 @@ struct ActiveTransaction {
     // keeps all reservations until the outcome is durable.
     allocation_states: BTreeMap<PageId, Allocation>,
     poisoned: bool,
-    inverse: InverseState,
-    pending_restore: Option<PageRestore>,
+    progress: UndoProgress,
     open_action: Option<ActionBoundary>,
 }
 
@@ -125,8 +125,7 @@ impl ActiveTransaction {
             undo: Vec::new(),
             allocation_states,
             poisoned: false,
-            inverse: InverseState::Idle,
-            pending_restore: None,
+            progress: UndoProgress::Idle,
             open_action: None,
         }
     }
@@ -149,7 +148,10 @@ impl TransactionManager {
     pub(crate) fn oldest_pending_restore_lsn(&self) -> Option<Lsn> {
         self.transactions
             .values()
-            .filter_map(|txn| txn.pending_restore.as_ref().map(|restore| restore.wal_flush_lsn))
+            .filter_map(|txn| match &txn.progress {
+                UndoProgress::Installing(restore) => Some(restore.wal_flush_lsn),
+                _ => None,
+            })
             .min()
     }
 
@@ -203,11 +205,17 @@ impl TransactionManager {
         Ok(active.undo.last().map_or(active.begin_lsn, |entry| entry.lsn))
     }
 
+    pub(crate) fn require_open(&self) -> StorageResult<()> {
+        if let Some(txn_id) = self.abandoned {
+            return Err(invariant(InvariantViolation::UncertainTransactionOutcome { txn_id }));
+        }
+        Ok(())
+    }
+
     /// Block newer changes while an uncertain outcome can still advance a bitmap LSN.
     pub(crate) fn validate_can_append(&self) -> StorageResult<()> {
-        if let Some(txn_id) =
-            self.abandoned.or_else(|| self.unflushed_outcome.map(|state| state.txn_id))
-        {
+        self.require_open()?;
+        if let Some(PendingOutcome { txn_id, .. }) = self.unflushed_outcome {
             return Err(invariant(InvariantViolation::UncertainTransactionOutcome { txn_id }));
         }
         Ok(())
@@ -325,8 +333,8 @@ impl TransactionManager {
     pub(crate) fn record_failure(&mut self, txn_id: TxnId) {
         if let Some(active) = self.transactions.get_mut(&txn_id) {
             active.poisoned = true;
-            if active.inverse == InverseState::Writable {
-                active.inverse = InverseState::Failed;
+            if matches!(active.progress, UndoProgress::WritingInverse) {
+                active.progress = UndoProgress::FailedInverse;
             }
         }
     }
@@ -334,7 +342,7 @@ impl TransactionManager {
     pub(crate) fn validate_transaction_write(&self, txn_id: TxnId) -> StorageResult<()> {
         self.validate_can_append()?;
         let active = self.transaction(txn_id)?;
-        if active.poisoned && active.inverse != InverseState::Writable {
+        if active.poisoned && !matches!(active.progress, UndoProgress::WritingInverse) {
             return Err(invariant(InvariantViolation::TransactionPoisoned { txn_id }));
         }
         Ok(())
@@ -390,7 +398,11 @@ impl TransactionManager {
             };
         }
         match self.transactions.get(&txn_id) {
-            Some(active) if active.poisoned || active.open_action.is_some() => {
+            Some(active)
+                if active.poisoned
+                    || active.open_action.is_some()
+                    || !matches!(active.progress, UndoProgress::Idle) =>
+            {
                 TransactionStatus::RollbackOnly
             }
             Some(_) => TransactionStatus::Active,
@@ -399,11 +411,7 @@ impl TransactionManager {
     }
 
     pub(crate) fn require_readable(&self, txn_id: TxnId) -> StorageResult<()> {
-        if let Some(abandoned) = self.abandoned {
-            return Err(invariant(InvariantViolation::UncertainTransactionOutcome {
-                txn_id: abandoned,
-            }));
-        }
+        self.require_open()?;
         self.transaction(txn_id)?;
         if self.status(txn_id) != TransactionStatus::Active {
             return Err(invariant(InvariantViolation::TransactionPoisoned { txn_id }));
@@ -508,7 +516,7 @@ impl TransactionManager {
         if undo_len == active.undo.len() {
             return Ok(UndoStep::Done);
         }
-        if let Some(restore) = &active.pending_restore {
+        if let UndoProgress::Installing(restore) = &active.progress {
             return Ok(UndoStep::Page(restore.clone()));
         }
         let Some(entry) = active.undo.last() else { return Ok(UndoStep::Done) };
@@ -529,7 +537,7 @@ impl TransactionManager {
                     }));
                 };
                 let restore = PageRestore { page_id, incarnation, patch: redo, wal_flush_lsn: lsn };
-                active.pending_restore = Some(restore.clone());
+                active.progress = UndoProgress::Installing(restore.clone());
                 Ok(UndoStep::Page(restore))
             }
             UndoKind::Allocation { page_id, state } => {
@@ -548,7 +556,7 @@ impl TransactionManager {
                 Ok(UndoStep::Allocation)
             }
             UndoKind::Logical(inverse) => {
-                active.inverse = InverseState::Writable;
+                active.progress = UndoProgress::WritingInverse;
                 Ok(UndoStep::Logical {
                     inverse: inverse.clone(),
                     boundary: ActionBoundary {
@@ -562,8 +570,8 @@ impl TransactionManager {
 
     pub(crate) fn finish_page_undo(&mut self, txn_id: TxnId) -> StorageResult<()> {
         let active = self.active_mut(txn_id)?;
-        debug_assert!(active.pending_restore.is_some());
-        active.pending_restore = None;
+        debug_assert!(matches!(active.progress, UndoProgress::Installing(_)));
+        active.progress = UndoProgress::Idle;
         active.undo.pop();
         Ok(())
     }
@@ -576,8 +584,8 @@ impl TransactionManager {
         completed: bool,
     ) -> StorageResult<()> {
         let active = self.active_mut(txn_id)?;
-        let inverse = std::mem::replace(&mut active.inverse, InverseState::Idle);
-        if !completed || inverse == InverseState::Failed {
+        let progress = std::mem::replace(&mut active.progress, UndoProgress::Idle);
+        if !completed || !matches!(progress, UndoProgress::WritingInverse) {
             active.poisoned = true;
             return Ok(()); // The inverse's physical prefix is still undoable.
         }
@@ -606,7 +614,7 @@ impl TransactionManager {
         let active = self.transaction(txn_id)?;
         match outcome {
             Outcome::Commit => {
-                if active.open_action.is_some() || active.inverse != InverseState::Idle {
+                if active.open_action.is_some() || !matches!(active.progress, UndoProgress::Idle) {
                     return Err(invariant(InvariantViolation::UnfinishedTreeAction { txn_id }));
                 }
             }
@@ -617,7 +625,9 @@ impl TransactionManager {
                 {
                     return Err(invariant(InvariantViolation::TransactionPoisoned { txn_id }));
                 }
-                debug_assert!(active.undo.is_empty() && active.pending_restore.is_none());
+                debug_assert!(
+                    active.undo.is_empty() && matches!(active.progress, UndoProgress::Idle)
+                );
             }
         }
         let lsn = if let Some(pending) = self.unflushed_outcome {

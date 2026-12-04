@@ -61,6 +61,7 @@ impl Simulation {
         super::doublewrite::sweep_repair()?;
         check_outcome_retries()?;
         check_savepoint_ownership()?;
+        super::pager::check()?;
         super::restart::sweep_unpublished_wal()?;
         super::restart::sweep_retained_structure()?;
         super::restart::sweep_split_prefixes()?;

@@ -1,6 +1,6 @@
-use std::ops::{Bound, RangeBounds};
+use std::{num::NonZeroU64, ops::Bound};
 
-use crate::{Lsn, TreeId};
+use crate::TreeId;
 
 use super::{PageCache, Record, StorageResult, TreeReader, root::read_page_kind, search::Position};
 
@@ -29,7 +29,7 @@ impl KeyBounds {
 pub struct Tree<'scope> {
     cache: &'scope PageCache,
     cursor: TreeReader,
-    incarnation: Lsn,
+    incarnation: NonZeroU64,
 }
 
 impl<'scope> Tree<'scope> {
@@ -39,12 +39,13 @@ impl<'scope> Tree<'scope> {
         let pin = cache.fetch_page(root)?;
         let page = pin.read()?;
         read_page_kind(page.page(), root)?;
-        let incarnation = crate::page_recovery::PageRecovery::read(page.page()).incarnation;
+        let incarnation =
+            crate::page_recovery::PageRecovery::read(page.page()).live_incarnation(root)?;
         Ok(Self { cache, cursor, incarnation })
     }
 
     pub fn get(&self, key: &[u8]) -> StorageResult<Option<Record>> {
-        self.cursor.get(key, Some(self.incarnation))
+        self.cursor.get(key, Some(self.incarnation.get()))
     }
 
     pub fn scan(&self, bounds: KeyBounds, direction: Direction) -> Scan<'scope> {
@@ -84,23 +85,26 @@ impl Scan<'_> {
                 cursor.seek(
                     start.as_ref().map(Vec::as_slice),
                     self.direction,
-                    self.tree.incarnation,
+                    self.tree.incarnation.get(),
                 )?
             }
             ScanState::Positioned { position, epoch: observed, .. } if epoch == *observed => {
                 cursor.step(*position, self.direction)?
             }
             ScanState::Positioned { last, .. } => {
-                cursor.seek(Bound::Excluded(last), self.direction, self.tree.incarnation)?
+                cursor.seek(Bound::Excluded(last), self.direction, self.tree.incarnation.get())?
             }
         };
-        if let Some(position) = position {
-            let record = cursor.record_at(position)?;
-            let bounds = (
-                self.bounds.0.as_ref().map(Vec::as_slice),
-                self.bounds.1.as_ref().map(Vec::as_slice),
-            );
-            if bounds.contains(&record.key()) {
+        if let Some((position, pin)) = position {
+            let record = cursor.record_at(position, pin)?;
+            let within_end = match (self.direction, &self.bounds.0, &self.bounds.1) {
+                (Direction::Forward, _, Bound::Included(end)) => record.key() <= end,
+                (Direction::Forward, _, Bound::Excluded(end)) => record.key() < end,
+                (Direction::Reverse, Bound::Included(end), _) => record.key() >= end,
+                (Direction::Reverse, Bound::Excluded(end), _) => record.key() > end,
+                _ => true,
+            };
+            if within_end {
                 match &mut self.state {
                     ScanState::Positioned { last, position: previous, epoch: observed } => {
                         last.clear();

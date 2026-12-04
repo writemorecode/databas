@@ -3,6 +3,7 @@
 mod compatibility;
 mod doublewrite;
 mod oracle;
+mod pager;
 mod restart;
 mod runner;
 mod topology;

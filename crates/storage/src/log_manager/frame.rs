@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use crc::{CRC_32_ISO_HDLC, Crc};
 
 use crate::logical_undo::{Inverse, LogicalUndo};
+use crate::page::format::NO_OVERFLOW_PAGE_ID;
 use crate::page_operation::{LeafOperation, LeafPayload, PageOperation};
 use crate::page_patch::{InvalidPagePatch, PagePatch};
 use crate::page_recovery::PageInitKind;
@@ -249,7 +250,7 @@ impl<'a> FramePayload<'a> {
                 let key_len = u16::from_le_bytes(self.read_array()?);
                 let value_len = u16::from_le_bytes(self.read_array()?);
                 let overflow = match u64::from_le_bytes(self.read_array()?) {
-                    u64::MAX => None,
+                    NO_OVERFLOW_PAGE_ID => None,
                     page_id => Some(page_id),
                 };
                 let len = LeafPayload::inline_len(key_len, value_len, overflow)
@@ -480,7 +481,7 @@ fn encode_operation(
             emit(&slot.to_le_bytes())?;
             emit(&cell.key_len.to_le_bytes())?;
             emit(&cell.value_len.to_le_bytes())?;
-            emit(&(cell.overflow.unwrap_or(u64::MAX)).to_le_bytes())?;
+            emit(&(cell.overflow.unwrap_or(NO_OVERFLOW_PAGE_ID)).to_le_bytes())?;
             emit(&cell.inline)?;
         }
     }

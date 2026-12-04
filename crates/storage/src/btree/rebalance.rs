@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::page::{InteriorCell, LeafCell};
 
 use super::Separator;
-use super::payload::{append_overflow_prefix, cell_corruption};
+use super::payload::cell_corruption;
 use super::root::{expect_page_kind, read_page_kind};
 use super::{
     ChildEntry, ChildSlotRef, CorruptionComponent, CorruptionError, CorruptionKind, Interior, Leaf,
@@ -57,39 +57,24 @@ fn separator_chains(children: &[ChildEntry]) -> impl Iterator<Item = PageId> {
 impl TreeWriter {
     /// Returns the largest key in a leaf page, or `None` when the page is empty.
     pub(super) fn read_leaf_max_key(&self, page_id: PageId) -> StorageResult<Option<Vec<u8>>> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let key = {
+        let (mut key, len, overflow) = {
+            let pin = self.page_cache.fetch_page(page_id)?;
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;
-            let slot_count = leaf.slot_count();
-            if slot_count == 0 {
-                return Ok(None);
-            }
-
-            let LeafCell { key_len, first_overflow_page_id, inline_range, .. } =
-                leaf.cell(slot_count - 1)?;
-            let inline_payload = &page.page()[inline_range];
-            let inline_key_len = key_len.min(inline_payload.len());
+            let Some(slot) = leaf.slot_count().checked_sub(1) else { return Ok(None) };
+            let LeafCell { key_len, first_overflow_page_id, inline_range, .. } = leaf.cell(slot)?;
             let mut key = Vec::with_capacity(key_len);
-            key.extend_from_slice(&inline_payload[..inline_key_len]);
-            if key.len() < key_len {
-                let first_overflow_page_id = first_overflow_page_id.ok_or_else(|| {
-                    cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds)
-                })?;
-                append_overflow_prefix(
-                    &self.page_cache,
-                    first_overflow_page_id,
-                    &mut key,
-                    key_len,
-                )?;
-                if key.len() != key_len {
-                    return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
-                }
-            }
-            key
+            let inline_len = key_len.min(inline_range.len());
+            key.extend_from_slice(
+                &page.page()[inline_range.start..inline_range.start + inline_len],
+            );
+            (key, key_len, first_overflow_page_id)
         };
-        drop(pin);
-
+        if key.len() != len {
+            let first = overflow
+                .ok_or_else(|| cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds))?;
+            crate::overflow::append_prefix(&self.page_cache, first, &mut key, len)?;
+        }
         Ok(Some(key))
     }
 

@@ -112,6 +112,9 @@ impl CacheMeta {
     }
 }
 
+#[cfg(feature = "simulation")]
+type InstallPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 struct PageCacheInner {
     shared: Arc<Shared>,
     meta: Mutex<CacheMeta>,
@@ -121,9 +124,20 @@ struct PageCacheInner {
     separator_growth: AtomicU64,
     #[cfg(feature = "simulation")]
     fetches: AtomicU64,
+    #[cfg(feature = "simulation")]
+    install_pause: Mutex<Option<InstallPause>>,
 }
 
 impl PageCacheInner {
+    #[cfg(feature = "simulation")]
+    fn pause_install(&self) {
+        let pause = self.install_pause.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
     fn lock_meta(&self) -> StorageResult<MutexGuard<'_, CacheMeta>> {
         lock(&self.meta, "page cache metadata")
     }
@@ -180,8 +194,16 @@ impl PageCache {
                 separator_growth: AtomicU64::new(0),
                 #[cfg(feature = "simulation")]
                 fetches: AtomicU64::new(0),
+                #[cfg(feature = "simulation")]
+                install_pause: Mutex::new(None),
             }),
         })
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn pause_next_install(&self, pause: InstallPause) -> StorageResult<()> {
+        *lock(&self.inner.install_pause, "simulator install pause")? = Some(pause);
+        Ok(())
     }
 
     #[cfg(feature = "simulation")]
@@ -393,6 +415,8 @@ impl PageCache {
         debug_assert!(current.lsn < restore.wal_flush_lsn);
         let mut restored = data.bytes;
         restore.patch.apply(&mut restored).map_err(LogManagerError::from)?;
+        #[cfg(feature = "simulation")]
+        self.inner.pause_install();
         data.install(restore.wal_flush_lsn, restored);
         Ok(())
     }
@@ -489,6 +513,8 @@ impl PinGuard {
             leaf_redo,
         )?;
         // Capture holds the same journal lock and sees append and install together.
+        #[cfg(feature = "simulation")]
+        self.page_cache.pause_install();
         page.install(lsn, after);
         Ok(())
     }

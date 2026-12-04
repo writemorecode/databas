@@ -1,138 +1,108 @@
-//! Page occupancy and split-selection policy for B+-tree rebalancing.
-//!
-//! Keeping these calculations separate from page mutation makes the balancing
-//! rules reviewable without mixing them with sibling links, parent repair, and
-//! rollback-sensitive writes.
+//! Fit and occupancy rules shared by splits and sibling redistribution.
+
+use std::cmp::Reverse;
 
 use super::{ChildEntry, LeafSplitCell, PageKind, TreeWriter, page};
 
 #[derive(Clone, Copy)]
-enum MinimumOccupancy {
-    Required,
-    NotRequired,
+enum Policy {
+    Grow,
+    Redistribute,
+    Fit,
 }
 
-/// Selects the valid split with the smallest caller-defined imbalance.
-///
-/// Equal candidates retain their left-to-right ordering so split behavior stays
-/// deterministic.
-fn choose_balanced_split(
-    item_count: usize,
-    mut candidate: impl FnMut(usize) -> Option<usize>,
+fn node_capacity(kind: PageKind) -> usize {
+    page::format::USABLE_SPACE_END - kind.header_size()
+}
+
+fn fits(kind: PageKind, slots: usize, payload: usize) -> bool {
+    slots * page::format::SLOT_ENTRY_SIZE + payload <= node_capacity(kind)
+}
+
+fn split(
+    kind: PageKind,
+    policy: Policy,
+    cells: impl ExactSizeIterator<Item = usize> + Clone,
 ) -> Option<usize> {
-    (1..item_count)
-        .filter_map(|split_index| candidate(split_index).map(|score| (score, split_index)))
+    let count = cells.len();
+    let total = cells.clone().sum::<usize>();
+    let interior = kind == PageKind::RawInterior;
+    let slot_adjustment = usize::from(interior);
+    let mut consumed = 0;
+    cells
+        .take(count.saturating_sub(1))
+        .enumerate()
+        .filter_map(|(index, bytes)| {
+            consumed += bytes;
+            let at = index + 1;
+            // Each interior image stores its last child in the header.
+            let left = consumed - if interior { bytes } else { 0 };
+            let right = total - consumed;
+            let slots = [at - slot_adjustment, count - at - slot_adjustment];
+            let used = [left, right];
+            if slots.into_iter().zip(used).any(|(slots, cells)| {
+                let bytes = slots * page::format::SLOT_ENTRY_SIZE + cells;
+                bytes > node_capacity(kind)
+                    || (matches!(policy, Policy::Redistribute) && bytes * 2 < node_capacity(kind))
+            }) {
+                return None;
+            }
+
+            let imbalance = if interior { at.abs_diff(count - at) } else { left.abs_diff(right) };
+            let tie = if matches!(policy, Policy::Grow) { left } else { 0 };
+            Some(((imbalance, Reverse(tie)), at))
+        })
         .min_by_key(|(score, _)| *score)
-        .map(|(_, split_index)| split_index)
+        .map(|(_, index)| index)
+}
+
+fn interior_weights(
+    children: &[ChildEntry],
+) -> Option<impl ExactSizeIterator<Item = usize> + Clone + '_> {
+    let (_, separated) = children.split_last()?;
+    if separated.iter().any(|child| child.max_key.is_none()) {
+        return None;
+    }
+    Some(children.iter().enumerate().map(move |(index, child)| {
+        if index == separated.len() {
+            0
+        } else {
+            child.max_key.as_ref().map_or(0, super::Separator::encoded_size)
+        }
+    }))
 }
 
 impl TreeWriter {
-    /// Chooses a split index that keeps both leaf siblings fit and occupied.
+    pub(super) fn leaf_cells_fit(cells: &[LeafSplitCell<'_>]) -> bool {
+        fits(PageKind::RawLeaf, cells.len(), cells.iter().map(LeafSplitCell::encoded_size).sum())
+    }
+
+    pub(super) fn choose_leaf_growth_split(cells: &[LeafSplitCell<'_>]) -> Option<usize> {
+        split(PageKind::RawLeaf, Policy::Grow, cells.iter().map(LeafSplitCell::encoded_size))
+    }
+
     pub(super) fn choose_leaf_rebalance_split(cells: &[LeafSplitCell<'_>]) -> Option<usize> {
-        Self::choose_leaf_split(cells, MinimumOccupancy::Required)
+        split(
+            PageKind::RawLeaf,
+            Policy::Redistribute,
+            cells.iter().map(LeafSplitCell::encoded_size),
+        )
     }
 
-    /// Chooses a split index that keeps both leaf siblings within page capacity.
     pub(super) fn choose_leaf_fitting_split(cells: &[LeafSplitCell<'_>]) -> Option<usize> {
-        Self::choose_leaf_split(cells, MinimumOccupancy::NotRequired)
+        split(PageKind::RawLeaf, Policy::Fit, cells.iter().map(LeafSplitCell::encoded_size))
     }
 
-    fn choose_leaf_split(
-        cells: &[LeafSplitCell<'_>],
-        minimum_occupancy: MinimumOccupancy,
-    ) -> Option<usize> {
-        let total_cell_len = cells.iter().map(LeafSplitCell::encoded_size).sum::<usize>();
-        let mut left_cell_len = 0;
-
-        choose_balanced_split(cells.len(), |split_index| {
-            left_cell_len += cells[split_index - 1].encoded_size();
-            let right_count = cells.len() - split_index;
-            let right_cell_len = total_cell_len - left_cell_len;
-            let left_cells_fit = Self::leaf_cell_bytes_fit(split_index, left_cell_len);
-            let right_cells_fit = Self::leaf_cell_bytes_fit(right_count, right_cell_len);
-            let left_cells_underoccupied =
-                Self::leaf_cell_bytes_underoccupied(split_index, left_cell_len);
-            let right_cells_underoccupied =
-                Self::leaf_cell_bytes_underoccupied(right_count, right_cell_len);
-
-            let cells_fit = left_cells_fit && right_cells_fit;
-            let occupancy_is_valid = match minimum_occupancy {
-                MinimumOccupancy::Required => {
-                    !left_cells_underoccupied && !right_cells_underoccupied
-                }
-                MinimumOccupancy::NotRequired => true,
-            };
-
-            (cells_fit && occupancy_is_valid).then(|| left_cell_len.abs_diff(right_cell_len))
-        })
-    }
-
-    /// Returns whether `children` can be encoded in one interior page.
     pub(super) fn interior_children_fit(children: &[ChildEntry]) -> bool {
-        if children.is_empty() {
-            return false;
-        }
-        let mut cell_bytes = 0;
-        for child in &children[..children.len() - 1] {
-            let Some(key) = child.max_key.as_ref() else {
-                return false;
-            };
-            cell_bytes += key.encoded_size();
-        }
-        let used_bytes = PageKind::RawInterior.header_size()
-            + (children.len() - 1) * page::format::SLOT_ENTRY_SIZE
-            + cell_bytes;
-        used_bytes <= page::format::USABLE_SPACE_END
+        interior_weights(children)
+            .is_some_and(|weights| fits(PageKind::RawInterior, children.len() - 1, weights.sum()))
     }
 
-    /// Returns whether an interior page rebuilt from `children` would be underoccupied.
-    fn interior_children_underoccupied(children: &[ChildEntry]) -> bool {
-        let mut cell_bytes = 0;
-        for child in &children[..children.len().saturating_sub(1)] {
-            let Some(key) = child.max_key.as_ref() else {
-                return true;
-            };
-            cell_bytes += key.encoded_size();
-        }
-        let occupied_variable_bytes =
-            children.len().saturating_sub(1) * page::format::SLOT_ENTRY_SIZE + cell_bytes;
-        let usable_variable_bytes =
-            page::format::USABLE_SPACE_END - PageKind::RawInterior.header_size();
-        occupied_variable_bytes * 2 < usable_variable_bytes
-    }
-
-    /// Chooses a split index that keeps both interior siblings fit and occupied.
     pub(super) fn choose_interior_rebalance_split(children: &[ChildEntry]) -> Option<usize> {
-        Self::choose_interior_split(children, MinimumOccupancy::Required)
+        split(PageKind::RawInterior, Policy::Redistribute, interior_weights(children)?)
     }
 
-    /// Chooses a split index that keeps both interior siblings within page capacity.
     pub(super) fn choose_interior_fitting_split(children: &[ChildEntry]) -> Option<usize> {
-        Self::choose_interior_split(children, MinimumOccupancy::NotRequired)
-    }
-
-    fn choose_interior_split(
-        children: &[ChildEntry],
-        minimum_occupancy: MinimumOccupancy,
-    ) -> Option<usize> {
-        choose_balanced_split(children.len(), |split_index| {
-            let left = &children[..split_index];
-            let right = &children[split_index..];
-            let left_children_fit = Self::interior_children_fit(left);
-            let right_children_fit = Self::interior_children_fit(right);
-            let left_children_underoccupied = Self::interior_children_underoccupied(left);
-            let right_children_underoccupied = Self::interior_children_underoccupied(right);
-
-            let children_fit = left_children_fit && right_children_fit;
-            let occupancy_is_valid = match minimum_occupancy {
-                MinimumOccupancy::Required => {
-                    !left_children_underoccupied && !right_children_underoccupied
-                }
-                MinimumOccupancy::NotRequired => true,
-            };
-
-            (children_fit && occupancy_is_valid)
-                .then(|| split_index.abs_diff(children.len() - split_index))
-        })
+        split(PageKind::RawInterior, Policy::Fit, interior_weights(children)?)
     }
 }

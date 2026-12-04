@@ -10,67 +10,6 @@ use super::{
 };
 
 impl TreeWriter {
-    /// Returns whether the provided leaf cells fit into one leaf page.
-    pub(super) fn leaf_cells_fit(cells: &[LeafSplitCell<'_>]) -> bool {
-        let cell_bytes = cells.iter().map(LeafSplitCell::encoded_size).sum::<usize>();
-        Self::leaf_cell_bytes_fit(cells.len(), cell_bytes)
-    }
-
-    pub(super) fn leaf_cell_bytes_fit(cell_count: usize, cell_bytes: usize) -> bool {
-        let used_bytes = PageKind::RawLeaf.header_size()
-            + cell_count * page::format::SLOT_ENTRY_SIZE
-            + cell_bytes;
-        used_bytes <= page::format::USABLE_SPACE_END
-    }
-
-    pub(super) fn leaf_cell_bytes_underoccupied(cell_count: usize, cell_bytes: usize) -> bool {
-        let occupied_variable_bytes = cell_count * page::format::SLOT_ENTRY_SIZE + cell_bytes;
-        let usable_variable_bytes =
-            page::format::USABLE_SPACE_END - PageKind::RawLeaf.header_size();
-        occupied_variable_bytes * 2 < usable_variable_bytes
-    }
-
-    /// Chooses the leaf split point with the smallest byte imbalance.
-    fn choose_leaf_split_index(cells: &[LeafSplitCell<'_>]) -> StorageResult<usize> {
-        debug_assert!(cells.len() >= 2, "leaf splits need at least two cells");
-
-        let total_cell_len = cells.iter().map(LeafSplitCell::encoded_size).sum::<usize>();
-        let mut left_cell_len = 0;
-        let mut best = None;
-
-        for split_index in 1..cells.len() {
-            left_cell_len += cells[split_index - 1].encoded_size();
-            let right_cell_len = total_cell_len - left_cell_len;
-            if !Self::leaf_cell_bytes_fit(split_index, left_cell_len)
-                || !Self::leaf_cell_bytes_fit(cells.len() - split_index, right_cell_len)
-            {
-                continue;
-            }
-
-            let imbalance = left_cell_len.abs_diff(right_cell_len);
-            let is_better = match best {
-                Some((best_imbalance, best_left_cell_len, _)) => {
-                    imbalance < best_imbalance
-                        || (imbalance == best_imbalance && left_cell_len > best_left_cell_len)
-                }
-                None => true,
-            };
-
-            if is_better {
-                best = Some((imbalance, left_cell_len, split_index));
-            }
-        }
-
-        match best {
-            Some((_, _, split_index)) => Ok(split_index),
-            None => Err(PageError::PageFull {
-                needed: total_cell_len,
-                available: total_cell_len.saturating_sub(1),
-            }
-            .into()),
-        }
-    }
-
     fn read_leaf_cells_from_snapshot(
         snapshot: &[u8; PAGE_SIZE],
     ) -> StorageResult<Vec<LeafSplitCell<'_>>> {
@@ -136,7 +75,10 @@ impl TreeWriter {
         next_page_id: Option<PageId>,
         cells: &[LeafSplitCell<'_>],
     ) -> StorageResult<PendingSplit> {
-        let split_index = Self::choose_leaf_split_index(cells)?;
+        let split_index = Self::choose_leaf_growth_split(cells).ok_or_else(|| {
+            let needed = cells.iter().map(LeafSplitCell::encoded_size).sum::<usize>();
+            PageError::PageFull { needed, available: needed.saturating_sub(1) }
+        })?;
         let (left_cells, right_cells) = cells.split_at(split_index);
         let separator = left_cells
             .last()
