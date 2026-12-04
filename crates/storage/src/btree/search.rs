@@ -5,6 +5,7 @@ use super::{
     Ordering, PAGE_SIZE, PageCache, PageId, PageKind, PathFrame, PinGuard, RawInterior, RawLeaf,
     Read, Record, SearchResult, StorageResult, TreeCursor, TxnId,
 };
+use crate::page::{InteriorCell, LeafCell};
 
 pub fn advance_mutation_epoch(epoch: &AtomicU64) {
     epoch.fetch_add(1, AtomicOrdering::Release);
@@ -101,8 +102,8 @@ impl TreeCursor {
         slot_index: u16,
         key: &[u8],
     ) -> StorageResult<Ordering> {
-        let (key_len, _, first_overflow_page_id, inline_range) =
-            leaf.cell_payload_parts(slot_index)?;
+        let LeafCell { key_len, first_overflow_page_id, inline_range, .. } =
+            leaf.cell(slot_index)?;
         let inline_key_len = key_len.min(inline_range.len());
         let inline_key = &page_bytes[inline_range.start..inline_range.start + inline_key_len];
         if let Some(ordering) = compare_key_prefix(page_id, inline_key, key_len, key)? {
@@ -139,8 +140,8 @@ impl TreeCursor {
         slot_index: u16,
         key: &[u8],
     ) -> StorageResult<Ordering> {
-        let (_, key_len, first_overflow_page_id, inline_range) =
-            interior.cell_payload_parts(slot_index)?;
+        let InteriorCell { key_len, first_overflow_page_id, inline_range, .. } =
+            interior.cell(slot_index)?;
         let inline_key_len = key_len.min(inline_range.len());
         let inline_key = &page_bytes[inline_range.start..inline_range.start + inline_key_len];
         if let Some(ordering) = compare_key_prefix(page_id, inline_key, key_len, key)? {
@@ -261,7 +262,7 @@ impl TreeCursor {
     ) -> StorageResult<(PageId, ChildSlotRef)> {
         match self.lower_bound_interior_slot_in_page(page_id, page_bytes, interior, key)? {
             BoundResult::At(slot_index) => {
-                let (left_child, _, _, _) = interior.cell_payload_parts(slot_index)?;
+                let left_child = interior.cell(slot_index)?.left_child;
                 Ok((left_child, ChildSlotRef::Slot(slot_index)))
             }
             BoundResult::PastEnd => Ok((interior.rightmost_child(), ChildSlotRef::Rightmost)),
@@ -289,7 +290,7 @@ impl TreeCursor {
                         let interior = page.open::<Interior>()?;
                         match direction {
                             Direction::Forward if interior.slot_count() != 0 => {
-                                interior.cell(0)?.left_child()
+                                interior.cell(0)?.left_child
                             }
                             _ => interior.rightmost_child(),
                         }

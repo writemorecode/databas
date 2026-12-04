@@ -4,11 +4,9 @@ use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
     CellCorruption, PageError, PageResult,
+    cell::CellHeader,
     core::{Leaf, Page, PageAccess, PageAccessMut},
-    format::{
-        self, CELL_LENGTH_SIZE, CELL_OVERFLOW_PAGE_ID_SIZE, LEAF_CELL_PREFIX_SIZE,
-        MIN_INLINE_OVERFLOW_PAYLOAD_BYTES, USABLE_SPACE_END,
-    },
+    format::{self, CELL_LENGTH_SIZE, CELL_OVERFLOW_PAGE_ID_SIZE, LEAF_CELL_PREFIX_SIZE},
 };
 
 const KEY_LENGTH_SIZE: usize = 2;
@@ -16,71 +14,39 @@ const FIRST_OVERFLOW_PAGE_ID_OFFSET: usize = CELL_LENGTH_SIZE;
 const KEY_LENGTH_OFFSET: usize = FIRST_OVERFLOW_PAGE_ID_OFFSET + CELL_OVERFLOW_PAGE_ID_SIZE;
 const VALUE_LENGTH_OFFSET: usize = KEY_LENGTH_OFFSET + KEY_LENGTH_SIZE;
 
-#[derive(Debug, Clone)]
-pub struct LeafCellParts {
-    payload_len: usize,
-    first_overflow_page_id: Option<PageId>,
-    inline_payload_range: Range<usize>,
+pub struct LeafCell {
+    pub key_len: usize,
+    pub value_len: usize,
+    pub first_overflow_page_id: Option<PageId>,
+    pub inline_range: Range<usize>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ParsedLeafCell {
-    cell_offset: usize,
-    parts: LeafCellParts,
+impl LeafCell {
+    fn decode(bytes: &[u8; PAGE_SIZE], slot: SlotId, offset: usize) -> PageResult<Self> {
+        let header = CellHeader::decode(bytes, slot, offset, LEAF_CELL_PREFIX_SIZE)?;
+        let key_len = format::read_u16(bytes, offset + KEY_LENGTH_OFFSET) as usize;
+        let value_len = format::read_u16(bytes, offset + VALUE_LENGTH_OFFSET) as usize;
+        if key_len + value_len != header.payload_len {
+            return Err(PageError::CorruptCell {
+                slot_index: slot,
+                kind: CellCorruption::LengthOutOfBounds,
+            });
+        }
+        Ok(Self {
+            key_len,
+            value_len,
+            first_overflow_page_id: header.first_overflow_page_id,
+            inline_range: header.inline_range,
+        })
+    }
 }
 
-pub fn cell_len_at(
+pub(super) fn cell_len_at(
     bytes: &[u8; PAGE_SIZE],
-    slot_index: SlotId,
-    cell_offset: usize,
+    slot: SlotId,
+    offset: usize,
 ) -> PageResult<usize> {
-    if cell_offset + LEAF_CELL_PREFIX_SIZE > USABLE_SPACE_END {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthTooSmall });
-    }
-
-    let payload_len = format::read_u16(bytes, cell_offset) as usize;
-    let first_overflow_page_id =
-        format::read_optional_u64(bytes, cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET);
-    let key_len = format::read_u16(bytes, cell_offset + KEY_LENGTH_OFFSET) as usize;
-    let value_len = format::read_u16(bytes, cell_offset + VALUE_LENGTH_OFFSET) as usize;
-    if key_len + value_len != payload_len {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    }
-
-    let Some(inline_payload_len) = format::inline_payload_len(payload_len, first_overflow_page_id)
-    else {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    };
-    if first_overflow_page_id.is_some() && inline_payload_len < MIN_INLINE_OVERFLOW_PAYLOAD_BYTES {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    }
-
-    let cell_len = LEAF_CELL_PREFIX_SIZE + inline_payload_len;
-    if cell_offset + cell_len > USABLE_SPACE_END {
-        return Err(PageError::CorruptCell { slot_index, kind: CellCorruption::LengthOutOfBounds });
-    }
-    Ok(cell_len)
-}
-
-pub fn cell_parts<A>(page: &Page<A, Leaf>, slot_index: SlotId) -> PageResult<ParsedLeafCell>
-where
-    A: PageAccess,
-{
-    let cell_offset = page.slot_offset(slot_index)? as usize;
-    let cell_len = cell_len_at(page.bytes(), slot_index, cell_offset)?;
-    let payload_len = format::read_u16(page.bytes(), cell_offset) as usize;
-    let first_overflow_page_id =
-        format::read_optional_u64(page.bytes(), cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET);
-    let inline_payload_len = cell_len - LEAF_CELL_PREFIX_SIZE;
-
-    Ok(ParsedLeafCell {
-        cell_offset,
-        parts: LeafCellParts {
-            payload_len,
-            first_overflow_page_id,
-            inline_payload_range: LEAF_CELL_PREFIX_SIZE..LEAF_CELL_PREFIX_SIZE + inline_payload_len,
-        },
-    })
+    Ok(LeafCell::decode(bytes, slot, offset)?.inline_range.end - offset)
 }
 
 pub fn write_cell_with_payload(
@@ -140,19 +106,8 @@ impl<A> Page<A, Leaf>
 where
     A: PageAccess,
 {
-    /// Returns full payload metadata and the page-relative inline payload range for one cell.
-    pub(crate) fn cell_payload_parts(
-        &self,
-        slot_index: SlotId,
-    ) -> PageResult<(usize, usize, Option<PageId>, Range<usize>)> {
-        let parsed = cell_parts(self, slot_index)?;
-        let cell_offset = parsed.cell_offset;
-        let inline_payload_range = cell_offset + parsed.parts.inline_payload_range.start
-            ..cell_offset + parsed.parts.inline_payload_range.end;
-        let key_len =
-            format::read_u16(self.bytes(), parsed.cell_offset + KEY_LENGTH_OFFSET) as usize;
-        let value_len = parsed.parts.payload_len - key_len;
-        Ok((key_len, value_len, parsed.parts.first_overflow_page_id, inline_payload_range))
+    pub(crate) fn cell(&self, slot: SlotId) -> PageResult<LeafCell> {
+        LeafCell::decode(self.bytes(), slot, usize::from(self.slot_offset(slot)?))
     }
 }
 

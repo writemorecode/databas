@@ -376,7 +376,8 @@ impl TreeCursor {
         if has_capacity {
             {
                 let mut leaf_guard = leaf_pin_guard.write(self.txn_id)?;
-                let old_overflow = leaf_guard.open_mut::<Leaf>()?.cell_payload_parts(slot_index)?.2;
+                let old_overflow =
+                    leaf_guard.open_mut::<Leaf>()?.cell(slot_index)?.first_overflow_page_id;
                 let cell = self.prepare_logged_leaf_payload(key, value)?;
                 leaf_guard.apply_leaf(LeafOperation::Replace { slot: slot_index, cell })?;
                 super::reclaim::reclaim_chains(
@@ -429,7 +430,7 @@ impl TreeCursor {
             let leaf_pin_guard = self.page_cache.fetch_page(leaf_page_id)?;
             let mut leaf_guard = leaf_pin_guard.write(self.txn_id)?;
             let leaf = leaf_guard.open_mut::<Leaf>()?;
-            let old_overflow = leaf.cell_payload_parts(slot_index)?.2;
+            let old_overflow = leaf.cell(slot_index)?.first_overflow_page_id;
             let empty = leaf.slot_count() == 1;
             leaf_guard.apply_leaf(LeafOperation::Delete { slot: slot_index })?;
             self.mark_tree_mutated();

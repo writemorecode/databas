@@ -37,7 +37,7 @@ pub fn validate_tree_page_formats(
             PageKind::RawInterior => {
                 let interior = page.open::<Interior>()?;
                 for slot_index in 0..interior.slot_count() {
-                    let (left_child, _, _, _) = interior.cell_payload_parts(slot_index)?;
+                    let left_child = interior.cell(slot_index)?.left_child;
                     pending.push(left_child);
                 }
                 pending.push(interior.rightmost_child());

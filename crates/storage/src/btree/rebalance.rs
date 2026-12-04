@@ -5,6 +5,7 @@ use super::{
     LeafSplitCell, Ordering, PAGE_SIZE, PageError, PageId, PageKind, PathFrame, PendingSplit,
     RawInterior, RawLeaf, Read, StorageError, StorageResult, TreeCursor, Write, page,
 };
+use crate::page::{InteriorCell, LeafCell};
 
 impl TreeCursor {
     /// Returns the previous and next sibling pointers for a leaf page.
@@ -40,8 +41,8 @@ impl TreeCursor {
                 return Ok(None);
             }
 
-            let (key_len, _, first_overflow_page_id, inline_range) =
-                leaf.cell_payload_parts(slot_count - 1)?;
+            let LeafCell { key_len, first_overflow_page_id, inline_range, .. } =
+                leaf.cell(slot_count - 1)?;
             let inline_payload = &page.page()[inline_range];
             let inline_key_len = key_len.min(inline_payload.len());
             let mut key = Vec::with_capacity(key_len);
@@ -86,8 +87,8 @@ impl TreeCursor {
                     return f(None);
                 }
 
-                let (key_len, _, first_overflow_page_id, inline_range) =
-                    leaf.cell_payload_parts(slot_count - 1)?;
+                let LeafCell { key_len, first_overflow_page_id, inline_range, .. } =
+                    leaf.cell(slot_count - 1)?;
                 let inline_payload = &page.page()[inline_range];
                 let inline_key_len = key_len.min(inline_payload.len());
                 if inline_key_len == key_len {
@@ -128,7 +129,7 @@ impl TreeCursor {
         let interior = page.open::<Interior>()?;
         let mut children = Vec::with_capacity(interior.slot_count() as usize + 1);
         for slot_index in 0..interior.slot_count() {
-            let (left_child, _, _, _) = interior.cell_payload_parts(slot_index)?;
+            let left_child = interior.cell(slot_index)?.left_child;
             children.push(left_child);
         }
         children.push(interior.rightmost_child());
@@ -155,7 +156,7 @@ impl TreeCursor {
             return Err(PageError::InvalidSlotIndex { slot_index, slot_count }.into());
         }
 
-        let (left_child, _, _, _) = interior.cell_payload_parts(slot_index)?;
+        let left_child = interior.cell(slot_index)?.left_child;
         Ok(left_child)
     }
 
@@ -169,7 +170,7 @@ impl TreeCursor {
         let page = pin.read()?;
         let interior = page.open::<Interior>()?;
         for slot_index in 0..interior.slot_count() {
-            let (left_child, _, _, _) = interior.cell_payload_parts(slot_index)?;
+            let left_child = interior.cell(slot_index)?.left_child;
             if left_child == child_page_id {
                 return Ok(true);
             }
@@ -227,8 +228,8 @@ impl TreeCursor {
         let interior = RawInterior::<Read<'_>>::open(&snapshot)?;
         let mut children = Vec::with_capacity(interior.slot_count() as usize + 1);
         for slot_index in 0..interior.slot_count() {
-            let (left_child, key_len, first_overflow_page_id, inline_range) =
-                interior.cell_payload_parts(slot_index)?;
+            let InteriorCell { left_child, key_len, first_overflow_page_id, inline_range } =
+                interior.cell(slot_index)?;
             let key = materialize_payload(
                 &self.page_cache,
                 page_id,
@@ -294,7 +295,7 @@ impl TreeCursor {
         let page = pin.read()?;
         let interior = page.open::<Interior>()?;
         for slot_index in 0..interior.slot_count() {
-            let (left_child, _, _, _) = interior.cell_payload_parts(slot_index)?;
+            let left_child = interior.cell(slot_index)?.left_child;
             if left_child == child_page_id {
                 return Ok(slot_index as usize);
             }
