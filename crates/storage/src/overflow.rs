@@ -1,5 +1,7 @@
 //! Overflow-page chain helpers for large B+-tree cell payloads.
 
+use std::{cmp::Ordering, ops::ControlFlow};
+
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
@@ -49,6 +51,103 @@ pub fn next_page_id(page_id: PageId, bytes: &[u8; PAGE_SIZE]) -> StorageResult<O
         return Err(error(CorruptionKind::InvalidOverflowHeader));
     }
     Ok(format::read_optional_u64(bytes, format::NEXT_PAGE_ID_OFFSET))
+}
+
+enum Chain<T> {
+    Complete(Option<PageId>),
+    Stopped(T),
+}
+
+fn chain_error(page_id: Option<PageId>, kind: CorruptionKind) -> StorageError {
+    StorageError::Corruption(CorruptionError {
+        component: CorruptionComponent::OverflowPage,
+        page_id,
+        kind,
+    })
+}
+
+fn walk<T>(
+    cache: &PageCache,
+    first: PageId,
+    expected: usize,
+    mut visit: impl FnMut(&[u8]) -> ControlFlow<T>,
+) -> StorageResult<Chain<T>> {
+    let mut next = Some(first);
+    let mut consumed = 0;
+    while consumed < expected {
+        let id = next.ok_or_else(|| {
+            chain_error(None, CorruptionKind::OverflowChainTooShort { expected, actual: consumed })
+        })?;
+        let pin = cache.fetch_page(id)?;
+        let page = pin.read()?;
+        next = next_page_id(id, page.page())?;
+        let count = (expected - consumed).min(OVERFLOW_PAYLOAD_SIZE);
+        if let ControlFlow::Break(value) = visit(&page.page()[HEADER_SIZE..HEADER_SIZE + count]) {
+            return Ok(Chain::Stopped(value));
+        }
+        consumed += count;
+    }
+    Ok(Chain::Complete(next))
+}
+
+pub fn append_exact(
+    cache: &PageCache,
+    first: PageId,
+    buffer: &mut Vec<u8>,
+    end: usize,
+) -> StorageResult<()> {
+    append(cache, first, buffer, end, true)
+}
+
+pub fn append_prefix(
+    cache: &PageCache,
+    first: PageId,
+    buffer: &mut Vec<u8>,
+    end: usize,
+) -> StorageResult<()> {
+    append(cache, first, buffer, end, false)
+}
+
+fn append(
+    cache: &PageCache,
+    first: PageId,
+    buffer: &mut Vec<u8>,
+    end: usize,
+    exact: bool,
+) -> StorageResult<()> {
+    let expected = end - buffer.len();
+    let result = walk(cache, first, expected, |chunk| {
+        buffer.extend_from_slice(chunk);
+        ControlFlow::<std::convert::Infallible>::Continue(())
+    })?;
+    if let Chain::Complete(Some(page)) = result
+        && exact
+    {
+        return Err(chain_error(Some(page), CorruptionKind::OverflowChainTooLong { expected }));
+    }
+    Ok(())
+}
+
+pub fn compare_tail(
+    cache: &PageCache,
+    first: PageId,
+    mut probe: &[u8],
+    remaining_key_len: usize,
+) -> StorageResult<Ordering> {
+    let probe_len = probe.len();
+    let result = walk(cache, first, remaining_key_len, |chunk| {
+        let len = probe.len().min(chunk.len());
+        let ordering = chunk[..len].cmp(&probe[..len]);
+        if ordering != Ordering::Equal {
+            return ControlFlow::Break(ordering);
+        }
+        probe = &probe[len..];
+        ControlFlow::Continue(())
+    })?;
+    match result {
+        Chain::Stopped(ordering) => Ok(ordering),
+        Chain::Complete(_) => Ok(remaining_key_len.cmp(&probe_len)),
+    }
 }
 
 /// Writes `payload` into a newly allocated overflow chain.

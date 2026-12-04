@@ -24,6 +24,19 @@ impl PageRecovery {
         }
     }
 
+    pub fn live_incarnation(self, page: PageId) -> StorageResult<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(self.incarnation)
+            .filter(|incarnation| incarnation.get() <= self.lsn)
+            .ok_or(StorageError::Corruption(CorruptionError {
+                component: CorruptionComponent::DiskPage,
+                page_id: Some(page),
+                kind: CorruptionKind::InvalidPageRecovery {
+                    incarnation: self.incarnation,
+                    lsn: self.lsn,
+                },
+            }))
+    }
+
     pub fn write(self, bytes: &mut [u8; PAGE_SIZE]) {
         format::write_u64(bytes, PAGE_CONTENT_END, self.incarnation);
         format::write_u64(bytes, PAGE_CHECKSUM_OFFSET - size_of::<Lsn>(), self.lsn);

@@ -114,12 +114,21 @@ impl Storage {
     }
 
     pub fn checkpoint(&self) -> StorageResult<crate::CheckpointOutcome> {
+        self.checkpoint_observed(|| {}, || {})
+    }
+
+    pub(crate) fn checkpoint_observed(
+        &self,
+        before_capture: impl FnOnce(),
+        after_capture: impl FnOnce(),
+    ) -> StorageResult<crate::CheckpointOutcome> {
         use crate::CheckpointOutcome;
 
         let shared = self.page_cache.shared();
         let _checkpoint = lock(&shared.checkpoint, "checkpoint serialization")?;
         // Appends after capture have a new LSN. Earlier writes are durable,
         // dirty in the cache, or covered by a pending CLR install dependency.
+        before_capture();
         let (undo_from, mut redo_from) = {
             let journal = shared.journal()?;
             let horizon = journal.log.next_lsn()?;
@@ -128,6 +137,7 @@ impl Storage {
                 journal.transactions.oldest_pending_restore_lsn().unwrap_or(horizon),
             )
         };
+        after_capture();
         let deferred = self.page_cache.flush_checkpoint()?;
         if let Some(oldest) = deferred {
             redo_from = redo_from.min(oldest);
@@ -180,6 +190,11 @@ impl Storage {
     /// Validates every B+-tree page reachable from `root_page_id`.
     pub fn validate_tree_page_formats(&self, root_page_id: PageId) -> StorageResult<()> {
         validate_tree_page_formats(&self.page_cache, root_page_id)
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn simulation_pager(&self) -> &PageCache {
+        &self.page_cache
     }
 
     #[cfg(feature = "simulation")]

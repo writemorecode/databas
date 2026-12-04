@@ -96,6 +96,7 @@ impl Shared {
 
     pub fn page_is_live(&self, page_id: PageId) -> StorageResult<bool> {
         let journal = self.journal()?;
+        journal.transactions.require_open()?;
         let allocator = self.allocator()?;
         Ok(!PageAllocator::is_metadata(page_id)
             && allocator.is_allocated(page_id)

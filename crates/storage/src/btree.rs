@@ -16,7 +16,7 @@ use crate::error::{
 };
 use crate::page::format::{
     INTERIOR_CELL_PREFIX_SIZE, KIND_OFFSET, LEAF_CELL_PREFIX_SIZE,
-    MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, NO_OVERFLOW_PAGE_ID, PageKind,
+    MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, PageKind,
 };
 use crate::page::{Interior, Leaf, PageError, RawInterior, RawLeaf, Read, SearchResult, Write};
 use crate::page_cache::{PageCache, PinGuard};
@@ -155,7 +155,7 @@ impl LeafSplitCell<'_> {
                     let first = overflow.ok_or_else(|| {
                         payload::cell_corruption(page, CorruptionKind::CellLengthOutOfBounds)
                     })?;
-                    payload::append_overflow_prefix(cache, first, &mut key, *key_len)?;
+                    overflow::append_prefix(cache, first, &mut key, *key_len)?;
                 }
                 Ok(key)
             }

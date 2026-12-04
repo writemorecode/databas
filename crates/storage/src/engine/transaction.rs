@@ -125,7 +125,12 @@ impl Transaction {
     /// failure requires reopening the database.
     pub fn close(&mut self) -> StorageResult<()> {
         if !self.cleanup_on_drop {
-            return Ok(());
+            return match self.status()? {
+                TransactionStatus::Closed => Ok(()),
+                _ => Err(StorageError::Internal(InternalError::InvariantViolation(
+                    InvariantViolation::UncertainTransactionOutcome { txn_id: self.id },
+                ))),
+            };
         }
         self.cleanup_on_drop = false;
         let result = match self.status() {
@@ -158,6 +163,8 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        let _ = self.close();
+        if self.cleanup_on_drop {
+            let _ = self.close();
+        }
     }
 }

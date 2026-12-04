@@ -19,6 +19,36 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features
 ```
 
+### Storage interface
+
+`databas_storage::Storage` opens a database file and manages byte-oriented
+B+-trees. Use `Storage::write` for one atomic operation or `Storage::begin` to
+control savepoints and completion explicitly. The relational layer provides
+logical locking. Direct storage callers serialize conflicting tree access.
+
+```rust
+use databas_storage::{Direction, KeyBounds, Storage};
+
+let storage = Storage::open_or_create("example.db")?;
+let root = storage.write(|tx| {
+    let root = tx.create_tree()?;
+    tx.insert(root, b"key", b"value")?;
+    Ok(root)
+})?;
+
+let mut scan = storage.tree(root)?.scan(KeyBounds::all(), Direction::Forward);
+while let Some(record) = scan.next_record()? {
+    println!("{:?} => {:?}", record.key(), record.value());
+}
+# Ok::<(), databas_storage::error::StorageError>(())
+```
+
+A transaction-scoped scan borrows the transaction, and each returned record
+owns its bytes. A scan resumes strictly past its last key when the tree
+changes. A savepoint is reusable while its undo prefix survives. If syncing
+an outcome fails after it was appended, retry the same outcome through the
+transaction handle.
+
 ### Query interface
 
 Use `databas_query::execute(&database, &statement)` for a parsed SQL statement
@@ -123,9 +153,10 @@ compensation for incomplete transactions. `PageInit` derives a typed empty
 page from its WAL record. The allocator reserves pages at initialization but
 publishes frees only at a durable transaction outcome. Redo uses verified
 page LSNs and incarnations to skip effects already reflected on disk. Data-page
-updates log page-local operations instead of full images. Ordinary leaf edits
-redo by slot; structural and overflow writes use byte runs. A checkpoint records
-how far data-page redo can skip independently of the WAL kept for undo.
+updates append a page-local operation before installing the edited bytes.
+Ordinary leaf edits redo by slot. Structural and overflow writes use byte runs.
+A checkpoint records how far data-page redo can skip independently of the WAL
+kept for undo. Current database, WAL, and doublewrite images remain readable.
 
 On existing trees, completed row edits undo by tree incarnation and key. A
 split can complete before a row is inserted, and a merge can complete after a
@@ -144,9 +175,9 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo run --release -p databas-stora
 The simulator runs until the time limit or the first unexpected failure. Its
 clients share the storage engine and keep operating across injected I/O errors
 and power losses. Recovery checks the B+-trees against the client transaction
-history. Focused scenarios verify that incompatible opens preserve pending
-repair slots and all file bytes, and crash sweeps verify interrupted splits
-and restartable undo across retained splits and merges. To replay a randomized
+history and checks exact separators, sibling links, and allocation ownership.
+Focused scenarios cover interrupted structural changes, pending page
+compensation, checkpoint capture, and recovery of frozen pre-refactor images. To replay a randomized
 failure, use the same build and seed and replace
 `--duration 15m` with the reported `--events N`.
 
