@@ -1,4 +1,4 @@
-use crate::disk_manager::DiskManager;
+use crate::disk_manager::PageFile;
 use crate::error::{InternalError, StorageError, StorageResult};
 use crate::log_manager::{LogManager, Lsn, RecoveryLogScan, TxnId};
 use crate::logical_undo::LogicalUndo;
@@ -21,14 +21,14 @@ struct Journal {
 /// Shared files and transaction state used by restart and the live pager.
 pub struct StorageRuntime {
     checkpoint: Mutex<()>,
-    disk: Mutex<DiskManager>,
+    disk: Mutex<PageFile>,
     journal: Mutex<Journal>,
     allocator: Mutex<PageAllocator>,
 }
 
 impl StorageRuntime {
     pub(crate) fn new(
-        mut disk: DiskManager,
+        mut disk: PageFile,
         log: LogManager,
         scan: RecoveryLogScan,
     ) -> StorageResult<(Self, bool)> {

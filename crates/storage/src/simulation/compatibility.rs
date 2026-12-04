@@ -9,7 +9,7 @@ use std::{
 use crate::{
     PAGE_SIZE, Storage, StorageOptions,
     database_header::FORMAT_VERSION,
-    disk_manager::DiskManager,
+    disk_manager::LockedFile,
     error::{StorageError, StorageResult},
     filesystem::{FileSystem, OpenMode, memory::MemoryFs},
     log_manager::WAL_FILE_HEADER_LEN,
@@ -111,10 +111,7 @@ fn check_short_header(fs: &FileSystem, foreign_wal: &[u8]) -> RunResult<()> {
 }
 
 fn stage_header(fs: &FileSystem, path: &Path, version: u16) -> StorageResult<()> {
-    let mut disk = DiskManager::open(fs, path, OpenMode::Existing)?;
-    disk.lock_exclusive()?;
-    let repair = disk.prepare_doublewrite(fs, path)?;
-    disk.repair_doublewrite(repair)?;
+    let mut disk = LockedFile::open(fs, path, OpenMode::Existing)?.prepare(fs, path)?.install()?;
     let mut header = [0; PAGE_SIZE];
     disk.read_page(0, &mut header)?;
     header[8..10].copy_from_slice(&version.to_le_bytes());

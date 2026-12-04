@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::disk_manager::{DiskManager, DiskManagerError};
+use crate::disk_manager::{DiskManagerError, PageFile};
 use crate::error::StorageResult;
 use crate::log_manager::LogManager;
 use crate::{Lsn, PAGE_SIZE, PageId};
@@ -24,7 +24,7 @@ pub struct PageAllocator {
 }
 
 impl PageAllocator {
-    pub(crate) fn load(disk: &mut DiskManager) -> StorageResult<Self> {
+    pub(crate) fn load(disk: &mut PageFile) -> StorageResult<Self> {
         let mut bitmap = AllocationBitmap::new();
         for page_id in AllocationBitmap::metadata_page_ids(disk.page_count()) {
             let mut bytes = [0; PAGE_SIZE];
@@ -61,7 +61,7 @@ impl PageAllocator {
     /// Select a free page, extending the file and initializing metadata if needed.
     /// Selection does not reserve it until its WAL append succeeds. The caller
     /// holds the allocation latch throughout selection, logging, and reservation.
-    pub(crate) fn candidate(&mut self, disk: &mut DiskManager) -> StorageResult<PageId> {
+    pub(crate) fn candidate(&mut self, disk: &mut PageFile) -> StorageResult<PageId> {
         let page_id = if let Some(page_id) = self.bitmap.first_free_from(self.next_candidate) {
             if page_id == disk.page_count() {
                 disk.new_page(&[0; PAGE_SIZE])?;
@@ -78,7 +78,7 @@ impl PageAllocator {
     /// Recovery may need to recreate an extent lost with an unsynced extension.
     pub(crate) fn ensure_page(
         &mut self,
-        disk: &mut DiskManager,
+        disk: &mut PageFile,
         page_id: PageId,
     ) -> StorageResult<()> {
         // Check impossible extents before iterating over metadata pages.
@@ -124,11 +124,7 @@ impl PageAllocator {
 
     /// Force the bit transitions before staging any dirty bitmap. Doublewrite
     /// protects the bitmap baseline, so no full-page WAL repair image is needed.
-    pub(crate) fn flush(
-        &mut self,
-        disk: &mut DiskManager,
-        log: &mut LogManager,
-    ) -> StorageResult<()> {
+    pub(crate) fn flush(&mut self, disk: &mut PageFile, log: &mut LogManager) -> StorageResult<()> {
         log.flush_all()?;
         if !self.dirty.is_empty() {
             for &page_id in &self.dirty {

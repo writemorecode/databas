@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::PageId;
 use crate::btree::validate_tree_page_formats;
 use crate::database_header::{DATABASE_HEADER_PAGE_ID, DatabaseHeader};
-use crate::disk_manager::DiskManager;
+use crate::disk_manager::{LockedFile, PageFile};
 use crate::error::StorageResult;
 use crate::filesystem::{FileSystem, OpenMode};
 use crate::log_manager::LogManager;
@@ -75,27 +75,22 @@ impl Storage {
         if matches!(mode, OpenMode::Create | OpenMode::CreateNew) && !fs.exists(path)? {
             require_fresh_sidecars(&fs, path)?;
         }
-        let mut disk_manager = DiskManager::open(&fs, path, mode)?;
-        disk_manager.lock_exclusive()?;
-        let identity = disk_manager.identity()?;
-        let repair = if matches!(mode, OpenMode::CreateNew | OpenMode::Create)
-            && disk_manager.page_count() == 0
-        {
-            require_fresh_sidecars(&fs, path)?;
-            disk_manager.create_doublewrite(&fs, path)?;
-            initialize_header_page(&mut disk_manager)?;
-            None
-        } else {
-            Some(disk_manager.prepare_doublewrite(&fs, path)?)
-        };
-        // Bootstrap inspection above is read-only on restart. WAL scan validates
-        // identity and frame versions before publishing/truncating a crash tail;
-        // only then may we install home images or retire any repair slots.
-        let (log, scan) = LogManager::open_for_recovery(fs, path, identity)?;
-        if let Some(repair) = repair {
-            disk_manager.repair_doublewrite(repair)?;
-        }
-        let (runtime, needs_checkpoint) = StorageRuntime::new(disk_manager, log, scan)?;
+        let locked = LockedFile::open(&fs, path, mode)?;
+        let identity = locked.identity()?;
+        let (page_file, log, scan) =
+            if matches!(mode, OpenMode::CreateNew | OpenMode::Create) && locked.is_empty() {
+                require_fresh_sidecars(&fs, path)?;
+                let mut file = locked.create(&fs, path)?;
+                initialize_header_page(&mut file)?;
+                let (log, scan) = LogManager::open_for_recovery(fs, path, identity)?;
+                (file, log, scan)
+            } else {
+                let repair = locked.prepare(&fs, path)?;
+                // Validate WAL identity and versions before changing the home file or the sidecar.
+                let (log, scan) = LogManager::open_for_recovery(fs, path, identity)?;
+                (repair.install()?, log, scan)
+            };
+        let (runtime, needs_checkpoint) = StorageRuntime::new(page_file, log, scan)?;
         let runtime = Arc::new(runtime);
         let page_cache = PageCache::new(Arc::clone(&runtime), options.cache_frames)?;
         if needs_checkpoint {
@@ -178,7 +173,7 @@ impl Storage {
     }
 }
 
-fn initialize_header_page(disk_manager: &mut DiskManager) -> StorageResult<()> {
+fn initialize_header_page(disk_manager: &mut PageFile) -> StorageResult<()> {
     let page_id = disk_manager.new_page(&DatabaseHeader::encode_page())?;
     debug_assert_eq!(page_id, DATABASE_HEADER_PAGE_ID);
     disk_manager.sync()?;

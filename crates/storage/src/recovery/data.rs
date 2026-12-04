@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::disk_manager::{DiskManager, DiskManagerError};
+use crate::disk_manager::{DiskManagerError, PageFile};
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
@@ -24,7 +24,7 @@ impl<'a> DataRedo<'a> {
 
     pub(super) fn initialize(
         &mut self,
-        disk: &mut DiskManager,
+        disk: &mut PageFile,
         page_id: PageId,
         lsn: Lsn,
         kind: PageInitKind,
@@ -39,7 +39,7 @@ impl<'a> DataRedo<'a> {
 
     pub(super) fn replay(
         &mut self,
-        disk: &mut DiskManager,
+        disk: &mut PageFile,
         page_id: PageId,
         target: PageRecovery,
         baseline: Option<(Lsn, &PagePatch)>,
@@ -78,7 +78,7 @@ impl<'a> DataRedo<'a> {
 
     fn needs_redo(
         &mut self,
-        disk: &mut DiskManager,
+        disk: &mut PageFile,
         page_id: PageId,
         target: PageRecovery,
         initializing: bool,
