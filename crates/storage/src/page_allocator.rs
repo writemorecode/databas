@@ -17,6 +17,26 @@ mod bitmap;
 use bitmap::AllocationBitmap;
 pub use bitmap::BITMAP_OFFSET;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Allocation {
+    Reserved,
+    Free,
+}
+
+impl Allocation {
+    pub fn from_allocated(allocated: bool) -> Self {
+        if allocated { Self::Reserved } else { Self::Free }
+    }
+
+    pub fn is_reserved(self) -> bool {
+        self == Self::Reserved
+    }
+
+    pub fn inverse(self) -> Self {
+        Self::from_allocated(!self.is_reserved())
+    }
+}
+
 pub struct PageAllocator {
     bitmap: AllocationBitmap,
     dirty: BTreeSet<PageId>,
@@ -82,10 +102,7 @@ impl PageAllocator {
         page_id: PageId,
     ) -> StorageResult<()> {
         // Check impossible extents before iterating over metadata pages.
-        page_id
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(PAGE_SIZE as u64))
-            .ok_or(crate::disk_manager::DiskManagerError::InvalidPageId { page_id })?;
+        crate::disk_manager::page_end(page_id)?;
         while !self.bitmap.contains_page(page_id) {
             let metadata_id = self.bitmap.next_metadata_page_id();
             let bytes = AllocationBitmap::empty_page(metadata_id);
@@ -107,7 +124,8 @@ impl PageAllocator {
         self.bitmap.page_lsn(page_id)
     }
 
-    pub(crate) fn set_allocated(&mut self, page_id: PageId, allocated: bool, lsn: Lsn) {
+    pub(crate) fn set_allocation(&mut self, page_id: PageId, state: Allocation, lsn: Lsn) {
+        let allocated = state.is_reserved();
         debug_assert!(self.bitmap_lsn(page_id) <= lsn);
         if self.bitmap.is_allocated(page_id) != allocated {
             self.bitmap.set_allocated(page_id, allocated, lsn);

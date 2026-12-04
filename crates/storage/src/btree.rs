@@ -18,9 +18,7 @@ use crate::page::format::{
     INTERIOR_CELL_PREFIX_SIZE, KIND_OFFSET, LEAF_CELL_PREFIX_SIZE,
     MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, NO_OVERFLOW_PAGE_ID, PageKind,
 };
-use crate::page::{
-    BoundResult, Interior, Leaf, PageError, RawInterior, RawLeaf, Read, SearchResult, Write,
-};
+use crate::page::{Interior, Leaf, PageError, RawInterior, RawLeaf, Read, SearchResult, Write};
 use crate::page_cache::{PageCache, PinGuard};
 use crate::{PAGE_SIZE, PageId, TxnId};
 use crate::{overflow, page};
@@ -37,7 +35,7 @@ mod search;
 mod split;
 
 pub use record::Record;
-pub use root::{initialize_empty_root, validate_tree_page_formats};
+pub use root::initialize_empty_root;
 pub use scan::{Direction, KeyBounds, Scan, Tree};
 
 /// Shared navigation over the stable physical root address.
@@ -181,4 +179,4 @@ fn local_payload_len(payload_len: usize) -> usize {
     if payload_uses_overflow(payload_len) { MAX_INLINE_OVERFLOW_PAYLOAD_BYTES } else { payload_len }
 }
 
-pub use reclaim::destroy_tree;
+pub use reclaim::{destroy_tree, validate_tree_page_formats};

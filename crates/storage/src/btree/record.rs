@@ -1,5 +1,5 @@
 use super::payload::{append_overflow_chain_exact, cell_corruption};
-use super::{CorruptionKind, Leaf, PageCache, PageId, StorageResult};
+use super::{CorruptionKind, Leaf, PageCache, PageId, PinGuard, StorageResult};
 
 /// An owned key and value from a tree. It remains valid across later edits.
 pub struct Record {
@@ -9,14 +9,24 @@ pub struct Record {
 
 impl Record {
     pub(super) fn new(cache: &PageCache, page_id: PageId, slot: u16) -> StorageResult<Self> {
+        let pin = cache.fetch_page(page_id)?;
+        Self::from_pin(cache, pin, page_id, slot)
+    }
+
+    pub(super) fn from_pin(
+        cache: &PageCache,
+        pin: PinGuard,
+        page_id: PageId,
+        slot: u16,
+    ) -> StorageResult<Self> {
         let (mut bytes, cell) = {
-            let pin = cache.fetch_page(page_id)?;
             let page = pin.read()?;
             let cell = page.open::<Leaf>()?.cell(slot)?;
             let mut bytes = Vec::with_capacity(cell.key_len + cell.value_len);
             bytes.extend_from_slice(&page.page()[cell.inline_range.clone()]);
             (bytes, cell)
         };
+        drop(pin);
         let payload_len = cell.key_len + cell.value_len;
         if let Some(first) = cell.first_overflow_page_id {
             append_overflow_chain_exact(cache, first, &mut bytes, payload_len)?;

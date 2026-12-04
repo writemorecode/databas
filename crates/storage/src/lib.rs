@@ -26,7 +26,6 @@ mod recovery;
 #[cfg(feature = "simulation")]
 pub mod simulation;
 
-mod storage_runtime;
 mod transaction_manager;
 
 mod types;

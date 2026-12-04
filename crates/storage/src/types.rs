@@ -29,6 +29,7 @@ impl TryFrom<PageId> for TreeId {
     type Error = crate::error::StorageError;
 
     fn try_from(page_id: PageId) -> Result<Self, Self::Error> {
+        crate::disk_manager::page_end(page_id)?;
         if crate::page_allocator::PageAllocator::is_metadata(page_id) {
             return Err(crate::disk_manager::DiskManagerError::InvalidPageId { page_id }.into());
         }

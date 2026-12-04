@@ -8,11 +8,13 @@ use crate::error::StorageResult;
 use crate::filesystem::{FileSystem, OpenMode};
 use crate::log_manager::LogManager;
 use crate::page_cache::PageCache;
-use crate::storage_runtime::StorageRuntime;
+use crate::recovery::{Restart, repeat_history};
 use crate::transaction_manager;
 use std::sync::Arc;
 
+pub mod shared;
 mod transaction;
+use shared::{Shared, lock};
 pub use transaction::{Savepoint, Transaction, TransactionStatus};
 
 const DEFAULT_PAGE_CACHE_SIZE: usize = 16384;
@@ -36,7 +38,6 @@ impl Default for StorageOptions {
 /// transaction durability, rollback, and checkpoints.
 #[derive(Clone)]
 pub struct Storage {
-    runtime: Arc<StorageRuntime>,
     page_cache: PageCache,
 }
 
@@ -90,31 +91,56 @@ impl Storage {
                 let (log, scan) = LogManager::open_for_recovery(fs, path, identity)?;
                 (repair.install()?, log, scan)
             };
-        let (runtime, needs_checkpoint) = StorageRuntime::new(page_file, log, scan)?;
-        let runtime = Arc::new(runtime);
-        let page_cache = PageCache::new(Arc::clone(&runtime), options.cache_frames)?;
+        let mut page_file = page_file;
+        let Restart { log, allocator, transactions, needs_checkpoint } =
+            repeat_history(log, scan, &mut page_file)?;
+        let shared = Arc::new(Shared::new(page_file, allocator, transactions, log));
         if needs_checkpoint {
-            // Undo can be more demanding than the original edit (e.g. restoring
-            // a large value to a leaf that is now full). Give restart workspace
-            // independent of the caller's cache setting.
-            let recovery_cache = PageCache::new(Arc::clone(&runtime), 32)?;
-            transaction_manager::undo_restart_losers(&runtime, &recovery_cache)?;
-            runtime.validate_allocation_bounds()?;
-            runtime.checkpoint(|| Ok(recovery_cache.flush_checkpoint()?))?;
+            // Restart can need more frames than the configured live cache.
+            let recovery = Self { page_cache: PageCache::new(Arc::clone(&shared), 32)? };
+            transaction_manager::undo_restart_losers(&recovery.page_cache)?;
+            shared.validate_allocation_bounds()?;
+            recovery.checkpoint()?;
         }
-        Ok(Self { runtime, page_cache })
+        Ok(Self { page_cache: PageCache::new(shared, options.cache_frames)? })
     }
 
     /// Flushes all dirty, currently unpinned pages to disk.
     pub fn flush(&self) -> StorageResult<()> {
         self.page_cache.flush_all()?;
-        self.runtime.flush_allocations()?;
-        self.runtime.sync_database_file()?;
-        Ok(())
+        let shared = self.page_cache.shared();
+        shared.flush_allocations()?;
+        Ok(shared.disk()?.sync()?)
     }
 
     pub fn checkpoint(&self) -> StorageResult<crate::CheckpointOutcome> {
-        self.runtime.checkpoint(|| Ok(self.page_cache.flush_checkpoint()?))
+        use crate::CheckpointOutcome;
+
+        let shared = self.page_cache.shared();
+        let _checkpoint = lock(&shared.checkpoint, "checkpoint serialization")?;
+        // Appends after capture have a new LSN. Earlier writes are durable,
+        // dirty in the cache, or covered by a pending CLR install dependency.
+        let (undo_from, mut redo_from) = {
+            let journal = shared.journal()?;
+            let horizon = journal.log.next_lsn()?;
+            (
+                journal.transactions.oldest_begin_lsn().unwrap_or(horizon),
+                journal.transactions.oldest_pending_restore_lsn().unwrap_or(horizon),
+            )
+        };
+        let deferred = self.page_cache.flush_checkpoint()?;
+        if let Some(oldest) = deferred {
+            redo_from = redo_from.min(oldest);
+        }
+        shared.flush_allocations()?;
+        shared.disk()?.sync()?;
+        let remaining =
+            shared.journal()?.log.reclaim_prefix(undo_from.min(redo_from), redo_from)?;
+        Ok(if remaining == 0 && deferred.is_none() {
+            CheckpointOutcome::Completed
+        } else {
+            CheckpointOutcome::Partial
+        })
     }
 
     /// Begins an owned physical transaction.
@@ -143,7 +169,7 @@ impl Storage {
     /// Reports whether a known tree root's page is allocated. A file may have
     /// grown past an unallocated root while an attempted creation rolled back.
     pub fn tree_root_is_allocated(&self, root_page_id: PageId) -> StorageResult<bool> {
-        self.runtime.page_is_live(root_page_id)
+        self.page_cache.shared().page_is_live(root_page_id)
     }
 
     /// Opens a read handle to a live tree. The caller serializes conflicting access.
@@ -169,7 +195,7 @@ impl Storage {
 
     #[cfg(feature = "simulation")]
     pub(crate) fn simulation_allocated_pages(&self) -> StorageResult<Vec<PageId>> {
-        self.runtime.simulation_allocated_pages()
+        self.page_cache.shared().simulation_allocated_pages()
     }
 }
 

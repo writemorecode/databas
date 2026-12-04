@@ -1,8 +1,8 @@
 use crate::page_recovery::PageInitKind;
 
 use super::{
-    CorruptionComponent, CorruptionError, CorruptionKind, Interior, KIND_OFFSET, PAGE_SIZE,
-    PageCache, PageError, PageId, PageKind, StorageError, StorageResult, TxnId, page,
+    CorruptionComponent, CorruptionError, CorruptionKind, KIND_OFFSET, PAGE_SIZE, PageCache,
+    PageError, PageId, PageKind, StorageError, StorageResult, TxnId,
 };
 
 /// Allocates and initializes a brand-new empty raw root leaf page.
@@ -11,45 +11,7 @@ pub fn initialize_empty_root(page_cache: &PageCache, txn_id: TxnId) -> StorageRe
     Ok(page_id)
 }
 
-/// Validates every B+-tree page reachable from `root_page_id`.
-pub fn validate_tree_page_formats(
-    page_cache: &PageCache,
-    root_page_id: PageId,
-) -> StorageResult<()> {
-    let mut pending = vec![root_page_id];
-    let mut visited = Vec::new();
-
-    while let Some(page_id) = pending.pop() {
-        if visited.contains(&page_id) {
-            continue;
-        }
-        visited.push(page_id);
-
-        let pin = page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        validate_btree_page_format(page.page(), page_id)?;
-
-        match read_page_kind(page.page(), page_id)? {
-            PageKind::RawLeaf => {}
-            PageKind::RawInterior => {
-                let interior = page.open::<Interior>()?;
-                for slot_index in 0..interior.slot_count() {
-                    let left_child = interior.cell(slot_index)?.left_child;
-                    pending.push(left_child);
-                }
-                pending.push(interior.rightmost_child());
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_btree_page_format(bytes: &[u8; PAGE_SIZE], page_id: PageId) -> StorageResult<()> {
-    page::validate_btree_page(bytes).map_err(|err| page_error_with_id(err, page_id))
-}
-
-fn page_error_with_id(err: PageError, page_id: PageId) -> StorageError {
+pub(super) fn page_error_with_id(err: PageError, page_id: PageId) -> StorageError {
     let mut err = StorageError::from(err);
     if let StorageError::Corruption(corruption) = &mut err {
         corruption.page_id = Some(page_id);

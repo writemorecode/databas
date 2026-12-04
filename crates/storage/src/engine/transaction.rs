@@ -11,12 +11,15 @@ use crate::{
     transaction_manager::TransactionSavepoint,
 };
 
-use super::{Storage, StorageRuntime};
+use super::{
+    Storage,
+    shared::{Journal, Shared},
+};
 
 /// A savepoint belongs to one transaction and one surviving undo prefix.
 #[derive(Clone, Debug)]
 pub struct Savepoint {
-    owner: Weak<StorageRuntime>,
+    owner: Weak<Shared>,
     mark: TransactionSavepoint,
 }
 
@@ -41,7 +44,10 @@ pub struct Transaction {
 
 impl Transaction {
     pub(super) fn begin(storage: Storage) -> StorageResult<Self> {
-        let id = storage.runtime.begin_transaction()?;
+        let id = {
+            let Journal { transactions, log } = &mut *storage.page_cache.shared().journal()?;
+            transactions.begin(log)?
+        };
         Ok(Self { storage, id, cleanup_on_drop: true, _exclusive: PhantomData })
     }
 
@@ -50,11 +56,11 @@ impl Transaction {
     }
 
     pub fn status(&self) -> StorageResult<TransactionStatus> {
-        self.storage.runtime.transaction_status(self.id)
+        Ok(self.journal()?.transactions.status(self.id))
     }
 
     pub fn tree(&self, root: TreeId) -> StorageResult<Tree<'_>> {
-        self.storage.runtime.require_readable_transaction(self.id)?;
+        self.journal()?.transactions.require_readable(self.id)?;
         self.storage.tree(root)
     }
 
@@ -89,35 +95,30 @@ impl Transaction {
     }
 
     pub fn savepoint(&self) -> StorageResult<Savepoint> {
-        let mark = self.storage.runtime.mutation_boundary(self.id)?;
-        Ok(Savepoint { owner: Arc::downgrade(&self.storage.runtime), mark })
+        let mark = self.journal()?.transactions.mutation_boundary(self.id)?;
+        Ok(Savepoint { owner: Arc::downgrade(self.storage.page_cache.shared()), mark })
     }
 
     pub fn rollback_to(&mut self, mark: &Savepoint) -> StorageResult<()> {
         if mark.mark.txn_id != self.id
-            || !Weak::ptr_eq(&mark.owner, &Arc::downgrade(&self.storage.runtime))
+            || !Weak::ptr_eq(&mark.owner, &Arc::downgrade(self.storage.page_cache.shared()))
         {
             return Err(StorageError::Internal(InternalError::InvariantViolation(
                 InvariantViolation::ForeignSavepoint { txn_id: self.id },
             )));
         }
-        crate::transaction_manager::rollback_to_savepoint(
-            &self.storage.runtime,
-            &self.storage.page_cache,
-            mark.mark,
-        )
+        crate::transaction_manager::rollback_to_savepoint(&self.storage.page_cache, mark.mark)
     }
 
     pub fn commit(&mut self) -> StorageResult<()> {
-        self.storage.runtime.commit_transaction(self.id)
+        self.storage
+            .page_cache
+            .shared()
+            .finish(self.id, crate::transaction_manager::Outcome::Commit)
     }
 
     pub fn rollback(&mut self) -> StorageResult<()> {
-        crate::transaction_manager::rollback_transaction(
-            &self.storage.runtime,
-            &self.storage.page_cache,
-            self.id,
-        )
+        crate::transaction_manager::rollback_transaction(&self.storage.page_cache, self.id)
     }
 
     /// Finish an outstanding outcome, or roll back unfinished work. A cleanup
@@ -133,16 +134,24 @@ impl Transaction {
             Ok(_) => self.rollback(),
             Err(error) => Err(error),
         };
-        if result.is_err() {
-            let _ = self.storage.runtime.abandon_transaction(self.id);
+        if result.is_err()
+            && let Ok(mut journal) = self.journal()
+        {
+            journal.transactions.abandon(self.id);
         }
         result
     }
 
+    fn journal(&self) -> StorageResult<std::sync::MutexGuard<'_, Journal>> {
+        self.storage.page_cache.shared().journal()
+    }
+
     fn mutate<T>(&self, work: impl FnOnce() -> StorageResult<T>) -> StorageResult<T> {
-        let boundary = self.storage.runtime.mutation_boundary(self.id)?;
+        let boundary = self.journal()?.transactions.mutation_boundary(self.id)?;
         work().inspect_err(|_| {
-            let _ = self.storage.runtime.mark_failed_prefix(boundary);
+            if let Ok(mut journal) = self.journal() {
+                let _ = journal.transactions.mark_failed_prefix(boundary);
+            }
         })
     }
 }

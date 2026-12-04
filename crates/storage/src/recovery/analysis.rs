@@ -1,6 +1,6 @@
 //! Validate transaction history and identify the loser chains before redo.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::error::{StorageError, StorageResult};
 use crate::log_manager::{
@@ -8,7 +8,7 @@ use crate::log_manager::{
 };
 
 pub(super) struct Analysis<'a> {
-    records: HashMap<Lsn, &'a RecoveryLogRecord>,
+    records: &'a [RecoveryLogRecord],
     losers: Vec<(TxnId, Lsn, Lsn)>,
 }
 
@@ -20,12 +20,11 @@ struct Transaction {
 
 impl<'a> Analysis<'a> {
     pub(super) fn new(records: &'a [RecoveryLogRecord]) -> StorageResult<Self> {
-        let index: HashMap<_, _> = records.iter().map(|record| (record.lsn, record)).collect();
         let oldest = records.first().map_or(ZERO_LSN, |record| record.lsn);
         let mut transactions = BTreeMap::<TxnId, Transaction>::new();
         for record in records {
             let previous = record.prev_lsn;
-            validate_link(record, previous, &index, oldest)?;
+            validate_link(record, previous, records, oldest)?;
             if record.txn_id == 0 || (matches!(record.kind, Kind::Begin) != (previous == ZERO_LSN))
             {
                 return Err(bad_chain(record, previous));
@@ -42,7 +41,7 @@ impl<'a> Analysis<'a> {
             state.completed = matches!(record.kind, Kind::Commit | Kind::Rollback);
 
             let next = undo_next(record);
-            validate_link(record, next, &index, oldest)?;
+            validate_link(record, next, records, oldest)?;
             if next > previous
                 || (!matches!(record.kind, Kind::Begin)
                     && (next == ZERO_LSN || state.begin.is_some_and(|begin| next < begin)))
@@ -63,22 +62,22 @@ impl<'a> Analysis<'a> {
             })?;
             losers.push((txn_id, begin, state.head));
         }
-        Ok(Self { records: index, losers })
+        Ok(Self { records, losers })
     }
 
     pub(super) fn restore_losers(
         self,
         transactions: &mut crate::transaction_manager::TransactionManager,
-        mut take_pending: impl FnMut(TxnId) -> BTreeMap<crate::PageId, bool>,
+        mut take_pending: impl FnMut(
+            TxnId,
+        )
+            -> BTreeMap<crate::PageId, crate::page_allocator::Allocation>,
     ) -> StorageResult<()> {
         for (txn_id, begin, last) in self.losers {
             let mut head = last;
             let mut chain = Vec::new();
             while head != begin {
-                let record = self
-                    .records
-                    .get(&head)
-                    .copied()
+                let record = super::record_at(self.records, head)
                     .ok_or(LogManagerError::InvalidChain { txn_id, lsn: head, link: head })?;
                 let next = undo_next(record);
                 chain.push((record, next));
@@ -103,11 +102,12 @@ pub(super) fn undo_next(record: &RecoveryLogRecord) -> Lsn {
 fn validate_link(
     record: &RecoveryLogRecord,
     link: Lsn,
-    index: &HashMap<Lsn, &RecoveryLogRecord>,
+    records: &[RecoveryLogRecord],
     oldest: Lsn,
 ) -> StorageResult<()> {
     if link >= record.lsn
-        || (link >= oldest && index.get(&link).is_none_or(|prior| prior.txn_id != record.txn_id))
+        || (link >= oldest
+            && super::record_at(records, link).is_none_or(|prior| prior.txn_id != record.txn_id))
     {
         return Err(bad_chain(record, link));
     }

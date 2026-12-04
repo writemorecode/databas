@@ -44,18 +44,11 @@ impl<'scope> Tree<'scope> {
     }
 
     pub fn get(&self, key: &[u8]) -> StorageResult<Option<Record>> {
-        self.check_incarnation()?;
-        self.cursor.get(key)
+        self.cursor.get(key, Some(self.incarnation))
     }
 
     pub fn scan(&self, bounds: KeyBounds, direction: Direction) -> Scan<'scope> {
         Scan { tree: self.clone(), bounds, direction, state: ScanState::Start }
-    }
-
-    fn check_incarnation(&self) -> StorageResult<()> {
-        self.cursor
-            .root_recovery()?
-            .require_incarnation(self.cursor.root_page_id(), self.incarnation)
     }
 
     fn epoch(&self) -> (u64, u64) {
@@ -84,19 +77,21 @@ impl Scan<'_> {
         let position = match &self.state {
             ScanState::Exhausted => return Ok(None),
             ScanState::Start => {
-                self.tree.check_incarnation()?;
                 let start = match self.direction {
                     Direction::Forward => &self.bounds.0,
                     Direction::Reverse => &self.bounds.1,
                 };
-                cursor.seek(start.as_ref().map(Vec::as_slice), self.direction)?
+                cursor.seek(
+                    start.as_ref().map(Vec::as_slice),
+                    self.direction,
+                    self.tree.incarnation,
+                )?
             }
             ScanState::Positioned { position, epoch: observed, .. } if epoch == *observed => {
                 cursor.step(*position, self.direction)?
             }
             ScanState::Positioned { last, .. } => {
-                self.tree.check_incarnation()?;
-                cursor.seek(Bound::Excluded(last), self.direction)?
+                cursor.seek(Bound::Excluded(last), self.direction, self.tree.incarnation)?
             }
         };
         if let Some(position) = position {

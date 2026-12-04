@@ -250,7 +250,7 @@ fn verify_checksum(page_id: PageId, buf: &[u8; PAGE_SIZE]) -> DiskManagerResult<
     Ok(())
 }
 
-fn page_end(page_id: PageId) -> DiskManagerResult<u64> {
+pub fn page_end(page_id: PageId) -> DiskManagerResult<u64> {
     page_id
         .checked_add(1)
         .and_then(|count| count.checked_mul(PAGE_SIZE as u64))
