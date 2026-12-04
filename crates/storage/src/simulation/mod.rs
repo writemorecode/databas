@@ -5,6 +5,7 @@ mod doublewrite;
 mod oracle;
 mod restart;
 mod runner;
+mod topology;
 mod workload;
 
 use std::{

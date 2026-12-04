@@ -59,6 +59,15 @@ impl StorageRuntime {
         allocator.validate_bounds(disk.page_count())
     }
 
+    #[cfg(feature = "simulation")]
+    pub(crate) fn simulation_allocated_pages(&self) -> StorageResult<Vec<PageId>> {
+        let allocator = Self::lock(&self.allocator, "page allocator")?;
+        let disk = Self::lock(&self.disk, "disk manager")?;
+        Ok((1..disk.page_count())
+            .filter(|&id| !PageAllocator::is_metadata(id) && allocator.is_allocated(id))
+            .collect())
+    }
+
     fn lock<'a, T>(mutex: &'a Mutex<T>, lock: &'static str) -> StorageResult<MutexGuard<'a, T>> {
         mutex.lock().map_err(|_poisoned| {
             StorageError::Internal(InternalError::SynchronizationPoisoned { lock })

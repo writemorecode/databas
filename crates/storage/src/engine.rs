@@ -222,6 +222,17 @@ impl Storage {
     pub fn validate_tree_page_formats(&self, root_page_id: PageId) -> StorageResult<()> {
         validate_tree_page_formats(&self.page_cache, root_page_id)
     }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn simulation_page(&self, page_id: PageId) -> StorageResult<[u8; crate::PAGE_SIZE]> {
+        let pin = self.page_cache.fetch_page(page_id)?;
+        Ok(*pin.read()?.page())
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn simulation_allocated_pages(&self) -> StorageResult<Vec<PageId>> {
+        self.runtime.simulation_allocated_pages()
+    }
 }
 
 fn initialize_header_page(disk_manager: &mut DiskManager) -> StorageResult<()> {
