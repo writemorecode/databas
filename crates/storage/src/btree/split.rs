@@ -1,9 +1,8 @@
 use crate::page::LeafCell;
-use std::borrow::Cow;
 
 use crate::error::{InternalError, InvariantViolation};
 
-use super::payload::{cell_corruption, materialize_payload};
+use super::payload::cell_corruption;
 use super::root::read_page_kind;
 use super::{
     ChildEntry, ChildSlotRef, CorruptionKind, Interior, LeafSplitCell, PAGE_SIZE, PageError,
@@ -153,95 +152,60 @@ impl TreeWriter {
         }
     }
 
-    /// Reads all leaf cells from a stable page snapshot.
-    fn read_leaf_cells_from_snapshot<'a>(
+    fn read_leaf_cells_from_snapshot(
+        snapshot: &[u8; PAGE_SIZE],
+    ) -> StorageResult<Vec<LeafSplitCell<'_>>> {
+        let leaf = RawLeaf::<Read<'_>>::open(snapshot)?;
+        (0..leaf.slot_count())
+            .map(|slot| {
+                let LeafCell { key_len, value_len, first_overflow_page_id, inline_range } =
+                    leaf.cell(slot)?;
+                Ok(LeafSplitCell::Stored {
+                    key_len,
+                    value_len,
+                    inline: &snapshot[inline_range],
+                    overflow: first_overflow_page_id,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn snapshot_leaf_pair_cells<'a>(
         &self,
-        leaf_page_id: PageId,
-        leaf_snapshot_bytes: &'a [u8; PAGE_SIZE],
-        leaf_snapshot: &RawLeaf<Read<'_>>,
+        left: PageId,
+        left_snapshot: &'a mut [u8; PAGE_SIZE],
+        right: PageId,
+        right_snapshot: &'a mut [u8; PAGE_SIZE],
     ) -> StorageResult<Vec<LeafSplitCell<'a>>> {
-        let mut cells = Vec::with_capacity(leaf_snapshot.slot_count() as usize);
-        for slot_index in 0..leaf_snapshot.slot_count() {
-            let LeafCell { key_len, value_len, first_overflow_page_id, inline_range } =
-                leaf_snapshot.cell(slot_index)?;
-            let inline_payload = &leaf_snapshot_bytes[inline_range];
-            let cell = match first_overflow_page_id {
-                None => {
-                    if inline_payload.len() != key_len + value_len {
-                        return Err(cell_corruption(
-                            leaf_page_id,
-                            CorruptionKind::CellLengthOutOfBounds,
-                        ));
-                    }
-                    let (key, value) = inline_payload.split_at(key_len);
-                    LeafSplitCell::borrowed(key, value)
+        *left_snapshot = *self.page_cache.fetch_page(left)?.read()?.page();
+        *right_snapshot = *self.page_cache.fetch_page(right)?.read()?.page();
+        let mut cells = Self::read_leaf_cells_from_snapshot(left_snapshot)?;
+        cells.extend(Self::read_leaf_cells_from_snapshot(right_snapshot)?);
+        Ok(cells)
+    }
+
+    pub(super) fn build_leaf_page(
+        &self,
+        cells: &[LeafSplitCell<'_>],
+        previous: Option<PageId>,
+        next: Option<PageId>,
+    ) -> StorageResult<[u8; PAGE_SIZE]> {
+        let mut image = [0; PAGE_SIZE];
+        let mut leaf = RawLeaf::<Write<'_>>::initialize(&mut image);
+        leaf.set_prev_page_id(previous);
+        leaf.set_next_page_id(next);
+        for cell in cells {
+            let slot = leaf.slot_count();
+            match cell {
+                LeafSplitCell::Stored { key_len, value_len, inline, overflow } => {
+                    leaf.insert_payload_at(slot, *key_len, *value_len, *overflow, inline)?;
                 }
-                Some(_) => {
-                    let mut payload = materialize_payload(
-                        &self.page_cache,
-                        leaf_page_id,
-                        inline_payload,
-                        first_overflow_page_id,
-                        key_len + value_len,
-                    )?;
-                    if payload.len() < key_len {
-                        return Err(cell_corruption(
-                            leaf_page_id,
-                            CorruptionKind::CellLengthOutOfBounds,
-                        ));
-                    }
-                    let value = payload.split_off(key_len);
-                    LeafSplitCell::owned(payload, value)
+                LeafSplitCell::New { key, value } => {
+                    self.insert_leaf_payload_at(&mut leaf, slot, key, value)?;
                 }
-            };
-            cells.push(cell);
+            }
         }
-        Ok(cells)
-    }
-
-    fn snapshot_leaf_cells<'a>(
-        &self,
-        page_id: PageId,
-        snapshot_bytes: &'a mut [u8; PAGE_SIZE],
-    ) -> StorageResult<Vec<LeafSplitCell<'a>>> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        {
-            let page = pin.read()?;
-            *snapshot_bytes = *page.page();
-        }
-        drop(pin);
-
-        let snapshot = RawLeaf::<Read<'_>>::open(snapshot_bytes)?;
-        self.read_leaf_cells_from_snapshot(page_id, snapshot_bytes, &snapshot)
-    }
-
-    fn snapshot_leaf_pair_cells<'a>(
-        &self,
-        first_page_id: PageId,
-        first_snapshot_bytes: &'a mut [u8; PAGE_SIZE],
-        second_page_id: PageId,
-        second_snapshot_bytes: &'a mut [u8; PAGE_SIZE],
-    ) -> StorageResult<Vec<LeafSplitCell<'a>>> {
-        let mut cells = self.snapshot_leaf_cells(first_page_id, first_snapshot_bytes)?;
-        cells.extend(self.snapshot_leaf_cells(second_page_id, second_snapshot_bytes)?);
-        Ok(cells)
-    }
-
-    pub(super) fn snapshot_leaf_pair_cells_sorted<'a>(
-        &self,
-        first_page_id: PageId,
-        first_snapshot_bytes: &'a mut [u8; PAGE_SIZE],
-        second_page_id: PageId,
-        second_snapshot_bytes: &'a mut [u8; PAGE_SIZE],
-    ) -> StorageResult<Vec<LeafSplitCell<'a>>> {
-        let mut cells = self.snapshot_leaf_pair_cells(
-            first_page_id,
-            first_snapshot_bytes,
-            second_page_id,
-            second_snapshot_bytes,
-        )?;
-        Self::sort_leaf_cells(&mut cells);
-        Ok(cells)
+        Ok(image)
     }
 
     /// Rebuilds a split leaf pair from ordered materialized cells.
@@ -253,61 +217,33 @@ impl TreeWriter {
         next_page_id: Option<PageId>,
         cells: &[LeafSplitCell<'_>],
     ) -> StorageResult<PendingSplit> {
-        let old_roots =
-            super::reclaim::overflow_roots(leaf_pin_guard.read()?.page(), leaf_page_id)?;
         let split_index = Self::choose_leaf_split_index(cells)?;
         let (left_cells, right_cells) = cells.split_at(split_index);
-        debug_assert!(!left_cells.is_empty() && !right_cells.is_empty());
-        debug_assert!(Self::leaf_cells_fit(left_cells) && Self::leaf_cells_fit(right_cells));
-        debug_assert!(
-            cells.windows(2).all(|pair| pair[0].key() < pair[1].key()),
-            "split cells must have strictly increasing keys"
-        );
-
-        let (right_page_id, right_page_guard) =
-            self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Leaf)?;
-        debug_assert_ne!(leaf_page_id, right_page_id, "split pages must be distinct");
-        drop(right_page_guard);
-
-        let mut left_page_image = [0; PAGE_SIZE];
-        let mut right_page_image = [0; PAGE_SIZE];
-        {
-            let mut leaf_page = RawLeaf::<Write<'_>>::initialize(&mut left_page_image);
-            let mut right_page = RawLeaf::<Write<'_>>::initialize(&mut right_page_image);
-
-            leaf_page.set_prev_page_id(prev_page_id);
-            leaf_page.set_next_page_id(Some(right_page_id));
-            right_page.set_prev_page_id(Some(leaf_page_id));
-            right_page.set_next_page_id(next_page_id);
-
-            for cell in left_cells {
-                let slot_index = leaf_page.slot_count();
-                self.insert_leaf_payload_at(&mut leaf_page, slot_index, cell.key(), cell.value())?;
-            }
-            for cell in right_cells {
-                let slot_index = right_page.slot_count();
-                self.insert_leaf_payload_at(&mut right_page, slot_index, cell.key(), cell.value())?;
-            }
-        }
-
-        let right_pin = self.page_cache.fetch_page(right_page_id)?;
-        right_pin.replace_body(self.txn_id, &right_page_image)?;
-        drop(right_pin);
-        leaf_pin_guard.replace_body(self.txn_id, &left_page_image)?;
-        super::reclaim::reclaim_chains(&self.page_cache, self.txn_id, old_roots)?;
-        self.mark_tree_mutated();
-
-        if let Some(next_page_id) = next_page_id {
-            self.set_leaf_prev_page_id(next_page_id, Some(right_page_id))?;
-        }
-
         let separator = left_cells
             .last()
             .ok_or(StorageError::Internal(InternalError::InvariantViolation(
                 InvariantViolation::EmptyLeafSplit,
             )))?
-            .key()
-            .to_vec();
+            .key(&self.page_cache, leaf_page_id)?;
+        let (right_page_id, right_page_guard) =
+            self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Leaf)?;
+        debug_assert_ne!(leaf_page_id, right_page_id, "split pages must be distinct");
+        drop(right_page_guard);
+
+        let left_page_image =
+            self.build_leaf_page(left_cells, prev_page_id, Some(right_page_id))?;
+        let right_page_image =
+            self.build_leaf_page(right_cells, Some(leaf_page_id), next_page_id)?;
+
+        let right_pin = self.page_cache.fetch_page(right_page_id)?;
+        right_pin.replace_body(self.txn_id, &right_page_image)?;
+        drop(right_pin);
+        leaf_pin_guard.replace_body(self.txn_id, &left_page_image)?;
+        self.mark_tree_mutated();
+
+        if let Some(next_page_id) = next_page_id {
+            self.set_leaf_prev_page_id(next_page_id, Some(right_page_id))?;
+        }
 
         Ok(PendingSplit { separator, left_page_id: leaf_page_id, right_page_id })
     }
@@ -319,62 +255,42 @@ impl TreeWriter {
     ) -> StorageResult<PendingSplit> {
         let snapshot = *pin.read()?.page();
         let leaf = RawLeaf::<Read<'_>>::open(&snapshot)?;
-        let cells = self.read_leaf_cells_from_snapshot(page_id, &snapshot, &leaf)?;
+        let cells = Self::read_leaf_cells_from_snapshot(&snapshot)?;
         self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells)
     }
 
-    /// Splits a full leaf page while inserting a new key/value cell.
-    pub(super) fn insert_with_leaf_page_split(
+    pub(super) fn split_leaf_with_edit(
         &self,
-        leaf_page_id: PageId,
-        leaf_pin_guard: &PinGuard,
+        page_id: PageId,
+        pin: &PinGuard,
+        target: super::SearchResult,
         key: &[u8],
         value: &[u8],
     ) -> StorageResult<PendingSplit> {
-        let leaf_snapshot_bytes = {
-            let leaf_guard = leaf_pin_guard.read()?;
-            *leaf_guard.page()
+        let snapshot = *pin.read()?.page();
+        let leaf = RawLeaf::<Read<'_>>::open(&snapshot)?;
+        let mut cells = Self::read_leaf_cells_from_snapshot(&snapshot)?;
+        let new = LeafSplitCell::New { key, value };
+        let overflow = match target {
+            super::SearchResult::InsertAt(slot) => {
+                cells.insert(usize::from(slot), new);
+                None
+            }
+            super::SearchResult::Found(slot) => {
+                let cell = cells.get_mut(usize::from(slot)).ok_or_else(|| {
+                    cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds)
+                })?;
+                std::mem::replace(cell, new).overflow()
+            }
         };
-        let leaf_snapshot = RawLeaf::<Read<'_>>::open(&leaf_snapshot_bytes)?;
-
-        let prev_page_id = leaf_snapshot.prev_page_id();
-        let next_page_id = leaf_snapshot.next_page_id();
-        let mut cells =
-            self.read_leaf_cells_from_snapshot(leaf_page_id, &leaf_snapshot_bytes, &leaf_snapshot)?;
-
-        let idx = match cells.binary_search_by(|cell| cell.key().cmp(key)) {
-            Ok(_) => return Err(PageError::DuplicateKey.into()),
-            Err(insert_index) => insert_index,
-        };
-        cells.insert(idx, LeafSplitCell::owned(key.to_vec(), value.to_vec()));
-
-        self.split_leaf_cells(leaf_page_id, leaf_pin_guard, prev_page_id, next_page_id, &cells)
-    }
-
-    /// Splits a full leaf page while replacing one existing cell value.
-    pub(super) fn update_with_leaf_page_split(
-        &self,
-        leaf_page_id: PageId,
-        leaf_pin_guard: &PinGuard,
-        slot_index: u16,
-        value: &[u8],
-    ) -> StorageResult<PendingSplit> {
-        let leaf_snapshot_bytes = {
-            let leaf_guard = leaf_pin_guard.read()?;
-            *leaf_guard.page()
-        };
-        let leaf_snapshot = RawLeaf::<Read<'_>>::open(&leaf_snapshot_bytes)?;
-
-        let prev_page_id = leaf_snapshot.prev_page_id();
-        let next_page_id = leaf_snapshot.next_page_id();
-        let mut cells =
-            self.read_leaf_cells_from_snapshot(leaf_page_id, &leaf_snapshot_bytes, &leaf_snapshot)?;
-        let target = cells
-            .get_mut(slot_index as usize)
-            .ok_or_else(|| cell_corruption(leaf_page_id, CorruptionKind::CellLengthOutOfBounds))?;
-        target.value = Cow::Owned(value.to_vec());
-
-        self.split_leaf_cells(leaf_page_id, leaf_pin_guard, prev_page_id, next_page_id, &cells)
+        let split =
+            self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells)?;
+        super::reclaim::reclaim_chains(
+            &self.page_cache,
+            self.txn_id,
+            overflow.into_iter().collect(),
+        )?;
+        Ok(split)
     }
 
     /// Splits a full interior page while inserting a propagated separator.
