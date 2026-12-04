@@ -261,6 +261,14 @@ impl TreeCursor {
         left_child: PageId,
         key: &[u8],
     ) -> StorageResult<u16> {
+        let (overflow, inline) = self.prepare_interior_payload(key)?;
+        Ok(interior.insert_payload_at(slot_index, left_child, key.len(), overflow, inline)?)
+    }
+
+    pub(super) fn prepare_interior_payload<'a>(
+        &self,
+        key: &'a [u8],
+    ) -> StorageResult<(Option<PageId>, &'a [u8])> {
         self.checked_payload_len(key.len())?;
         let (first_overflow_page_id, inline_payload): (Option<PageId>, &[u8]) =
             if payload_uses_overflow(key.len()) {
@@ -283,13 +291,7 @@ impl TreeCursor {
             } else {
                 (None, key)
             };
-        Ok(interior.insert_payload_at(
-            slot_index,
-            left_child,
-            key.len(),
-            first_overflow_page_id,
-            inline_payload,
-        )?)
+        Ok((first_overflow_page_id, inline_payload))
     }
 
     pub(super) fn missing_child_max_key_error(page_id: PageId) -> StorageError {
@@ -323,16 +325,12 @@ impl TreeCursor {
             (slot_index, page.total_reclaimable_space()? >= needed, page.slot_count())
         };
         if has_capacity {
-            let inserted_new_leaf_max;
-            {
-                let mut leaf_guard = leaf_pin_guard.write(self.txn_id)?;
-                let cell = self.prepare_logged_leaf_payload(key, value)?;
-                leaf_guard.apply_leaf(LeafOperation::Insert { slot: slot_index, cell })?;
-                self.mark_tree_mutated();
-                inserted_new_leaf_max = slot_index == old_slot_count;
-            }
+            let cell = self.prepare_logged_leaf_payload(key, value)?;
+            leaf_pin_guard
+                .apply_leaf(self.txn_id, LeafOperation::Insert { slot: slot_index, cell })?;
+            self.mark_tree_mutated();
             drop(leaf_pin_guard);
-            if inserted_new_leaf_max {
+            if slot_index == old_slot_count {
                 self.refresh_insert_path_after_leaf_max_change(&tree_path, key)?;
             }
             return Ok(());
@@ -366,20 +364,18 @@ impl TreeCursor {
         };
 
         if has_capacity {
-            {
-                let mut leaf_guard = leaf_pin_guard.write(self.txn_id)?;
-                let old_overflow =
-                    leaf_guard.open_mut::<Leaf>()?.cell(slot_index)?.first_overflow_page_id;
-                let cell = self.prepare_logged_leaf_payload(key, value)?;
-                leaf_guard.apply_leaf(LeafOperation::Replace { slot: slot_index, cell })?;
-                super::reclaim::reclaim_chains(
-                    &self.page_cache,
-                    self.txn_id,
-                    old_overflow.into_iter().collect(),
-                )?;
-                self.mark_tree_mutated();
-            }
+            let old_overflow =
+                leaf_pin_guard.read()?.open::<Leaf>()?.cell(slot_index)?.first_overflow_page_id;
+            let cell = self.prepare_logged_leaf_payload(key, value)?;
+            leaf_pin_guard
+                .apply_leaf(self.txn_id, LeafOperation::Replace { slot: slot_index, cell })?;
             drop(leaf_pin_guard);
+            super::reclaim::reclaim_chains(
+                &self.page_cache,
+                self.txn_id,
+                old_overflow.into_iter().collect(),
+            )?;
+            self.mark_tree_mutated();
             self.refresh_path_separators(&tree_path)?;
             return Ok(());
         }
@@ -417,16 +413,15 @@ impl TreeCursor {
             SearchResult::Found(slot_index) => slot_index,
             SearchResult::InsertAt(_) => return Err(PageError::KeyNotFound.into()),
         };
+        let pin = self.page_cache.fetch_page(leaf_page_id)?;
         let (old_overflow, empty) = {
-            let leaf_pin_guard = self.page_cache.fetch_page(leaf_page_id)?;
-            let mut leaf_guard = leaf_pin_guard.write(self.txn_id)?;
-            let leaf = leaf_guard.open_mut::<Leaf>()?;
-            let old_overflow = leaf.cell(slot_index)?.first_overflow_page_id;
-            let empty = leaf.slot_count() == 1;
-            leaf_guard.apply_leaf(LeafOperation::Delete { slot: slot_index })?;
-            self.mark_tree_mutated();
-            (old_overflow, empty)
+            let page = pin.read()?;
+            let leaf = page.open::<Leaf>()?;
+            (leaf.cell(slot_index)?.first_overflow_page_id, leaf.slot_count() == 1)
         };
+        pin.apply_leaf(self.txn_id, LeafOperation::Delete { slot: slot_index })?;
+        drop(pin);
+        self.mark_tree_mutated();
         super::reclaim::reclaim_chains(
             &self.page_cache,
             self.txn_id,

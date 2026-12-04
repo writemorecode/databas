@@ -2,8 +2,8 @@
 
 use super::root::read_page_kind;
 use super::{
-    ChildSlotRef, Interior, Leaf, PageError, PageId, PageKind, PathFrame, PendingSplit,
-    StorageResult, TreeCursor,
+    ChildSlotRef, Interior, PageError, PageId, PageKind, PathFrame, PendingSplit, StorageResult,
+    TreeCursor,
 };
 
 impl TreeCursor {
@@ -31,9 +31,7 @@ impl TreeCursor {
             *child_page.page()
         };
 
-        let mut root_guard = pin.write(self.txn_id)?;
-        *root_guard.page_mut() = child_snapshot;
-        drop(root_guard);
+        pin.replace_body(self.txn_id, &child_snapshot)?;
         drop(child_pin);
         self.page_cache.dealloc_page(self.txn_id, child_page_id)?;
 
@@ -43,20 +41,15 @@ impl TreeCursor {
 
     fn clear_root_sibling_links(&self, root_page_id: PageId) -> StorageResult<()> {
         let pin = self.page_cache.fetch_page(root_page_id)?;
-        let mut guard = pin.write(self.txn_id)?;
-        match read_page_kind(guard.page(), root_page_id)? {
-            PageKind::RawLeaf => {
-                let mut leaf = guard.open_mut::<Leaf>()?;
-                leaf.set_prev_page_id(None);
-                leaf.set_next_page_id(None);
-            }
-            PageKind::RawInterior => {
-                let mut interior = guard.open_mut::<Interior>()?;
-                interior.set_prev_page_id(None);
-                interior.set_next_page_id(None);
-            }
-        }
-        Ok(())
+        pin.edit_body(self.txn_id, |bytes| {
+            use crate::page::format::{
+                NEXT_PAGE_ID_OFFSET, PREV_PAGE_ID_OFFSET, write_optional_u64,
+            };
+            read_page_kind(bytes, root_page_id)?;
+            write_optional_u64(bytes, PREV_PAGE_ID_OFFSET, None);
+            write_optional_u64(bytes, NEXT_PAGE_ID_OFFSET, None);
+            Ok(())
+        })
     }
 
     /// Refreshes separators along the still-reachable delete path.

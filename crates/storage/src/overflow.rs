@@ -76,14 +76,12 @@ pub fn write_chain_from_slices(
     while !first.is_empty() || !second.is_empty() {
         let (page_id, pin) =
             page_cache.new_page(txn_id, crate::page_recovery::PageInitKind::Overflow)?;
-        {
-            let mut page = pin.write(txn_id)?;
-
+        pin.edit_body(txn_id, |page| {
             let mut write_offset = HEADER_SIZE;
             while write_offset < PAGE_CONTENT_END && (!first.is_empty() || !second.is_empty()) {
                 let source = if !first.is_empty() { first } else { second };
                 let take = source.len().min(PAGE_CONTENT_END - write_offset);
-                page.page_mut()[write_offset..write_offset + take].copy_from_slice(&source[..take]);
+                page[write_offset..write_offset + take].copy_from_slice(&source[..take]);
                 write_offset += take;
                 if !first.is_empty() {
                     first = &first[take..];
@@ -91,7 +89,8 @@ pub fn write_chain_from_slices(
                     second = &second[take..];
                 }
             }
-        }
+            Ok(())
+        })?;
         drop(pin);
 
         if first_page_id.is_none() {
@@ -99,13 +98,11 @@ pub fn write_chain_from_slices(
         }
         if let Some(previous_page_id) = previous_page_id {
             let previous_pin = page_cache.fetch_page(previous_page_id)?;
-            let mut previous_page = previous_pin.write(txn_id)?;
-            next_page_id(previous_page_id, previous_page.page())?;
-            format::write_optional_u64(
-                previous_page.page_mut(),
-                format::NEXT_PAGE_ID_OFFSET,
-                Some(page_id),
-            );
+            previous_pin.edit_body(txn_id, |bytes| {
+                next_page_id(previous_page_id, bytes)?;
+                format::write_optional_u64(bytes, format::NEXT_PAGE_ID_OFFSET, Some(page_id));
+                Ok(())
+            })?;
         }
         previous_page_id = Some(page_id);
     }

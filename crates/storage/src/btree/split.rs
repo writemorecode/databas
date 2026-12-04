@@ -6,7 +6,7 @@ use crate::error::{InternalError, InvariantViolation};
 use super::payload::{cell_corruption, materialize_payload};
 use super::root::read_page_kind;
 use super::{
-    ChildEntry, ChildSlotRef, CorruptionKind, Interior, Leaf, LeafSplitCell, PAGE_SIZE, PageError,
+    ChildEntry, ChildSlotRef, CorruptionKind, Interior, LeafSplitCell, PAGE_SIZE, PageError,
     PageId, PageKind, PathFrame, PendingSplit, PinGuard, RawInterior, RawLeaf, Read, StorageError,
     StorageResult, TreeCursor, Write, page,
 };
@@ -68,21 +68,24 @@ impl TreeCursor {
         };
 
         if has_capacity {
-            let mut interior_guard = interior_page_guard.write(self.txn_id)?;
-            let mut interior_page = interior_guard.open_mut::<Interior>()?;
-            let inserted_slot_index = self.insert_interior_payload_at(
-                &mut interior_page,
-                insert_slot_index,
-                pending.left_page_id,
-                &pending.separator,
-            )?;
-            Self::update_interior_child_ref(
-                &mut interior_page,
-                parent_frame.child_ref,
-                inserted_slot_index,
-                pending.right_page_id,
-            )
-            .map(|()| None)
+            let (overflow, inline) = self.prepare_interior_payload(&pending.separator)?;
+            interior_page_guard.edit_body(self.txn_id, |bytes| {
+                let mut interior = RawInterior::<Write<'_>>::open(bytes)?;
+                let inserted_slot = interior.insert_payload_at(
+                    insert_slot_index,
+                    pending.left_page_id,
+                    pending.separator.len(),
+                    overflow,
+                    inline,
+                )?;
+                Self::update_interior_child_ref(
+                    &mut interior,
+                    parent_frame.child_ref,
+                    inserted_slot,
+                    pending.right_page_id,
+                )
+            })?;
+            Ok(None)
         } else {
             drop(interior_page_guard);
             self.insert_with_interior_page_split(parent_frame, pending).map(Some)
@@ -287,21 +290,15 @@ impl TreeCursor {
             }
         }
 
-        {
-            let right_page_guard = self.page_cache.fetch_page(right_page_id)?;
-            let mut leaf_guard = leaf_pin_guard.write(self.txn_id)?;
-            let mut right_guard = right_page_guard.write(self.txn_id)?;
-            *leaf_guard.page_mut() = left_page_image;
-            *right_guard.page_mut() = right_page_image;
-        }
+        let right_pin = self.page_cache.fetch_page(right_page_id)?;
+        right_pin.replace_body(self.txn_id, &right_page_image)?;
+        drop(right_pin);
+        leaf_pin_guard.replace_body(self.txn_id, &left_page_image)?;
         super::reclaim::reclaim_chains(&self.page_cache, self.txn_id, old_roots)?;
         self.mark_tree_mutated();
 
         if let Some(next_page_id) = next_page_id {
-            let next_page_guard = self.page_cache.fetch_page(next_page_id)?;
-            let mut next_guard = next_page_guard.write(self.txn_id)?;
-            let mut next_page = next_guard.open_mut::<Leaf>()?;
-            next_page.set_prev_page_id(Some(right_page_id));
+            self.set_leaf_prev_page_id(next_page_id, Some(right_page_id))?;
         }
 
         let separator = left_cells
@@ -428,10 +425,7 @@ impl TreeCursor {
         )?;
 
         if let Some(next_page_id) = next_page_id {
-            let next_page_guard = self.page_cache.fetch_page(next_page_id)?;
-            let mut next_guard = next_page_guard.write(self.txn_id)?;
-            let mut next_page = next_guard.open_mut::<Interior>()?;
-            next_page.set_prev_page_id(Some(right_page_id));
+            self.set_interior_prev_page_id(next_page_id, Some(right_page_id))?;
         }
 
         Ok(PendingSplit {
@@ -457,18 +451,14 @@ impl TreeCursor {
 
         let left_kind = super::root::read_page_kind(&root_snapshot, root_page_id)?.into();
         let (left_page_id, left_page_pin) = self.page_cache.new_page(self.txn_id, left_kind)?;
-        {
-            let mut left_guard = left_page_pin.write(self.txn_id)?;
-            *left_guard.page_mut() = root_snapshot;
-        }
+        left_page_pin.replace_body(self.txn_id, &root_snapshot)?;
         self.relink_copied_root_left_child(left_page_id, pending.right_page_id)?;
 
-        let mut root_guard = root_pin.write(self.txn_id)?;
-        let mut root_page = RawInterior::<Write<'_>>::initialize_with_rightmost(
-            root_guard.page_mut(),
-            pending.right_page_id,
-        );
+        let mut image = [0; PAGE_SIZE];
+        let mut root_page =
+            RawInterior::<Write<'_>>::initialize_with_rightmost(&mut image, pending.right_page_id);
         self.insert_interior_payload_at(&mut root_page, 0, left_page_id, &pending.separator)?;
+        root_pin.replace_body(self.txn_id, &image)?;
         Ok(())
     }
 
@@ -478,25 +468,22 @@ impl TreeCursor {
         right_page_id: PageId,
     ) -> StorageResult<()> {
         let left_pin = self.page_cache.fetch_page(left_page_id)?;
-        let mut left_guard = left_pin.write(self.txn_id)?;
-        match read_page_kind(left_guard.page(), left_page_id)? {
-            PageKind::RawLeaf => {
-                {
-                    let mut leaf = left_guard.open_mut::<Leaf>()?;
-                    leaf.set_prev_page_id(None);
-                    leaf.set_next_page_id(Some(right_page_id));
-                }
-                self.set_leaf_prev_page_id(right_page_id, Some(left_page_id))?;
-            }
+        let kind = read_page_kind(left_pin.read()?.page(), left_page_id)?;
+        match kind {
+            PageKind::RawLeaf => self.set_leaf_prev_page_id(right_page_id, Some(left_page_id))?,
             PageKind::RawInterior => {
-                {
-                    let mut interior = left_guard.open_mut::<Interior>()?;
-                    interior.set_prev_page_id(None);
-                    interior.set_next_page_id(Some(right_page_id));
-                }
-                self.set_interior_prev_page_id(right_page_id, Some(left_page_id))?;
+                self.set_interior_prev_page_id(right_page_id, Some(left_page_id))?
             }
         }
+        left_pin.edit_body(self.txn_id, |bytes| {
+            page::format::write_optional_u64(bytes, page::format::PREV_PAGE_ID_OFFSET, None);
+            page::format::write_optional_u64(
+                bytes,
+                page::format::NEXT_PAGE_ID_OFFSET,
+                Some(right_page_id),
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 }

@@ -1,20 +1,5 @@
-//! Shared page cache with explicit pin and page-access guards.
-//!
-//! [`PageCache`] is a cheap-to-clone handle that shares cache state through
-//! [`Arc`]. The cache uses synchronized interior
-//! mutability to allow multiple concurrent pins without requiring a mutable
-//! borrow of the cache handle itself.
-//!
-//! The cache distinguishes between two kinds of ownership:
-//!
-//! - [`PinGuard`] keeps a frame resident in the cache and prevents eviction.
-//! - [`PageReadGuard`] and [`PageWriteGuard`] provide temporary access to the
-//!   page bytes stored in a pinned frame.
-//!
-//! This split makes the ownership model explicit: pinning controls residency,
-//! while read and write guards control access to the page contents. Dropping a
-//! [`PinGuard`] decrements the frame pin count. Dirty pages are written only by
-//! explicit flushes or eviction.
+//! Shared page cache. A pin keeps a frame resident while read guards borrow its
+//! bytes. Edits append to WAL before installing bytes under the frame latch.
 
 use std::{
     collections::{HashMap, TryReserveError},
@@ -33,13 +18,13 @@ use thiserror::Error;
 use crate::error::{InternalError, InvariantViolation, StorageError, StorageResult};
 use crate::log_manager::{LogManagerError, ZERO_LSN};
 use crate::logical_undo::LogicalUndo;
-use crate::page::{NodeMarker, Page, PageResult, Read, Write};
+use crate::page::{NodeMarker, Page, PageResult, Read};
 use crate::page_operation::LeafOperation;
 use crate::page_recovery::{PageInitKind, PageRecovery};
 use crate::page_replacement::ClockPolicy;
 use crate::storage_runtime::StorageRuntime;
 use crate::transaction_manager::{ActionBoundary, PageRestore, TransactionSavepoint, UndoStep};
-use crate::{PAGE_SIZE, PageId, TxnId};
+use crate::{PAGE_SIZE, PageId, TxnId, types::PAGE_CONTENT_END};
 
 #[derive(Debug, Error)]
 pub enum PageCacheError {
@@ -172,8 +157,7 @@ impl PageCacheInner {
 /// Cloning the handle shares the same cache state through [`Arc`]. The handle
 /// itself does not represent a pin or a page borrow; it only provides access to
 /// cache operations. Use [`PinGuard`] to keep pages resident and use
-/// [`PageReadGuard`] or [`PageWriteGuard`] for temporary access to the page
-/// bytes.
+/// [`PageReadGuard`] for temporary access to the page bytes.
 pub struct PageCache {
     inner: Arc<PageCacheInner>,
 }
@@ -597,8 +581,7 @@ impl PageCache {
 ///
 /// Holding a `PinGuard` increments the frame pin count and guarantees that the
 /// underlying frame cannot be selected for eviction. A pin does not itself
-/// expose the page bytes. Call [`PinGuard::read`] or [`PinGuard::write`] to
-/// borrow the page contents temporarily.
+/// expose the page bytes. Call [`PinGuard::read`] to borrow them temporarily.
 ///
 /// Dropping the guard decrements the frame pin count.
 pub struct PinGuard {
@@ -627,37 +610,75 @@ impl PinGuard {
         Ok(PageReadGuard { page })
     }
 
-    /// Borrows the pinned page mutably and marks it dirty immediately.
-    ///
-    /// Mutable access fails while any read or write guard is active for the
-    /// same frame. Acquiring a write guard marks the frame dirty even if the
-    /// caller later decides not to mutate the page bytes.
-    pub(crate) fn write(&self, txn_id: Option<TxnId>) -> PageCacheResult<PageWriteGuard<'_>> {
-        let txn_id = mutation_txn(txn_id).map_err(runtime_error)?;
-        self.page_cache.runtime.validate_transaction_write(txn_id).map_err(runtime_error)?;
+    pub(crate) fn apply_leaf(
+        &self,
+        txn_id: Option<TxnId>,
+        operation: LeafOperation,
+    ) -> StorageResult<()> {
+        self.edit(txn_id, |after| {
+            operation.apply(after)?;
+            Ok(Some(operation))
+        })
+    }
+
+    pub(crate) fn replace_body(
+        &self,
+        txn_id: Option<TxnId>,
+        image: &[u8; PAGE_SIZE],
+    ) -> StorageResult<()> {
+        self.edit_body(txn_id, |after| {
+            after[..PAGE_CONTENT_END].copy_from_slice(&image[..PAGE_CONTENT_END]);
+            Ok(())
+        })
+    }
+
+    /// Edit scratch bytes while the destination is latched. The closure must
+    /// operate only on those bytes.
+    pub(crate) fn edit_body(
+        &self,
+        txn_id: Option<TxnId>,
+        edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> StorageResult<()>,
+    ) -> StorageResult<()> {
+        self.edit(txn_id, |after| {
+            edit(after)?;
+            Ok(None)
+        })
+    }
+
+    fn edit(
+        &self,
+        txn_id: Option<TxnId>,
+        edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> StorageResult<Option<LeafOperation>>,
+    ) -> StorageResult<()> {
+        let txn_id = mutation_txn(txn_id)?;
+        let runtime = &self.page_cache.runtime;
+        runtime.validate_transaction_write(txn_id)?;
         let frame = &self.page_cache.frames[self.frame_id];
         debug_assert_eq!(frame.page_id(), Some(self.page_id), "pinned frame changed owner");
-        let page = try_write_page_data(&frame.data, self.page_id)?;
+        let mut page = try_write_page_data(&frame.data, self.page_id)?;
         let before = *page;
-        let was_dirty = frame.dirty.load(Ordering::Acquire);
-        if !was_dirty {
-            // An in-flight guard may straddle checkpoint capture. Its actual
-            // update LSN cannot precede this conservative pre-logging bound.
-            let oldest_unflushed_lsn =
-                self.page_cache.runtime.next_wal_lsn().map_err(runtime_error)?;
-            frame.oldest_unflushed_lsn.store(oldest_unflushed_lsn, Ordering::Release);
+        let mut after = before;
+        let leaf_redo = edit(&mut after)?;
+        if after[..PAGE_CONTENT_END] == before[..PAGE_CONTENT_END] {
+            return Ok(());
         }
-        frame.dirty.store(true, Ordering::Release);
-        Ok(PageWriteGuard {
-            page,
-            before,
-            was_dirty,
-            runtime: Arc::clone(&self.page_cache.runtime),
-            frame,
-            page_id: self.page_id,
+        after[PAGE_CONTENT_END..].copy_from_slice(&before[PAGE_CONTENT_END..]);
+        runtime.record_page_update(
             txn_id,
-            leaf_redo: None,
-        })
+            self.page_id,
+            &before,
+            after,
+            leaf_redo,
+            |lsn, mut after| {
+                PageRecovery::stamp_lsn(&mut after, lsn);
+                *page = after;
+                frame.lsn.store(lsn, Ordering::Release);
+                if !frame.dirty.load(Ordering::Acquire) {
+                    frame.oldest_unflushed_lsn.store(lsn, Ordering::Release);
+                    frame.dirty.store(true, Ordering::Release);
+                }
+            },
+        )
     }
 }
 
@@ -700,92 +721,5 @@ impl PageReadGuard<'_> {
         N: NodeMarker,
     {
         Page::<Read<'_>, N>::open(self.page())
-    }
-}
-
-/// Mutable page-byte borrow for a pinned frame.
-///
-/// `PageWriteGuard` owns the active mutable borrow of the page bytes. Only one
-/// write guard may exist for a frame at a time, and no read guards may coexist
-/// with it. Creating a write guard marks the frame dirty immediately.
-pub struct PageWriteGuard<'a> {
-    page: RwLockWriteGuard<'a, [u8; PAGE_SIZE]>,
-    before: [u8; PAGE_SIZE],
-    was_dirty: bool,
-    runtime: Arc<StorageRuntime>,
-    frame: &'a Frame,
-    page_id: PageId,
-    txn_id: TxnId,
-    leaf_redo: Option<LeafOperation>,
-}
-
-impl PageWriteGuard<'_> {
-    /// Returns the pinned page bytes immutably.
-    pub(crate) fn page(&self) -> &[u8; PAGE_SIZE] {
-        &self.page
-    }
-
-    /// Returns the pinned page bytes mutably.
-    pub(crate) fn page_mut(&mut self) -> &mut [u8; PAGE_SIZE] {
-        // An arbitrary write can no longer be reproduced by one typed op.
-        self.leaf_redo = None;
-        &mut self.page
-    }
-
-    /// Execute a single physiological leaf mutation. The same operation can
-    /// be logged if it accounts for every byte changed by this guard.
-    pub(crate) fn apply_leaf(&mut self, operation: LeafOperation) -> PageResult<()> {
-        let pristine = *self.page == self.before;
-        self.leaf_redo = None;
-        operation.apply(&mut self.page)?;
-        if pristine {
-            self.leaf_redo = Some(operation);
-        }
-        Ok(())
-    }
-
-    /// Opens a typed mutable view over the page bytes.
-    pub(crate) fn open_mut<N>(&mut self) -> PageResult<Page<Write<'_>, N>>
-    where
-        N: NodeMarker,
-    {
-        Page::<Write<'_>, N>::open(self.page_mut())
-    }
-}
-
-impl Drop for PageWriteGuard<'_> {
-    fn drop(&mut self) {
-        // Rebuilds can replace all bytes, but neither a split nor a copy from
-        // another page can replace the destination's recovery identity.
-        PageRecovery::read(&self.before).write(&mut self.page);
-        self.page[crate::types::PAGE_CHECKSUM_OFFSET..].fill(0);
-        if *self.page == self.before {
-            self.frame.dirty.store(self.was_dirty, Ordering::Release);
-            if !self.was_dirty {
-                self.frame.oldest_unflushed_lsn.store(ZERO_LSN, Ordering::Release);
-            }
-            return;
-        }
-
-        match self.runtime.record_page_update(
-            self.txn_id,
-            self.page_id,
-            &self.before,
-            &self.page,
-            self.leaf_redo.take(),
-        ) {
-            Ok(lsn) => {
-                PageRecovery::stamp_lsn(&mut self.page, lsn);
-                self.frame.lsn.store(lsn, Ordering::Release);
-                if !self.was_dirty {
-                    self.frame.oldest_unflushed_lsn.store(lsn, Ordering::Release);
-                }
-            }
-            Err(_) => {
-                *self.page = self.before;
-                self.frame.dirty.store(self.was_dirty, Ordering::Release);
-                let _ = self.runtime.record_transaction_failure(self.txn_id);
-            }
-        }
     }
 }

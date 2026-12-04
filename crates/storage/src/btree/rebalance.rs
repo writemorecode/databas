@@ -320,15 +320,15 @@ impl TreeCursor {
     ) -> StorageResult<()> {
         let pin = self.page_cache.fetch_page(page_id)?;
         let old_roots = super::reclaim::overflow_roots(pin.read()?.page(), page_id)?;
-        let mut guard = pin.write(self.txn_id)?;
-        let mut leaf = RawLeaf::<Write<'_>>::initialize(guard.page_mut());
+        let mut image = [0; PAGE_SIZE];
+        let mut leaf = RawLeaf::<Write<'_>>::initialize(&mut image);
         leaf.set_prev_page_id(prev_page_id);
         leaf.set_next_page_id(next_page_id);
         for cell in cells {
             let slot_index = leaf.slot_count();
             self.insert_leaf_payload_at(&mut leaf, slot_index, cell.key(), cell.value())?;
         }
-        drop(guard);
+        pin.replace_body(self.txn_id, &image)?;
         drop(pin);
         super::reclaim::reclaim_chains(&self.page_cache, self.txn_id, old_roots)
     }
@@ -385,9 +385,7 @@ impl TreeCursor {
 
         let pin = self.page_cache.fetch_page(page_id)?;
         let old_roots = super::reclaim::overflow_roots(pin.read()?.page(), page_id)?;
-        let mut guard = pin.write(self.txn_id)?;
-        *guard.page_mut() = page_image;
-        drop(guard);
+        pin.replace_body(self.txn_id, &page_image)?;
         drop(pin);
         super::reclaim::reclaim_chains(&self.page_cache, self.txn_id, old_roots)
     }
@@ -450,10 +448,10 @@ impl TreeCursor {
         prev_page_id: Option<PageId>,
     ) -> StorageResult<()> {
         let pin = self.page_cache.fetch_page(page_id)?;
-        let mut guard = pin.write(self.txn_id)?;
-        let mut leaf = guard.open_mut::<Leaf>()?;
-        leaf.set_prev_page_id(prev_page_id);
-        Ok(())
+        pin.edit_body(self.txn_id, |bytes| {
+            RawLeaf::<Write<'_>>::open(bytes)?.set_prev_page_id(prev_page_id);
+            Ok(())
+        })
     }
 
     /// Updates the previous-sibling link for an interior page.
@@ -463,10 +461,10 @@ impl TreeCursor {
         prev_page_id: Option<PageId>,
     ) -> StorageResult<()> {
         let pin = self.page_cache.fetch_page(page_id)?;
-        let mut guard = pin.write(self.txn_id)?;
-        let mut interior = guard.open_mut::<Interior>()?;
-        interior.set_prev_page_id(prev_page_id);
-        Ok(())
+        pin.edit_body(self.txn_id, |bytes| {
+            RawInterior::<Write<'_>>::open(bytes)?.set_prev_page_id(prev_page_id);
+            Ok(())
+        })
     }
 
     /// Removes `child_page_id` from `parent_page_id` and rewrites the parent.
