@@ -6,10 +6,16 @@
 //! Live rollback and restart walk the same undo stack and log before installing
 //! page compensation. Pending installation is a checkpoint dependency.
 
+mod undo;
+
+pub use undo::{rollback_to_savepoint, rollback_transaction, undo_restart_losers};
+
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{InternalError, InvariantViolation, StorageError, StorageResult};
-use crate::log_manager::{LogManager, LogRecordKind as Kind, Lsn, RecoveryLogRecord, TxnId};
+use crate::log_manager::{
+    LogManager, LogRecordKind as Kind, Lsn, RecoveryLogRecord, TxnId, ZERO_LSN,
+};
 use crate::logical_undo::LogicalUndo;
 use crate::page_operation::{LeafOperation, PageOperation};
 use crate::page_patch::PagePatch;
@@ -97,6 +103,7 @@ enum InverseState {
 #[derive(Debug)]
 struct ActiveTransaction {
     begin_lsn: Lsn,
+    head: Lsn,
     undo: Vec<UndoEntry>,
     // The final state to publish at Commit or Rollback. The physical bitmap
     // keeps all reservations until the outcome is durable.
@@ -111,6 +118,7 @@ impl ActiveTransaction {
     fn new(begin_lsn: Lsn, allocation_states: BTreeMap<PageId, bool>) -> Self {
         Self {
             begin_lsn,
+            head: begin_lsn,
             undo: Vec::new(),
             allocation_states,
             poisoned: false,
@@ -118,6 +126,11 @@ impl ActiveTransaction {
             pending_restore: None,
             open_action: None,
         }
+    }
+    fn append(&mut self, log: &mut LogManager, txn_id: TxnId, kind: &Kind) -> StorageResult<Lsn> {
+        let lsn = log.append_record(txn_id, self.head, kind)?;
+        self.head = lsn;
+        Ok(lsn)
     }
 }
 
@@ -141,11 +154,13 @@ impl TransactionManager {
         &mut self,
         txn_id: TxnId,
         begin_lsn: Lsn,
+        head: Lsn,
         pending: BTreeMap<PageId, bool>,
         chain: Vec<(&RecoveryLogRecord, Lsn)>,
     ) {
         let mut active = ActiveTransaction::new(begin_lsn, pending);
         active.poisoned = true;
+        active.head = head;
         for (record, prev_lsn) in chain.into_iter().rev() {
             let kind = match &record.kind {
                 Kind::PageInit { page_id, .. } => {
@@ -176,6 +191,10 @@ impl TransactionManager {
             .collect()
     }
 
+    pub(crate) fn wal_head(&self, txn_id: TxnId) -> StorageResult<Lsn> {
+        Ok(self.transaction(txn_id)?.head)
+    }
+
     pub(crate) fn undo_head(&self, txn_id: TxnId) -> StorageResult<Lsn> {
         let active = self.transaction(txn_id)?;
         Ok(active.undo.last().map_or(active.begin_lsn, |entry| entry.lsn))
@@ -195,7 +214,7 @@ impl TransactionManager {
             .max_txn_id
             .checked_add(1)
             .ok_or_else(|| invariant(InvariantViolation::TransactionIdExhausted))?;
-        let begin_lsn = log.append_record(txn_id, &Kind::Begin)?;
+        let begin_lsn = log.append_record(txn_id, ZERO_LSN, &Kind::Begin)?;
         self.max_txn_id = txn_id;
         self.transactions.insert(txn_id, ActiveTransaction::new(begin_lsn, BTreeMap::new()));
         Ok(txn_id)
@@ -234,13 +253,16 @@ impl TransactionManager {
         init: Option<PageInitKind>,
     ) -> StorageResult<Lsn> {
         self.validate_transaction_write(txn_id)?;
-        let prev_lsn = log.transaction_head(txn_id);
+        let prev_lsn = self.transaction(txn_id)?.head;
         let kind = match init {
             Some(kind) => Kind::PageInit { page_id, kind },
             None => Kind::PageDealloc { page_id },
         };
         let allocated = init.is_some();
-        let lsn = log.append_record(txn_id, &kind).inspect_err(|_| self.record_failure(txn_id))?;
+        let lsn = self
+            .active_mut(txn_id)?
+            .append(log, txn_id, &kind)
+            .inspect_err(|_| self.record_failure(txn_id))?;
         let active = self.transactions.get_mut(&txn_id).ok_or_else(no_active_transaction)?;
         active.undo.push(UndoEntry {
             lsn,
@@ -262,7 +284,7 @@ impl TransactionManager {
     ) -> StorageResult<Lsn> {
         self.validate_transaction_write(txn_id)?;
         let result = (|| {
-            let prev_lsn = log.transaction_head(txn_id);
+            let prev_lsn = self.transaction(txn_id)?.head;
             let PageRecovery { incarnation, lsn: before_lsn } = PageRecovery::read(before);
             debug_assert!(incarnation != 0 && incarnation <= before_lsn);
             let (patch, undo) = PagePatch::between(before, after);
@@ -278,7 +300,7 @@ impl TransactionManager {
                 debug_assert!(replayed == *before);
             }
             let record = Kind::PageUpdate { page_id, incarnation, before_lsn, redo, undo };
-            let lsn = log.append_record(txn_id, &record)?;
+            let lsn = self.active_mut(txn_id)?.append(log, txn_id, &record)?;
             let Kind::PageUpdate { undo, .. } = record else {
                 return Err(invariant(InvariantViolation::WalLog {
                     message: "missing page undo".into(),
@@ -335,20 +357,13 @@ impl TransactionManager {
         Ok(incarnation < self.transaction(txn_id)?.begin_lsn)
     }
 
-    pub(crate) fn begin_action(
-        &mut self,
-        log: &LogManager,
-        txn_id: TxnId,
-    ) -> StorageResult<ActionBoundary> {
+    pub(crate) fn begin_action(&mut self, txn_id: TxnId) -> StorageResult<ActionBoundary> {
         self.validate_transaction_write(txn_id)?;
         let active = self.active_mut(txn_id)?;
         if active.open_action.is_some() {
             return Err(invariant(InvariantViolation::UnfinishedTreeAction { txn_id }));
         }
-        let boundary = ActionBoundary {
-            undo_len: active.undo.len(),
-            predecessor: log.transaction_head(txn_id),
-        };
+        let boundary = ActionBoundary { undo_len: active.undo.len(), predecessor: active.head };
         active.open_action = Some(boundary);
         Ok(boundary)
     }
@@ -365,7 +380,7 @@ impl TransactionManager {
         if active.open_action != Some(boundary) {
             return Err(invariant(InvariantViolation::UnfinishedTreeAction { txn_id }));
         }
-        if log.transaction_head(txn_id) == boundary.predecessor {
+        if active.head == boundary.predecessor {
             active.open_action = None;
             return Ok(());
         }
@@ -373,7 +388,10 @@ impl TransactionManager {
             Some(undo) => Kind::LogicalEdit { undo, undo_next_lsn: boundary.predecessor },
             None => Kind::SkipUndo { undo_next_lsn: boundary.predecessor },
         };
-        let lsn = log.append_record(txn_id, &kind).inspect_err(|_| self.record_failure(txn_id))?;
+        let lsn = self
+            .active_mut(txn_id)?
+            .append(log, txn_id, &kind)
+            .inspect_err(|_| self.record_failure(txn_id))?;
         let active = self.active_mut(txn_id)?;
         active.undo.truncate(boundary.undo_len);
         active.open_action = None;
@@ -431,30 +449,27 @@ impl TransactionManager {
         let next = entry.prev_lsn;
         match &entry.kind {
             UndoKind::Page { page_id, incarnation, undo } => {
+                let (page_id, incarnation) = (*page_id, *incarnation);
                 let record = Kind::PageCompensation {
-                    page_id: *page_id,
-                    incarnation: *incarnation,
+                    page_id,
+                    incarnation,
                     redo: undo.clone(),
                     undo_next_lsn: next,
                 };
-                let lsn = log.append_record(txn_id, &record)?;
+                let lsn = active.append(log, txn_id, &record)?;
                 let Kind::PageCompensation { redo, .. } = record else {
                     return Err(invariant(InvariantViolation::WalLog {
                         message: "missing compensation redo".into(),
                     }));
                 };
-                let restore = PageRestore {
-                    page_id: *page_id,
-                    incarnation: *incarnation,
-                    patch: redo,
-                    wal_flush_lsn: lsn,
-                };
+                let restore = PageRestore { page_id, incarnation, patch: redo, wal_flush_lsn: lsn };
                 active.pending_restore = Some(restore.clone());
                 Ok(UndoStep::Page(restore))
             }
             UndoKind::Allocation { page_id, allocated } => {
                 let (page_id, allocated) = (*page_id, !allocated);
-                log.append_record(
+                active.append(
+                    log,
                     txn_id,
                     &Kind::AllocationCompensation { page_id, allocated, undo_next_lsn: next },
                 )?;
@@ -468,7 +483,7 @@ impl TransactionManager {
                     inverse: inverse.clone(),
                     boundary: ActionBoundary {
                         undo_len: active.undo.len(),
-                        predecessor: log.transaction_head(txn_id),
+                        predecessor: active.head,
                     },
                 })
             }
@@ -499,7 +514,9 @@ impl TransactionManager {
         let index = boundary.undo_len - 1;
         let entry = &active.undo[index];
         debug_assert!(matches!(entry.kind, UndoKind::Logical(_)));
-        log.append_record(txn_id, &Kind::SkipUndo { undo_next_lsn: entry.prev_lsn })
+        let next = entry.prev_lsn;
+        active
+            .append(log, txn_id, &Kind::SkipUndo { undo_next_lsn: next })
             .inspect_err(|_| self.record_failure(txn_id))?;
         self.active_mut(txn_id)?.undo.truncate(index);
         Ok(())
@@ -551,7 +568,7 @@ impl TransactionManager {
             // An append error leaves the transaction rollback-only, without an
             // outcome LSN. Only a successful append can be retried as a flush.
             self.active_mut(txn_id)?.poisoned = true;
-            let lsn = log.append_record(txn_id, &record)?;
+            let lsn = self.active_mut(txn_id)?.append(log, txn_id, &record)?;
             self.unflushed_outcome = Some(PendingOutcome { txn_id, outcome, lsn });
             lsn
         };

@@ -15,19 +15,17 @@ use crate::transaction_manager::{
 use crate::{CheckpointOutcome, PAGE_SIZE, PageId};
 use std::sync::{Mutex, MutexGuard};
 
-/// Shared concrete storage runtime for database pages and the write-ahead log.
-///
-/// The runtime keeps raw database-file I/O and WAL I/O adjacent without making
-/// either manager own the other. Page cache code uses it for WAL-protected page
-/// writes, and future transaction code can share the same log manager.
-/// Operations that need both transaction and log state always lock transactions
-/// before the log.
+struct Journal {
+    log: LogManager,
+    transactions: TransactionManager,
+}
+
+/// Shared files and transaction state used by restart and the live pager.
 pub struct StorageRuntime {
     path: PathBuf,
     checkpoint: Mutex<()>,
     disk: Mutex<DiskManager>,
-    log: Mutex<LogManager>,
-    transactions: Mutex<TransactionManager>,
+    journal: Mutex<Journal>,
     allocator: Mutex<PageAllocator>,
 }
 
@@ -46,8 +44,7 @@ impl StorageRuntime {
                 path,
                 allocator: Mutex::new(allocator),
                 disk: Mutex::new(disk),
-                log: Mutex::new(log),
-                transactions: Mutex::new(transactions),
+                journal: Mutex::new(Journal { log, transactions }),
             },
             needs_checkpoint,
         ))
@@ -74,6 +71,10 @@ impl StorageRuntime {
         })
     }
 
+    fn journal(&self) -> StorageResult<MutexGuard<'_, Journal>> {
+        Self::lock(&self.journal, "storage journal")
+    }
+
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -83,19 +84,20 @@ impl StorageRuntime {
         txn_id: TxnId,
         kind: PageInitKind,
     ) -> StorageResult<(PageId, Lsn)> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
         transactions.validate_transaction_write(txn_id)?;
         let mut allocator = Self::lock(&self.allocator, "page allocator")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
         let mut disk = Self::lock(&self.disk, "disk manager")?;
         let page_id = allocator.candidate(&mut disk)?;
-        let lsn = transactions.record_page_init(&mut log, txn_id, page_id, kind)?;
+        let lsn = transactions.record_page_init(log, txn_id, page_id, kind)?;
         allocator.set_allocated(page_id, true, lsn);
         Ok((page_id, lsn))
     }
 
     pub(crate) fn dealloc_page(&self, txn_id: TxnId, page_id: PageId) -> StorageResult<()> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
         let allocator = Self::lock(&self.allocator, "page allocator")?;
         if PageAllocator::is_metadata(page_id)
             || !allocator.is_allocated(page_id)
@@ -105,28 +107,25 @@ impl StorageRuntime {
                 crate::error::InvariantViolation::InvalidPageDeallocation { page_id },
             )));
         }
-        let mut log = Self::lock(&self.log, "log manager")?;
-        transactions.record_page_dealloc(&mut log, txn_id, page_id)
+        transactions.record_page_dealloc(log, txn_id, page_id)
     }
 
     pub(crate) fn page_is_live(&self, page_id: PageId) -> StorageResult<bool> {
-        let transactions = Self::lock(&self.transactions, "transaction manager")?;
+        let journal = self.journal()?;
         let allocator = Self::lock(&self.allocator, "page allocator")?;
         Ok(!PageAllocator::is_metadata(page_id)
             && allocator.is_allocated(page_id)
-            && !transactions.page_pending_dealloc(page_id))
+            && !journal.transactions.page_pending_dealloc(page_id))
     }
 
-    /// Lock order: cache metadata, transactions, allocator, WAL, disk. Never
-    /// enter the cache while holding runtime latches. WAL protects bitmap writes
-    /// even when a checkpoint persists reservations belonging to active writers.
+    // Lock order: pager, journal, allocator, disk. Never enter the pager
+    // while holding the journal, allocator, or disk guard.
     pub(crate) fn flush_allocations(&self) -> StorageResult<()> {
-        let transactions = Self::lock(&self.transactions, "transaction manager")?;
+        let Journal { transactions, log } = &mut *self.journal()?;
         transactions.validate_can_append()?;
         let mut allocator = Self::lock(&self.allocator, "page allocator")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
         let mut disk = Self::lock(&self.disk, "disk manager")?;
-        allocator.flush(&mut disk, &mut log)
+        allocator.flush(&mut disk, log)
     }
 
     pub(crate) fn read_page(
@@ -146,7 +145,7 @@ impl StorageRuntime {
     }
 
     pub(crate) fn flush_wal_through(&self, lsn: Lsn) -> StorageResult<()> {
-        Self::lock(&self.log, "log manager")?.flush_through(lsn)?;
+        self.journal()?.log.flush_through(lsn)?;
         Ok(())
     }
 
@@ -161,8 +160,7 @@ impl StorageRuntime {
         // pending CLR install. Capture the latter before scanning the cache.
         // Preserve all undo for transactions already alive independently.
         let (undo_from, mut redo_from) = {
-            let transactions = Self::lock(&self.transactions, "transaction manager")?;
-            let log = Self::lock(&self.log, "log manager")?;
+            let Journal { transactions, log } = &mut *self.journal()?;
             let horizon = log.next_lsn()?;
             (
                 transactions.oldest_begin_lsn().unwrap_or(horizon),
@@ -179,9 +177,7 @@ impl StorageRuntime {
         self.sync_database_file()?;
         // Publication serializes with WAL appends, not
         // transaction lifetimes. Never acquire cache latches in this section.
-        let _transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
-        if log.reclaim_prefix(retain_from, redo_from)? == 0 && deferred.is_none() {
+        if self.journal()?.log.reclaim_prefix(retain_from, redo_from)? == 0 && deferred.is_none() {
             Ok(CheckpointOutcome::Completed)
         } else {
             Ok(CheckpointOutcome::Partial)
@@ -189,9 +185,9 @@ impl StorageRuntime {
     }
 
     pub(crate) fn begin_transaction(&self) -> StorageResult<TxnId> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
-        transactions.begin(&mut log)
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
+        transactions.begin(log)
     }
 
     pub(crate) fn record_page_update(
@@ -203,30 +199,30 @@ impl StorageRuntime {
         leaf_redo: Option<LeafOperation>,
         install: impl FnOnce(Lsn, [u8; PAGE_SIZE]),
     ) -> StorageResult<()> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
-        let lsn = transactions
-            .record_page_update(&mut log, txn_id, page_id, before, &after, leaf_redo)?;
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
+        let lsn =
+            transactions.record_page_update(log, txn_id, page_id, before, &after, leaf_redo)?;
         // A checkpoint that captures this LSN must also see the dirty frame.
         install(lsn, after);
         Ok(())
     }
 
     pub(crate) fn record_transaction_failure(&self, txn_id: TxnId) -> StorageResult<()> {
-        Self::lock(&self.transactions, "transaction manager")?.record_failure(txn_id);
+        self.journal()?.transactions.record_failure(txn_id);
         Ok(())
     }
 
     pub(crate) fn validate_transaction_write(&self, txn_id: TxnId) -> StorageResult<()> {
-        Self::lock(&self.transactions, "transaction manager")?.validate_transaction_write(txn_id)
+        self.journal()?.transactions.validate_transaction_write(txn_id)
     }
 
     pub(crate) fn transaction_is_active(&self, txn_id: TxnId) -> StorageResult<bool> {
-        Ok(Self::lock(&self.transactions, "transaction manager")?.transaction_is_active(txn_id))
+        Ok(self.journal()?.transactions.transaction_is_active(txn_id))
     }
 
     pub(crate) fn transaction_is_poisoned(&self, txn_id: TxnId) -> StorageResult<bool> {
-        Self::lock(&self.transactions, "transaction manager")?.transaction_is_poisoned(txn_id)
+        self.journal()?.transactions.transaction_is_poisoned(txn_id)
     }
 
     pub(crate) fn commit_transaction(&self, txn_id: TxnId) -> StorageResult<()> {
@@ -238,11 +234,11 @@ impl StorageRuntime {
     }
 
     fn finish_transaction(&self, txn_id: TxnId, outcome: Outcome) -> StorageResult<()> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
         let mut allocator = Self::lock(&self.allocator, "page allocator")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
         let CompletedTransaction { lsn, allocation_states } =
-            transactions.finish_outcome(&mut log, txn_id, outcome)?;
+            transactions.finish_outcome(log, txn_id, outcome)?;
         for (id, allocated) in allocation_states {
             allocator.set_allocated(id, allocated, lsn);
         }
@@ -250,7 +246,7 @@ impl StorageRuntime {
     }
 
     pub(crate) fn statement_savepoint(&self, txn_id: TxnId) -> StorageResult<TransactionSavepoint> {
-        Self::lock(&self.transactions, "transaction manager")?.statement_savepoint(txn_id)
+        self.journal()?.transactions.statement_savepoint(txn_id)
     }
 
     pub(crate) fn has_surviving_root(
@@ -258,14 +254,11 @@ impl StorageRuntime {
         txn_id: TxnId,
         incarnation: Lsn,
     ) -> StorageResult<bool> {
-        Self::lock(&self.transactions, "transaction manager")?
-            .has_surviving_root(txn_id, incarnation)
+        self.journal()?.transactions.has_surviving_root(txn_id, incarnation)
     }
 
     pub(crate) fn begin_action(&self, txn_id: TxnId) -> StorageResult<ActionBoundary> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let log = Self::lock(&self.log, "log manager")?;
-        transactions.begin_action(&log, txn_id)
+        self.journal()?.transactions.begin_action(txn_id)
     }
 
     pub(crate) fn complete_action(
@@ -274,21 +267,21 @@ impl StorageRuntime {
         boundary: ActionBoundary,
         inverse: Option<LogicalUndo>,
     ) -> StorageResult<()> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
-        transactions.complete_action(&mut log, txn_id, boundary, inverse)
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
+        transactions.complete_action(log, txn_id, boundary, inverse)
     }
 
     pub(crate) fn start_abort(&self, txn_id: TxnId) -> StorageResult<()> {
-        Self::lock(&self.transactions, "transaction manager")?.start_abort(txn_id)
+        self.journal()?.transactions.start_abort(txn_id)
     }
 
     pub(crate) fn loser_heads(&self) -> StorageResult<std::collections::BinaryHeap<(Lsn, TxnId)>> {
-        Ok(Self::lock(&self.transactions, "transaction manager")?.loser_heads())
+        Ok(self.journal()?.transactions.loser_heads())
     }
 
     pub(crate) fn undo_head(&self, txn_id: TxnId) -> StorageResult<Lsn> {
-        Self::lock(&self.transactions, "transaction manager")?.undo_head(txn_id)
+        self.journal()?.transactions.undo_head(txn_id)
     }
 
     pub(crate) fn prepare_undo(
@@ -296,13 +289,13 @@ impl StorageRuntime {
         txn_id: TxnId,
         savepoint: Option<TransactionSavepoint>,
     ) -> StorageResult<UndoStep> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
-        transactions.prepare_undo(&mut log, txn_id, savepoint)
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
+        transactions.prepare_undo(log, txn_id, savepoint)
     }
 
     pub(crate) fn finish_page_undo(&self, txn_id: TxnId) -> StorageResult<()> {
-        Self::lock(&self.transactions, "transaction manager")?.finish_page_undo(txn_id)
+        self.journal()?.transactions.finish_page_undo(txn_id)
     }
 
     pub(crate) fn finish_logical_undo(
@@ -311,14 +304,14 @@ impl StorageRuntime {
         boundary: ActionBoundary,
         completed: bool,
     ) -> StorageResult<()> {
-        let mut transactions = Self::lock(&self.transactions, "transaction manager")?;
-        let mut log = Self::lock(&self.log, "log manager")?;
-        transactions.finish_logical_undo(&mut log, txn_id, boundary, completed)
+        let mut journal = self.journal()?;
+        let Journal { transactions, log } = &mut *journal;
+        transactions.finish_logical_undo(log, txn_id, boundary, completed)
     }
 
     pub(crate) fn flush_transaction_wal(&self, txn_id: TxnId) -> StorageResult<()> {
-        let mut log = Self::lock(&self.log, "log manager")?;
-        let lsn = log.transaction_head(txn_id);
-        Ok(log.flush_through(lsn)?)
+        let mut journal = self.journal()?;
+        let lsn = journal.transactions.wal_head(txn_id)?;
+        Ok(journal.log.flush_through(lsn)?)
     }
 }

@@ -24,7 +24,6 @@
 #![allow(clippy::redundant_pub_crate)]
 
 use std::{
-    collections::HashMap,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
@@ -334,7 +333,6 @@ pub struct LogManager {
     wal_writer: ActiveWalWriter,
     database_identity: [u8; 16],
 
-    transaction_heads: HashMap<TxnId, Lsn>,
     highest_appended_lsn: Option<Lsn>,
     highest_durable_lsn: Option<Lsn>,
     redo_from: Lsn,
@@ -359,11 +357,6 @@ impl LogManager {
             wal_path,
             wal_writer: make_wal_writer(file),
             database_identity,
-            transaction_heads: scan
-                .records
-                .iter()
-                .map(|record| (record.txn_id, record.lsn))
-                .collect(),
             highest_durable_lsn: None,
             redo_from: scan.redo_from,
             highest_appended_lsn: (scan.last_assigned_lsn != ZERO_LSN)
@@ -371,15 +364,6 @@ impl LogManager {
             poisoned: false,
         };
         Ok((log, scan))
-    }
-
-    /// Last appended record of a transaction, or zero for a new transaction.
-    pub(crate) fn transaction_head(&self, txn_id: TxnId) -> Lsn {
-        self.transaction_heads.get(&txn_id).copied().unwrap_or(ZERO_LSN)
-    }
-
-    pub(crate) fn retain_transaction_heads(&mut self, mut active: impl FnMut(TxnId) -> bool) {
-        self.transaction_heads.retain(|txn_id, _| active(*txn_id));
     }
 
     /// Returns the LSN that would be assigned to the next appended record.
@@ -398,14 +382,13 @@ impl LogManager {
     pub(crate) fn append_record(
         &mut self,
         txn_id: TxnId,
+        prev_lsn: Lsn,
         kind: &LogRecordKind,
     ) -> Result<Lsn, LogManagerError> {
         if self.poisoned {
             return Err(LogManagerError::Poisoned);
         }
         let lsn = self.next_lsn()?;
-        let prev_lsn = self.transaction_head(txn_id);
-        let completed = matches!(kind, LogRecordKind::Commit | LogRecordKind::Rollback);
         let record = LogRecord { txn_id, prev_lsn, kind };
         if let Err(error) = serialize_transaction(&mut self.wal_writer, txn_id, &[record]) {
             // Serialization validates and sizes the complete transaction before emitting bytes,
@@ -417,11 +400,6 @@ impl LogManager {
         }
 
         self.highest_appended_lsn = Some(lsn);
-        if completed {
-            self.transaction_heads.remove(&txn_id);
-        } else {
-            self.transaction_heads.insert(txn_id, lsn);
-        }
         Ok(lsn)
     }
 

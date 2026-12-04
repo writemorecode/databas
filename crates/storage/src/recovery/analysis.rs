@@ -71,7 +71,8 @@ impl<'a> Analysis<'a> {
         transactions: &mut crate::transaction_manager::TransactionManager,
         mut take_pending: impl FnMut(TxnId) -> BTreeMap<crate::PageId, bool>,
     ) -> StorageResult<()> {
-        for (txn_id, begin, mut head) in self.losers {
+        for (txn_id, begin, last) in self.losers {
+            let mut head = last;
             let mut chain = Vec::new();
             while head != begin {
                 let record = self
@@ -83,7 +84,7 @@ impl<'a> Analysis<'a> {
                 chain.push((record, next));
                 head = next;
             }
-            transactions.restore_loser(txn_id, begin, take_pending(txn_id), chain);
+            transactions.restore_loser(txn_id, begin, last, take_pending(txn_id), chain);
         }
         Ok(())
     }

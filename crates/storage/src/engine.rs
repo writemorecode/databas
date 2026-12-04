@@ -9,7 +9,7 @@ use crate::filesystem::{FileSystem, OpenMode};
 use crate::log_manager::{LogManager, TxnId};
 use crate::page_cache::PageCache;
 use crate::storage_runtime::StorageRuntime;
-use crate::transaction_manager::TransactionSavepoint;
+use crate::transaction_manager::{self, TransactionSavepoint};
 use std::sync::Arc;
 
 const DEFAULT_PAGE_CACHE_SIZE: usize = 16384;
@@ -103,7 +103,7 @@ impl Storage {
             // a large value to a leaf that is now full). Give restart workspace
             // independent of the caller's cache setting.
             let recovery_cache = PageCache::new(Arc::clone(&runtime), 32)?;
-            recovery_cache.undo_restart_losers()?;
+            transaction_manager::undo_restart_losers(&runtime, &recovery_cache)?;
             runtime.validate_allocation_bounds()?;
             runtime.checkpoint(|| Ok(recovery_cache.flush_checkpoint()?))?;
         }
@@ -153,11 +153,11 @@ impl Storage {
     }
 
     pub fn rollback_to_savepoint(&self, savepoint: TransactionSavepoint) -> StorageResult<()> {
-        self.page_cache.rollback_to_savepoint(savepoint)
+        transaction_manager::rollback_to_savepoint(&self.runtime, &self.page_cache, savepoint)
     }
 
     pub fn rollback_transaction(&self, txn_id: TxnId) -> StorageResult<()> {
-        self.page_cache.rollback_transaction(txn_id)
+        transaction_manager::rollback_transaction(&self.runtime, &self.page_cache, txn_id)
     }
 
     /// Creates a new empty raw tree in an implicit physical transaction.
