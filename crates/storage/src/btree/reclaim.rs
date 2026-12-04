@@ -1,38 +1,14 @@
 //! Reclaim pages only after removing their owning links. Physical transactions
 //! retain the bytes and reserve freed pages until the outcome is durable.
 
-use super::root::read_page_kind;
-use super::{
-    Interior, Leaf, PAGE_SIZE, PageCache, PageId, PageKind, RawInterior, RawLeaf, Read,
-    StorageResult, TxnId, overflow, page,
-};
 use std::collections::HashSet;
 
-pub(super) fn overflow_roots(
-    bytes: &[u8; PAGE_SIZE],
-    page_id: PageId,
-) -> StorageResult<Vec<PageId>> {
-    let mut roots = Vec::new();
-    match read_page_kind(bytes, page_id)? {
-        PageKind::RawLeaf => {
-            let leaf = RawLeaf::<Read<'_>>::open(bytes)?;
-            for slot in 0..leaf.slot_count() {
-                if let Some(id) = leaf.cell(slot)?.first_overflow_page_id {
-                    roots.push(id);
-                }
-            }
-        }
-        PageKind::RawInterior => {
-            let interior = RawInterior::<Read<'_>>::open(bytes)?;
-            for slot in 0..interior.slot_count() {
-                if let Some(id) = interior.cell(slot)?.first_overflow_page_id {
-                    roots.push(id);
-                }
-            }
-        }
-    }
-    Ok(roots)
-}
+use super::payload::cell_corruption;
+use super::root::{page_error_with_id, read_page_kind};
+use super::{
+    CorruptionKind, Interior, Leaf, PageCache, PageId, PageKind, StorageResult, TxnId, overflow,
+    page,
+};
 
 pub(super) fn reclaim_chains(
     cache: &PageCache,
@@ -58,43 +34,90 @@ pub(super) fn reclaim_chains(
     Ok(())
 }
 
-/// Enumerate ownership edges first, rejecting cycles and shared pages before
-/// changing allocation state. Sibling links are navigation, not ownership.
-pub fn destroy_tree(cache: &PageCache, txn_id: TxnId, root: PageId) -> StorageResult<()> {
-    let mut pending = vec![(root, false)];
+enum Owned {
+    Node(PageId),
+    Overflow { page: PageId, expected: usize, consumed: usize },
+}
+
+fn walk(cache: &PageCache, root: PageId, mut visit: impl FnMut(PageId)) -> StorageResult<()> {
+    let mut pending = vec![Owned::Node(root)];
     let mut visited = HashSet::new();
-    let mut pages = Vec::new();
-    while let Some((id, overflow)) = pending.pop() {
+    while let Some(edge) = pending.pop() {
+        let id = match edge {
+            Owned::Node(id) | Owned::Overflow { page: id, .. } => id,
+        };
         if !visited.insert(id) {
-            return Err(super::payload::cell_corruption(
-                id,
-                crate::error::CorruptionKind::InvalidPageGraph,
-            ));
+            return Err(cell_corruption(id, CorruptionKind::InvalidPageGraph));
         }
         let pin = cache.fetch_page(id)?;
         let bytes = pin.read()?;
-        if overflow {
-            if let Some(next) = crate::overflow::next_page_id(id, bytes.page())? {
-                pending.push((next, true));
-            }
-        } else {
-            page::validate_btree_page(bytes.page())?;
-            pending.extend(overflow_roots(bytes.page(), id)?.into_iter().map(|id| (id, true)));
-            match read_page_kind(bytes.page(), id)? {
-                PageKind::RawLeaf => {
-                    let _ = bytes.open::<Leaf>()?;
-                }
-                PageKind::RawInterior => {
-                    let interior = bytes.open::<Interior>()?;
-                    for slot in 0..interior.slot_count() {
-                        pending.push((interior.cell(slot)?.left_child, false));
+        match edge {
+            Owned::Node(_) => {
+                page::validate_btree_page(bytes.page())
+                    .map_err(|error| page_error_with_id(error, id))?;
+                match read_page_kind(bytes.page(), id)? {
+                    PageKind::RawLeaf => {
+                        let leaf = bytes.open::<Leaf>()?;
+                        for slot in 0..leaf.slot_count() {
+                            let cell = leaf.cell(slot)?;
+                            if let Some(page) = cell.first_overflow_page_id {
+                                let expected =
+                                    cell.key_len + cell.value_len - cell.inline_range.len();
+                                pending.push(Owned::Overflow { page, expected, consumed: 0 });
+                            }
+                        }
                     }
-                    pending.push((interior.rightmost_child(), false));
+                    PageKind::RawInterior => {
+                        let interior = bytes.open::<Interior>()?;
+                        for slot in 0..interior.slot_count() {
+                            let cell = interior.cell(slot)?;
+                            pending.push(Owned::Node(cell.left_child));
+                            if let Some(page) = cell.first_overflow_page_id {
+                                let expected = cell.key_len - cell.inline_range.len();
+                                pending.push(Owned::Overflow { page, expected, consumed: 0 });
+                            }
+                        }
+                        pending.push(Owned::Node(interior.rightmost_child()));
+                    }
+                }
+            }
+            Owned::Overflow { expected, consumed, .. } => {
+                let next = overflow::next_page_id(id, bytes.page())?;
+                let consumed = (consumed + overflow::OVERFLOW_PAYLOAD_SIZE).min(expected);
+                match (next, consumed == expected) {
+                    (None, true) => {}
+                    (Some(page), false) => {
+                        pending.push(Owned::Overflow { page, expected, consumed })
+                    }
+                    (None, false) => {
+                        return Err(cell_corruption(
+                            id,
+                            CorruptionKind::OverflowChainTooShort { expected, actual: consumed },
+                        ));
+                    }
+                    (Some(page), true) => {
+                        return Err(cell_corruption(
+                            page,
+                            CorruptionKind::OverflowChainTooLong { expected },
+                        ));
+                    }
                 }
             }
         }
-        pages.push(id);
+        visit(id);
     }
+    Ok(())
+}
+
+pub fn validate_tree_page_formats(cache: &PageCache, root: PageId) -> StorageResult<()> {
+    walk(cache, root, |_| {})
+}
+
+/// Enumerate ownership before changing allocation state. Sibling links only
+/// describe navigation.
+pub fn destroy_tree(cache: &PageCache, txn_id: TxnId, root: PageId) -> StorageResult<()> {
+    let mut pages = Vec::new();
+    walk(cache, root, |id| pages.push(id))?;
     cache.tree_mutation_epoch(root)?.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     for id in pages.into_iter().rev() {
         cache.dealloc_page(txn_id, id)?;

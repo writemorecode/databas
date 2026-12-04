@@ -21,9 +21,7 @@ mod interior;
 mod leaf;
 
 /// Page handles, marker types, access traits, and search helpers for typed page access.
-pub use core::{
-    BoundResult, Interior, Leaf, NodeMarker, Page, Read, SearchResult, Write, validate_btree_page,
-};
+pub use core::{Interior, Leaf, NodeMarker, Page, Read, SearchResult, Write, validate_btree_page};
 /// Errors returned while validating or manipulating encoded pages and cells.
 pub use error::{CellCorruption, PageCorruption, PageError, PageResult};
 pub use {interior::InteriorCell, leaf::LeafCell};

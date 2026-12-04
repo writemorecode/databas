@@ -1,70 +1,74 @@
 //! Cache-backed undo shared by live transactions and restart.
 
-use crate::{TxnId, error::StorageResult, page_cache::PageCache, storage_runtime::StorageRuntime};
+use crate::{TxnId, engine::shared::Journal, error::StorageResult, page_cache::PageCache};
 
-use super::{TransactionSavepoint, UndoStep};
+use super::{Outcome, TransactionSavepoint, UndoStep};
 
-pub fn rollback_transaction(
-    runtime: &StorageRuntime,
-    pager: &PageCache,
-    txn_id: TxnId,
-) -> StorageResult<()> {
-    runtime.start_abort(txn_id)?;
-    while undo_one(runtime, pager, txn_id, None)? {}
-    runtime.finish_rollback(txn_id)
+pub fn rollback_transaction(pager: &PageCache, txn_id: TxnId) -> StorageResult<()> {
+    pager.shared().journal()?.transactions.start_abort(txn_id)?;
+    while undo_one(pager, txn_id, None)? {}
+    pager.shared().finish(txn_id, Outcome::Rollback)
 }
 
 pub fn rollback_to_savepoint(
-    runtime: &StorageRuntime,
     pager: &PageCache,
     savepoint: TransactionSavepoint,
 ) -> StorageResult<()> {
-    runtime.validate_savepoint(savepoint)?;
+    pager.shared().journal()?.transactions.validate_savepoint(savepoint)?;
     let txn_id = savepoint.txn_id;
-    while undo_one(runtime, pager, txn_id, Some(savepoint))? {}
-    runtime.flush_transaction_wal(txn_id).inspect_err(|_| {
-        let _ = runtime.record_transaction_failure(txn_id);
-    })
+    while undo_one(pager, txn_id, Some(savepoint))? {}
+    let mut journal = pager.shared().journal()?;
+    let lsn = journal.transactions.wal_head(txn_id)?;
+    if let Err(error) = journal.log.flush_through(lsn) {
+        journal.transactions.record_failure(txn_id);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
-pub fn undo_restart_losers(runtime: &StorageRuntime, pager: &PageCache) -> StorageResult<()> {
-    let mut losers = runtime.loser_heads()?;
+pub fn undo_restart_losers(pager: &PageCache) -> StorageResult<()> {
+    let mut losers = pager.shared().journal()?.transactions.loser_heads();
     while let Some((_, txn_id)) = losers.pop() {
-        if undo_one(runtime, pager, txn_id, None)? {
-            losers.push((runtime.undo_head(txn_id)?, txn_id));
+        if undo_one(pager, txn_id, None)? {
+            losers.push((pager.shared().journal()?.transactions.undo_head(txn_id)?, txn_id));
         } else {
-            runtime.finish_rollback(txn_id)?;
+            pager.shared().finish(txn_id, Outcome::Rollback)?;
         }
     }
     Ok(())
 }
 
 fn undo_one(
-    runtime: &StorageRuntime,
     pager: &PageCache,
     txn_id: TxnId,
     savepoint: Option<TransactionSavepoint>,
 ) -> StorageResult<bool> {
     let result = (|| {
         pager.invalidate_scans_for_rollback();
-        match runtime.prepare_undo(txn_id, savepoint)? {
+        let step = {
+            let Journal { transactions, log } = &mut *pager.shared().journal()?;
+            transactions.prepare_undo(log, txn_id, savepoint)?
+        };
+        match step {
             UndoStep::Done => return Ok(false),
             UndoStep::Allocation => {}
             UndoStep::Page(restore) => {
                 pager.restore_rollback_page(&restore)?;
-                runtime.finish_page_undo(txn_id)?;
+                pager.shared().journal()?.transactions.finish_page_undo(txn_id)?;
             }
             UndoStep::Logical { inverse, boundary } => {
                 let result =
-                    crate::btree::TreeWriter::apply_inverse(pager.clone(), txn_id, &inverse)
-                        .and_then(|()| runtime.validate_transaction_write(txn_id));
-                runtime.finish_logical_undo(txn_id, boundary, result.is_ok())?;
+                    crate::btree::TreeWriter::apply_inverse(pager.clone(), txn_id, &inverse);
+                let Journal { transactions, log } = &mut *pager.shared().journal()?;
+                transactions.finish_logical_undo(log, txn_id, boundary, result.is_ok())?;
                 result?;
             }
         }
         Ok(true)
     })();
     result.inspect_err(|_| {
-        let _ = runtime.record_transaction_failure(txn_id);
+        if let Ok(mut journal) = pager.shared().journal() {
+            journal.transactions.record_failure(txn_id);
+        }
     })
 }

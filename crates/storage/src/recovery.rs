@@ -2,9 +2,10 @@
 //! same cache-backed undo path used by live rollback. No cursor is exposed
 //! until all losers are compensated and the recovered pages are durable.
 
+use crate::Lsn;
 use crate::disk_manager::PageFile;
 use crate::error::StorageResult;
-use crate::log_manager::{LogManager, RecoveryLogScan};
+use crate::log_manager::{LogManager, RecoveryLogRecord, RecoveryLogScan};
 use crate::page_allocator::PageAllocator;
 use crate::transaction_manager::TransactionManager;
 
@@ -40,4 +41,11 @@ pub fn repeat_history(
         allocator.validate_bounds(disk.page_count())?;
     }
     Ok(Restart { log, allocator, transactions, needs_checkpoint })
+}
+
+// Retained records have contiguous implicit LSNs. Validate the computed index
+// before following a transaction link or trusting a home-page stamp.
+fn record_at(records: &[RecoveryLogRecord], lsn: Lsn) -> Option<&RecoveryLogRecord> {
+    let index = usize::try_from(lsn.checked_sub(records.first()?.lsn)?).ok()?;
+    records.get(index).filter(|record| record.lsn == lsn)
 }

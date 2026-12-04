@@ -126,8 +126,7 @@ impl<'a> DataRedo<'a> {
     }
 
     fn record(&self, lsn: Lsn) -> Option<&Kind> {
-        let offset = usize::try_from(lsn.checked_sub(self.records.first()?.lsn)?).ok()?;
-        self.records.get(offset).map(|record| &record.kind)
+        super::record_at(self.records, lsn).map(|record| &record.kind)
     }
 
     fn record_matches(&self, page_id: PageId, current: PageRecovery) -> bool {

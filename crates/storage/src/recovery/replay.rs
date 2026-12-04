@@ -7,7 +7,7 @@ use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::log_manager::{LogManagerError, LogRecordKind as Kind, RecoveryLogRecord};
-use crate::page_allocator::PageAllocator;
+use crate::page_allocator::{Allocation, PageAllocator};
 use crate::page_recovery::PageRecovery;
 use crate::{Lsn, PageId, TxnId};
 
@@ -18,16 +18,16 @@ use super::data::DataRedo;
 /// Applying them earlier would make a persisted bitmap LSN unsafe for redo.
 #[derive(Default)]
 pub(super) struct AllocationReplay {
-    pending: HashMap<TxnId, BTreeMap<PageId, bool>>,
+    pending: HashMap<TxnId, BTreeMap<PageId, Allocation>>,
 }
 
 impl AllocationReplay {
-    pub(super) fn take_pending(&mut self, txn_id: TxnId) -> BTreeMap<PageId, bool> {
+    pub(super) fn take_pending(&mut self, txn_id: TxnId) -> BTreeMap<PageId, Allocation> {
         self.pending.remove(&txn_id).unwrap_or_default()
     }
 
-    fn request(&mut self, txn_id: TxnId, page_id: PageId, allocated: bool) {
-        self.pending.entry(txn_id).or_default().insert(page_id, allocated);
+    fn request(&mut self, txn_id: TxnId, page_id: PageId, state: Allocation) {
+        self.pending.entry(txn_id).or_default().insert(page_id, state);
     }
 
     fn publish(
@@ -38,8 +38,8 @@ impl AllocationReplay {
         lsn: Lsn,
     ) -> StorageResult<()> {
         if let Some(changes) = self.pending.remove(&txn_id) {
-            for (page_id, allocated) in changes {
-                set_allocation(disk, allocator, page_id, allocated, lsn)?;
+            for (page_id, state) in changes {
+                set_allocation(disk, allocator, page_id, state, lsn)?;
             }
         }
         Ok(())
@@ -75,15 +75,21 @@ pub(super) fn redo(
                 })?;
             }
             Kind::PageInit { page_id, kind } => {
-                set_allocation(disk, allocator, *page_id, true, record.lsn)?;
-                allocations.request(record.txn_id, *page_id, true);
+                set_allocation(disk, allocator, *page_id, Allocation::Reserved, record.lsn)?;
+                allocations.request(record.txn_id, *page_id, Allocation::Reserved);
                 if record.lsn >= redo_from {
                     data.initialize(disk, *page_id, record.lsn, *kind)?;
                 }
             }
-            Kind::PageDealloc { page_id } => allocations.request(record.txn_id, *page_id, false),
+            Kind::PageDealloc { page_id } => {
+                allocations.request(record.txn_id, *page_id, Allocation::Free)
+            }
             Kind::AllocationCompensation { page_id, allocated, .. } => {
-                allocations.request(record.txn_id, *page_id, *allocated);
+                allocations.request(
+                    record.txn_id,
+                    *page_id,
+                    Allocation::from_allocated(*allocated),
+                );
             }
             Kind::Commit | Kind::Rollback => {
                 allocations.publish(disk, allocator, record.txn_id, record.lsn)?;
@@ -102,23 +108,24 @@ fn set_allocation(
     disk: &mut PageFile,
     allocator: &mut PageAllocator,
     page_id: PageId,
-    allocated: bool,
+    state: Allocation,
     lsn: Lsn,
 ) -> StorageResult<()> {
-    if PageAllocator::is_metadata(page_id) || (!allocated && page_id >= disk.page_count()) {
+    if PageAllocator::is_metadata(page_id) || (!state.is_reserved() && page_id >= disk.page_count())
+    {
         return Err(StorageError::Corruption(CorruptionError {
             component: CorruptionComponent::DatabaseFile,
             page_id: Some(page_id),
             kind: CorruptionKind::InvalidAllocationBitmap,
         }));
     }
-    if allocated {
+    if state.is_reserved() {
         allocator.ensure_page(disk, page_id)?;
     }
     // Several different bits on one bitmap can share the outcome LSN. Equal
     // LSNs are safe to reapply because the transitions set absolute states.
     if allocator.bitmap_lsn(page_id) <= lsn {
-        allocator.set_allocated(page_id, allocated, lsn);
+        allocator.set_allocation(page_id, state, lsn);
     }
     Ok(())
 }

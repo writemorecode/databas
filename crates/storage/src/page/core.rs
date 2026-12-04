@@ -1,5 +1,4 @@
 use core::marker::PhantomData;
-use std::cmp::Ordering;
 
 use crate::{PAGE_SIZE, PageId, SlotId};
 
@@ -94,15 +93,6 @@ pub enum SearchResult {
     Found(SlotId),
     /// The key is absent and should be inserted at the returned slot index.
     InsertAt(SlotId),
-}
-
-/// Result of locating a bound within a sorted slot directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoundResult {
-    /// The bound resolves to an existing slot index.
-    At(SlotId),
-    /// The bound lies past the last slot on the page.
-    PastEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,26 +272,11 @@ where
     pub(crate) fn slot_offset(&self, slot_index: SlotId) -> PageResult<u16> {
         self.validate_slot_index(slot_index)?;
         let offset = format::slot_entry_offset(N::KIND.header_size(), slot_index);
-        Ok(format::read_u16(self.bytes(), offset))
-    }
-
-    pub(crate) fn search_slots_by<F, E>(&self, mut compare_slot: F) -> Result<SearchResult, E>
-    where
-        F: FnMut(&Self, SlotId) -> Result<Ordering, E>,
-    {
-        let mut low: SlotId = 0;
-        let mut high = self.slot_count();
-
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match compare_slot(self, mid)? {
-                Ordering::Less => low = mid + 1,
-                Ordering::Greater => high = mid,
-                Ordering::Equal => return Ok(SearchResult::Found(mid)),
-            }
+        let cell = format::read_u16(self.bytes(), offset);
+        if cell < self.content_start() || usize::from(cell) >= USABLE_SPACE_END {
+            return Err(PageError::MalformedPage(PageCorruption::SlotOffsetOutOfBounds));
         }
-
-        Ok(SearchResult::InsertAt(low))
+        Ok(cell)
     }
 
     pub(crate) fn validate_slot_index(&self, slot_index: SlotId) -> PageResult<()> {
@@ -617,12 +592,8 @@ impl<'a, N> Page<Read<'a>, N>
 where
     N: NodeMarker,
 {
-    /// Opens an immutable typed page view over an initialized buffer.
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Typed page views share the fallible page-view API."
-    )]
     pub(crate) fn open(bytes: &'a [u8; PAGE_SIZE]) -> PageResult<Self> {
+        validate_header(bytes, N::KIND)?;
         Ok(Self::new(Read { bytes }))
     }
 }
@@ -631,12 +602,8 @@ impl<'a, N> Page<Write<'a>, N>
 where
     N: NodeMarker,
 {
-    /// Opens a mutable typed page view over an initialized buffer.
-    #[allow(
-        clippy::unnecessary_wraps,
-        reason = "Typed page views share the fallible page-view API."
-    )]
     pub(crate) fn open(bytes: &'a mut [u8; PAGE_SIZE]) -> PageResult<Self> {
+        validate_header(bytes, N::KIND)?;
         Ok(Self::new(Write { bytes }))
     }
 
@@ -685,7 +652,7 @@ pub fn validate_btree_page(bytes: &[u8; PAGE_SIZE]) -> PageResult<()> {
     validate_page(bytes, actual_kind)
 }
 
-fn validate_page(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> PageResult<()> {
+fn validate_header(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> PageResult<()> {
     let Some(actual_kind) = format::PageKind::from_raw(bytes[KIND_OFFSET]) else {
         return Err(PageError::UnknownPageKind { actual: bytes[KIND_OFFSET] });
     };
@@ -725,6 +692,16 @@ fn validate_page(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> Pa
     if format::read_u16(bytes, FRAGMENTED_FREE_BYTES_OFFSET) > MAX_FRAGMENTED_FREE_BYTES {
         return Err(PageError::MalformedPage(PageCorruption::FragmentedFreeBytesTooLarge));
     }
+
+    Ok(())
+}
+
+fn validate_page(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> PageResult<()> {
+    validate_header(bytes, expected_kind)?;
+    let header_size = expected_kind.header_size();
+    let encoded_slot_count = format::read_u16(bytes, SLOT_COUNT_OFFSET);
+    let encoded_content_start = format::read_u16(bytes, CONTENT_START_OFFSET);
+    let content_start = usize::from(encoded_content_start);
 
     let first_freeblock = format::read_optional_u16(bytes, FIRST_FREEBLOCK_OFFSET);
     let mut occupied = [false; USABLE_SPACE_END];

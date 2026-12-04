@@ -1,4 +1,5 @@
 use crate::TxnId;
+use crate::engine::shared::Journal;
 use crate::logical_undo::{Inverse, LogicalUndo};
 use crate::page_cache::PageCache;
 use crate::page_operation::{LeafOperation, LeafPayload};
@@ -32,18 +33,24 @@ impl TreeWriter {
     }
 
     fn logged_edit(&self, txn_id: TxnId, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
-        self.page_cache.validate_transaction_write(txn_id)?;
+        self.page_cache.shared().journal()?.transactions.validate_transaction_write(txn_id)?;
         let root = self.root_page_id();
         let identity = self.root_recovery()?;
-        if !self.page_cache.can_retain_structure(txn_id, identity.incarnation)? {
-            self.apply_physical_edit(key, edit)?;
-            return self.page_cache.validate_transaction_write(txn_id);
+        if !self
+            .page_cache
+            .shared()
+            .journal()?
+            .transactions
+            .has_surviving_root(txn_id, identity.incarnation)?
+        {
+            return self.apply_physical_edit(key, edit);
         }
 
         let action = match edit {
             Edit::Insert(_) => Inverse::Delete,
             Edit::Replace(_) | Edit::Delete => {
-                let record = self.get(key)?.ok_or(PageError::KeyNotFound)?;
+                let record =
+                    self.get(key, Some(identity.incarnation))?.ok_or(PageError::KeyNotFound)?;
                 let value = Box::from(record.value());
                 if matches!(edit, Edit::Delete) {
                     Inverse::Insert(value)
@@ -55,7 +62,7 @@ impl TreeWriter {
         if let Edit::Insert(value) | Edit::Replace(value) = edit {
             self.retain_leaf_split_if_needed(txn_id, key, value, matches!(edit, Edit::Replace(_)))?;
         }
-        let boundary = self.page_cache.begin_action(txn_id)?;
+        let boundary = self.page_cache.shared().journal()?.transactions.begin_action(txn_id)?;
         let leaf_to_rebalance = match edit {
             Edit::Delete => self.delete_preserving_searchability(key)?,
             _ => {
@@ -63,7 +70,7 @@ impl TreeWriter {
                 None
             }
         };
-        self.page_cache.complete_action(
+        self.complete_action(
             txn_id,
             boundary,
             Some(LogicalUndo { root, incarnation: identity.incarnation, key: key.into(), action }),
@@ -72,6 +79,16 @@ impl TreeWriter {
             self.retain_leaf_rebalance_if_needed(txn_id, leaf)?;
         }
         Ok(())
+    }
+
+    fn complete_action(
+        &self,
+        id: TxnId,
+        boundary: crate::transaction_manager::ActionBoundary,
+        inverse: Option<LogicalUndo>,
+    ) -> StorageResult<()> {
+        let Journal { transactions, log } = &mut *self.page_cache.shared().journal()?;
+        transactions.complete_action(log, id, boundary, inverse)
     }
 
     fn retain_leaf_split_if_needed(
@@ -83,14 +100,12 @@ impl TreeWriter {
     ) -> StorageResult<()> {
         let needed = self.leaf_cell_local_size(key, value)?;
         let (page_id, pin, path) = self.leaf_page_pin_path_for_key(key)?;
+        let found = self.search_leaf_slot(page_id, &pin, key)?;
         {
             let guard = pin.read()?;
             let leaf = guard.open::<Leaf>()?;
             let space = leaf.total_reclaimable_space()?;
-            let fits = match (
-                replacing,
-                self.search_leaf_slot_in_page(page_id, guard.page(), &leaf, key)?,
-            ) {
+            let fits = match (replacing, found) {
                 (true, SearchResult::Found(slot)) => needed <= space + leaf.cell_len(slot)?,
                 (false, SearchResult::InsertAt(_)) => {
                     needed + page::format::SLOT_ENTRY_SIZE <= space
@@ -102,11 +117,11 @@ impl TreeWriter {
                 return Ok(());
             }
         }
-        let boundary = self.page_cache.begin_action(txn_id)?;
+        let boundary = self.page_cache.shared().journal()?.transactions.begin_action(txn_id)?;
         let pending = self.split_existing_leaf(page_id, &pin)?;
         drop(pin);
         self.propagate_split(&path, pending)?;
-        self.page_cache.complete_action(txn_id, boundary, None)
+        self.complete_action(txn_id, boundary, None)
     }
 
     fn retain_leaf_rebalance_if_needed(&self, txn_id: TxnId, leaf: PageId) -> StorageResult<()> {
@@ -119,9 +134,9 @@ impl TreeWriter {
         if found != leaf {
             return Err(Self::missing_child_max_key_error(leaf));
         }
-        let boundary = self.page_cache.begin_action(txn_id)?;
+        let boundary = self.page_cache.shared().journal()?.transactions.begin_action(txn_id)?;
         self.repair_deleted_leaf(leaf, &path, false, false, true)?;
-        self.page_cache.complete_action(txn_id, boundary, None)
+        self.complete_action(txn_id, boundary, None)
     }
 
     pub(crate) fn apply_inverse(
@@ -267,20 +282,15 @@ impl TreeWriter {
 
     fn insert_inner(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         let (leaf_page_id, leaf_pin_guard, tree_path) = self.leaf_page_pin_path_for_key(key)?;
-        let (slot_index, has_capacity) = {
-            let leaf_read_guard = leaf_pin_guard.read()?;
-            let page = leaf_read_guard.open::<Leaf>()?;
-            let slot_index = match self.search_leaf_slot_in_page(
-                leaf_page_id,
-                leaf_read_guard.page(),
-                &page,
-                key,
-            )? {
-                SearchResult::Found(_) => return Err(PageError::DuplicateKey.into()),
-                SearchResult::InsertAt(slot_index) => slot_index,
-            };
+        let slot_index = match self.search_leaf_slot(leaf_page_id, &leaf_pin_guard, key)? {
+            SearchResult::Found(_) => return Err(PageError::DuplicateKey.into()),
+            SearchResult::InsertAt(slot_index) => slot_index,
+        };
+        let has_capacity = {
+            let guard = leaf_pin_guard.read()?;
+            let leaf = guard.open::<Leaf>()?;
             let needed = self.leaf_cell_local_size(key, value)? + page::format::SLOT_ENTRY_SIZE;
-            (slot_index, page.total_reclaimable_space()? >= needed)
+            leaf.total_reclaimable_space()? >= needed
         };
         if has_capacity {
             let cell = self.prepare_logged_leaf_payload(key, value)?;
@@ -308,12 +318,11 @@ impl TreeWriter {
     }
 
     fn update_inner(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
-        let (leaf_page_id, tree_path) = self.leaf_page_path_for_key(key)?;
-        let slot_index = match self.search_leaf_slot(leaf_page_id, key)? {
+        let (leaf_page_id, leaf_pin_guard, tree_path) = self.leaf_page_pin_path_for_key(key)?;
+        let slot_index = match self.search_leaf_slot(leaf_page_id, &leaf_pin_guard, key)? {
             SearchResult::Found(slot_index) => slot_index,
             SearchResult::InsertAt(_) => return Err(PageError::KeyNotFound.into()),
         };
-        let leaf_pin_guard = self.page_cache.fetch_page(leaf_page_id)?;
         let has_capacity = {
             let leaf_read_guard = leaf_pin_guard.read()?;
             let page = leaf_read_guard.open::<Leaf>()?;
@@ -372,12 +381,12 @@ impl TreeWriter {
     }
 
     fn delete_row(&self, key: &[u8]) -> StorageResult<Deletion> {
-        let (leaf_page_id, tree_path) = self.leaf_page_path_for_key(key)?;
-        let slot_index = match self.search_leaf_slot(leaf_page_id, key)? {
+        let (leaf_page_id, leaf_pin_guard, tree_path) = self.leaf_page_pin_path_for_key(key)?;
+        let slot_index = match self.search_leaf_slot(leaf_page_id, &leaf_pin_guard, key)? {
             SearchResult::Found(slot_index) => slot_index,
             SearchResult::InsertAt(_) => return Err(PageError::KeyNotFound.into()),
         };
-        let pin = self.page_cache.fetch_page(leaf_page_id)?;
+        let pin = leaf_pin_guard;
         let (old_overflow, empty, removed_maximum) = {
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;

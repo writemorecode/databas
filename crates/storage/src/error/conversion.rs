@@ -8,7 +8,6 @@ use crate::error::{
 };
 use crate::log_manager::{LogManagerError, LogManagerFlushError};
 use crate::page::{CellCorruption, PageCorruption, PageError};
-use crate::page_cache::PageCacheError;
 
 impl From<DiskManagerError> for StorageError {
     fn from(error: DiskManagerError) -> Self {
@@ -28,43 +27,6 @@ impl From<DiskManagerError> for StorageError {
                     page_id: Some(page_id),
                     kind: CorruptionKind::PageChecksumMismatch { expected, actual },
                 })
-            }
-        }
-    }
-}
-
-impl From<PageCacheError> for StorageError {
-    fn from(error: PageCacheError) -> Self {
-        match error {
-            PageCacheError::Storage(error) => *error,
-            PageCacheError::NoEvictableFrame => {
-                Self::LimitExceeded(LimitExceededError::CacheCapacityExhausted)
-            }
-            PageCacheError::PinnedPage { page_id } => {
-                invariant(InvariantViolation::PinnedPageDuringFlush { page_id })
-            }
-            PageCacheError::PageImmutableBorrowConflict { page_id }
-            | PageCacheError::PageMutableBorrowConflict { page_id } => {
-                invariant(InvariantViolation::PageBorrowConflict { page_id })
-            }
-            PageCacheError::InvalidFrameCount { frame_count } => {
-                invariant(InvariantViolation::InvalidFrameCount { frame_count })
-            }
-            PageCacheError::FrameAllocationFailed { source, .. } => {
-                Self::Internal(InternalError::AllocationFailed(source))
-            }
-            PageCacheError::CorruptPageTableEntry { page_id, frame_id, frame_count } => {
-                invariant(InvariantViolation::CorruptPageTableEntry {
-                    page_id,
-                    frame_id,
-                    frame_count,
-                })
-            }
-            PageCacheError::PinCountOverflow { page_id } => {
-                invariant(InvariantViolation::PagePinCountOverflow { page_id })
-            }
-            PageCacheError::Poisoned { lock } => {
-                Self::Internal(InternalError::SynchronizationPoisoned { lock })
             }
         }
     }

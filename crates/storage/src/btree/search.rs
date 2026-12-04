@@ -1,14 +1,13 @@
-use crate::page_recovery::PageRecovery;
+use crate::{Lsn, page_recovery::PageRecovery};
 use std::ops::Bound;
 
 use super::payload::{compare_key_prefix, compare_overflow_key};
-use super::root::{expect_page_kind, read_page_kind};
+use super::root::{expect_page_kind, page_error_with_id, read_page_kind};
 use super::{
-    AtomicOrdering, AtomicU64, BoundResult, ChildSlotRef, Direction, Interior, Leaf, Ordering,
-    PAGE_SIZE, PageCache, PageId, PageKind, PathFrame, PinGuard, RawInterior, RawLeaf, Read,
-    Record, SearchResult, StorageResult, TreeReader,
+    AtomicOrdering, AtomicU64, ChildSlotRef, Direction, Interior, Leaf, Ordering, PAGE_SIZE,
+    PageCache, PageId, PageKind, PathFrame, PinGuard, RawLeaf, Read, Record, SearchResult,
+    StorageResult, TreeReader,
 };
-use crate::page::{InteriorCell, LeafCell};
 
 pub fn advance_mutation_epoch(epoch: &AtomicU64) {
     epoch.fetch_add(1, AtomicOrdering::Release);
@@ -51,121 +50,93 @@ impl TreeReader {
         Record::new(&self.page_cache, position.page, position.slot)
     }
 
-    fn compare_leaf_key_in_page(
-        &self,
-        page_id: PageId,
-        page_bytes: &[u8; PAGE_SIZE],
-        leaf: &RawLeaf<Read<'_>>,
-        slot_index: u16,
-        key: &[u8],
-    ) -> StorageResult<Ordering> {
-        let LeafCell { key_len, first_overflow_page_id, inline_range, .. } =
-            leaf.cell(slot_index)?;
-        let inline_key_len = key_len.min(inline_range.len());
-        let inline_key = &page_bytes[inline_range.start..inline_range.start + inline_key_len];
-        if let Some(ordering) = compare_key_prefix(page_id, inline_key, key_len, key)? {
-            return Ok(ordering);
-        }
-
-        compare_overflow_key(
-            &self.page_cache,
-            page_id,
-            key,
-            inline_key_len,
-            first_overflow_page_id,
-            key_len,
-        )
-    }
-
-    fn compare_interior_key_in_page(
-        &self,
-        page_id: PageId,
-        page_bytes: &[u8; PAGE_SIZE],
-        interior: &RawInterior<Read<'_>>,
-        slot_index: u16,
-        key: &[u8],
-    ) -> StorageResult<Ordering> {
-        let InteriorCell { key_len, first_overflow_page_id, inline_range, .. } =
-            interior.cell(slot_index)?;
-        let inline_key_len = key_len.min(inline_range.len());
-        let inline_key = &page_bytes[inline_range.start..inline_range.start + inline_key_len];
-        if let Some(ordering) = compare_key_prefix(page_id, inline_key, key_len, key)? {
-            return Ok(ordering);
-        }
-
-        compare_overflow_key(
-            &self.page_cache,
-            page_id,
-            key,
-            inline_key_len,
-            first_overflow_page_id,
-            key_len,
-        )
-    }
-
     pub(super) fn search_leaf_slot(
         &self,
-        page_id: PageId,
+        id: PageId,
+        pin: &PinGuard,
         key: &[u8],
     ) -> StorageResult<SearchResult> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let leaf = page.open::<Leaf>()?;
-        self.search_leaf_slot_in_page(page_id, page.page(), &leaf, key)
+        self.search_slots(id, pin, PageKind::RawLeaf, key)
     }
 
-    pub(super) fn search_leaf_slot_in_page(
+    fn search_slots(
         &self,
-        page_id: PageId,
-        page_bytes: &[u8; PAGE_SIZE],
-        leaf: &RawLeaf<Read<'_>>,
+        id: PageId,
+        pin: &PinGuard,
+        kind: PageKind,
         key: &[u8],
     ) -> StorageResult<SearchResult> {
-        leaf.search_slots_by(|leaf, slot| {
-            self.compare_leaf_key_in_page(page_id, page_bytes, leaf, slot, key)
-        })
-    }
-
-    fn lower_bound_interior_slot_in_page(
-        &self,
-        page_id: PageId,
-        page_bytes: &[u8; PAGE_SIZE],
-        interior: &RawInterior<Read<'_>>,
-        key: &[u8],
-    ) -> StorageResult<BoundResult> {
-        let mut low: u16 = 0;
-        let slot_count = interior.slot_count();
-        let mut high = slot_count;
-
+        let mut page = pin.read()?;
+        let mut low = 0;
+        let mut high = match kind {
+            PageKind::RawLeaf => page.open::<Leaf>()?.slot_count(),
+            PageKind::RawInterior => page.open::<Interior>()?.slot_count(),
+        };
         while low < high {
-            let mid = low + (high - low) / 2;
-            if self.compare_interior_key_in_page(page_id, page_bytes, interior, mid, key)?
-                == Ordering::Less
-            {
-                low = mid + 1;
+            let slot = low + (high - low) / 2;
+            let (len, inline, overflow) = match kind {
+                PageKind::RawLeaf => {
+                    let cell = page
+                        .open::<Leaf>()?
+                        .cell(slot)
+                        .map_err(|error| page_error_with_id(error, id))?;
+                    (cell.key_len, cell.inline_range, cell.first_overflow_page_id)
+                }
+                PageKind::RawInterior => {
+                    let cell = page
+                        .open::<Interior>()?
+                        .cell(slot)
+                        .map_err(|error| page_error_with_id(error, id))?;
+                    (cell.key_len, cell.inline_range, cell.first_overflow_page_id)
+                }
+            };
+            let prefix_len = len.min(inline.len());
+            let prefix = &page.page()[inline.start..inline.start + prefix_len];
+            let ordering = if let Some(result) = compare_key_prefix(id, prefix, len, key)? {
+                result
             } else {
-                high = mid;
+                // A prefix comparison needs only the validated overflow address
+                // and key length once it leaves the frame.
+                drop(page);
+                let result =
+                    compare_overflow_key(&self.page_cache, id, key, prefix_len, overflow, len)?;
+                page = pin.read()?;
+                result
+            };
+            match ordering {
+                Ordering::Less => low = slot + 1,
+                Ordering::Greater => high = slot,
+                Ordering::Equal => return Ok(SearchResult::Found(slot)),
             }
         }
-
-        if low == slot_count { Ok(BoundResult::PastEnd) } else { Ok(BoundResult::At(low)) }
+        Ok(SearchResult::InsertAt(low))
     }
 
-    /// Chooses the child pointer to follow for `key` from an already-open interior page.
-    fn interior_child_for_key_in_page(
+    fn child_for_key(
         &self,
-        page_id: PageId,
-        page_bytes: &[u8; PAGE_SIZE],
-        interior: &RawInterior<Read<'_>>,
+        id: PageId,
+        pin: &PinGuard,
         key: &[u8],
     ) -> StorageResult<(PageId, ChildSlotRef)> {
-        match self.lower_bound_interior_slot_in_page(page_id, page_bytes, interior, key)? {
-            BoundResult::At(slot_index) => {
-                let left_child = interior.cell(slot_index)?.left_child;
-                Ok((left_child, ChildSlotRef::Slot(slot_index)))
+        let found = self.search_slots(id, pin, PageKind::RawInterior, key)?;
+        let page = pin.read()?;
+        let interior = page.open::<Interior>()?;
+        match found {
+            SearchResult::Found(slot) => {
+                Ok((interior.cell(slot)?.left_child, ChildSlotRef::Slot(slot)))
             }
-            BoundResult::PastEnd => Ok((interior.rightmost_child(), ChildSlotRef::Rightmost)),
+            SearchResult::InsertAt(slot) if slot < interior.slot_count() => {
+                Ok((interior.cell(slot)?.left_child, ChildSlotRef::Slot(slot)))
+            }
+            SearchResult::InsertAt(_) => Ok((interior.rightmost_child(), ChildSlotRef::Rightmost)),
         }
+    }
+
+    fn check_root(bytes: &[u8; PAGE_SIZE], id: PageId, expected: Option<Lsn>) -> StorageResult<()> {
+        if let Some(expected) = expected {
+            PageRecovery::read(bytes).require_incarnation(id, expected)?;
+        }
+        Ok(())
     }
 
     /// Follows the outermost children in the scan direction until reaching a leaf.
@@ -173,13 +144,16 @@ impl TreeReader {
         &self,
         start_page_id: PageId,
         direction: Direction,
+        incarnation: Lsn,
     ) -> StorageResult<PageId> {
         let mut page_id = start_page_id;
+        let mut expected = Some(incarnation);
 
         loop {
             let pin = self.page_cache.fetch_page(page_id)?;
             let next = {
                 let page = pin.read()?;
+                Self::check_root(page.page(), page_id, expected.take())?;
                 match read_page_kind(page.page(), page_id)? {
                     PageKind::RawLeaf => {
                         let _ = page.open::<Leaf>()?;
@@ -203,30 +177,21 @@ impl TreeReader {
     fn descend_for_key(
         &self,
         key: &[u8],
+        mut expected: Option<Lsn>,
         mut on_interior: impl FnMut(PathFrame),
     ) -> StorageResult<(PageId, PinGuard)> {
         let mut page_id = self.root_page_id();
         loop {
             let pin = self.page_cache.fetch_page(page_id)?;
-            let child = {
+            let kind = {
                 let page = pin.read()?;
-                match read_page_kind(page.page(), page_id)? {
-                    PageKind::RawLeaf => {
-                        let _ = page.open::<Leaf>()?;
-                        None
-                    }
-                    PageKind::RawInterior => {
-                        let interior = page.open::<Interior>()?;
-                        Some(self.interior_child_for_key_in_page(
-                            page_id,
-                            page.page(),
-                            &interior,
-                            key,
-                        )?)
-                    }
-                }
+                Self::check_root(page.page(), page_id, expected.take())?;
+                read_page_kind(page.page(), page_id)?
             };
-            let Some((child, child_ref)) = child else { return Ok((page_id, pin)) };
+            if kind == PageKind::RawLeaf {
+                return Ok((page_id, pin));
+            }
+            let (child, child_ref) = self.child_for_key(page_id, &pin, key)?;
             on_interior(PathFrame { page_id, child_ref });
             page_id = child;
         }
@@ -245,7 +210,7 @@ impl TreeReader {
         key: &[u8],
     ) -> StorageResult<(PageId, PinGuard, Vec<PathFrame>)> {
         let mut path = Vec::new();
-        let (page_id, pin) = self.descend_for_key(key, |frame| path.push(frame))?;
+        let (page_id, pin) = self.descend_for_key(key, None, |frame| path.push(frame))?;
         Ok((page_id, pin, path))
     }
 
@@ -253,20 +218,22 @@ impl TreeReader {
         &self,
         bound: Bound<&[u8]>,
         direction: Direction,
+        incarnation: Lsn,
     ) -> StorageResult<Option<Position>> {
         let key = match bound {
             Bound::Included(key) | Bound::Excluded(key) => key,
             Bound::Unbounded => {
-                let page_id = self.descend_to_edge_leaf(self.root_page_id(), direction)?;
+                let page_id =
+                    self.descend_to_edge_leaf(self.root_page_id(), direction, incarnation)?;
                 return self.leaf_edge(Some(page_id), direction);
             }
         };
         let inclusive = matches!(bound, Bound::Included(_));
-        let (page_id, pin) = self.descend_for_key(key, |_| {})?;
+        let (page_id, pin) = self.descend_for_key(key, Some(incarnation), |_| {})?;
+        let found = self.search_leaf_slot(page_id, &pin, key)?;
         let (slot, sibling) = {
             let guard = pin.read()?;
             let leaf = guard.open::<Leaf>()?;
-            let found = self.search_leaf_slot_in_page(page_id, guard.page(), &leaf, key)?;
             let slot = match (direction, found) {
                 (Direction::Forward, SearchResult::Found(slot)) if !inclusive => Some(slot + 1),
                 (Direction::Forward, SearchResult::Found(slot) | SearchResult::InsertAt(slot)) => {
@@ -333,16 +300,12 @@ impl TreeReader {
     }
 
     /// Searches this tree for an exact byte key.
-    pub fn get(&self, key: &[u8]) -> StorageResult<Option<Record>> {
-        let (page_id, pin) = self.descend_for_key(key, |_| {})?;
-        let found = {
-            let guard = pin.read()?;
-            let leaf = guard.open::<Leaf>()?;
-            self.search_leaf_slot_in_page(page_id, guard.page(), &leaf, key)?
-        };
-        drop(pin);
-        match found {
-            SearchResult::Found(slot) => self.record_at(Position { page: page_id, slot }).map(Some),
+    pub fn get(&self, key: &[u8], incarnation: Option<Lsn>) -> StorageResult<Option<Record>> {
+        let (page_id, pin) = self.descend_for_key(key, incarnation, |_| {})?;
+        match self.search_leaf_slot(page_id, &pin, key)? {
+            SearchResult::Found(slot) => {
+                Record::from_pin(&self.page_cache, pin, page_id, slot).map(Some)
+            }
             SearchResult::InsertAt(_) => Ok(None),
         }
     }

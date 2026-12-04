@@ -17,6 +17,7 @@ use crate::log_manager::{
     LogManager, LogRecordKind as Kind, Lsn, RecoveryLogRecord, TxnId, ZERO_LSN,
 };
 use crate::logical_undo::LogicalUndo;
+use crate::page_allocator::Allocation;
 use crate::page_operation::{LeafOperation, PageOperation};
 use crate::page_patch::PagePatch;
 use crate::page_recovery::{PageInitKind, PageRecovery};
@@ -32,7 +33,7 @@ struct UndoEntry {
 #[derive(Debug, Clone)]
 enum UndoKind {
     Page { page_id: PageId, incarnation: Lsn, undo: PagePatch },
-    Allocation { page_id: PageId, allocated: bool },
+    Allocation { page_id: PageId, state: Allocation },
     Logical(LogicalUndo),
 }
 
@@ -85,7 +86,7 @@ pub enum Outcome {
 
 pub struct CompletedTransaction {
     pub(crate) lsn: Lsn,
-    pub(crate) allocation_states: BTreeMap<PageId, bool>,
+    pub(crate) allocation_states: BTreeMap<PageId, Allocation>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,7 +110,7 @@ struct ActiveTransaction {
     undo: Vec<UndoEntry>,
     // The final state to publish at Commit or Rollback. The physical bitmap
     // keeps all reservations until the outcome is durable.
-    allocation_states: BTreeMap<PageId, bool>,
+    allocation_states: BTreeMap<PageId, Allocation>,
     poisoned: bool,
     inverse: InverseState,
     pending_restore: Option<PageRestore>,
@@ -117,7 +118,7 @@ struct ActiveTransaction {
 }
 
 impl ActiveTransaction {
-    fn new(begin_lsn: Lsn, allocation_states: BTreeMap<PageId, bool>) -> Self {
+    fn new(begin_lsn: Lsn, allocation_states: BTreeMap<PageId, Allocation>) -> Self {
         Self {
             begin_lsn,
             head: begin_lsn,
@@ -157,7 +158,7 @@ impl TransactionManager {
         txn_id: TxnId,
         begin_lsn: Lsn,
         head: Lsn,
-        pending: BTreeMap<PageId, bool>,
+        pending: BTreeMap<PageId, Allocation>,
         chain: Vec<(&RecoveryLogRecord, Lsn)>,
     ) {
         let mut active = ActiveTransaction::new(begin_lsn, pending);
@@ -166,10 +167,10 @@ impl TransactionManager {
         for (record, prev_lsn) in chain.into_iter().rev() {
             let kind = match &record.kind {
                 Kind::PageInit { page_id, .. } => {
-                    UndoKind::Allocation { page_id: *page_id, allocated: true }
+                    UndoKind::Allocation { page_id: *page_id, state: Allocation::Reserved }
                 }
                 Kind::PageDealloc { page_id } => {
-                    UndoKind::Allocation { page_id: *page_id, allocated: false }
+                    UndoKind::Allocation { page_id: *page_id, state: Allocation::Free }
                 }
                 Kind::PageUpdate { page_id, incarnation, undo, .. } => UndoKind::Page {
                     page_id: *page_id,
@@ -227,7 +228,7 @@ impl TransactionManager {
     pub(crate) fn page_pending_dealloc(&self, page_id: PageId) -> bool {
         self.transactions
             .values()
-            .any(|active| active.allocation_states.get(&page_id) == Some(&false))
+            .any(|active| active.allocation_states.get(&page_id) == Some(&Allocation::Free))
     }
 
     pub(crate) fn record_page_init(
@@ -262,7 +263,7 @@ impl TransactionManager {
             Some(kind) => Kind::PageInit { page_id, kind },
             None => Kind::PageDealloc { page_id },
         };
-        let allocated = init.is_some();
+        let state = Allocation::from_allocated(init.is_some());
         let lsn = self
             .active_mut(txn_id)?
             .append(log, txn_id, &kind)
@@ -271,9 +272,9 @@ impl TransactionManager {
         active.undo.push(UndoEntry {
             lsn,
             prev_lsn,
-            kind: UndoKind::Allocation { page_id, allocated },
+            kind: UndoKind::Allocation { page_id, state },
         });
-        active.allocation_states.insert(page_id, allocated);
+        active.allocation_states.insert(page_id, state);
         Ok(lsn)
     }
 
@@ -531,14 +532,18 @@ impl TransactionManager {
                 active.pending_restore = Some(restore.clone());
                 Ok(UndoStep::Page(restore))
             }
-            UndoKind::Allocation { page_id, allocated } => {
-                let (page_id, allocated) = (*page_id, !allocated);
+            UndoKind::Allocation { page_id, state } => {
+                let (page_id, state) = (*page_id, state.inverse());
                 active.append(
                     log,
                     txn_id,
-                    &Kind::AllocationCompensation { page_id, allocated, undo_next_lsn: next },
+                    &Kind::AllocationCompensation {
+                        page_id,
+                        allocated: state.is_reserved(),
+                        undo_next_lsn: next,
+                    },
                 )?;
-                active.allocation_states.insert(page_id, allocated);
+                active.allocation_states.insert(page_id, state);
                 active.undo.pop();
                 Ok(UndoStep::Allocation)
             }
