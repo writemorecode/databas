@@ -113,12 +113,8 @@ impl<'db> Statement<'db> {
         let bounds = (table_bound(range.lower), table_bound(range.upper));
         let mut scan = Scan::new(cursor, bounds, direction);
         Ok(scan_rows(move || {
-            let Some((record, key)) = scan.next_record(|record, _| {
-                record.with_key(|key| {
-                    let key = decode_table_key(key)?;
-                    Ok(encode_table_key(key))
-                })?
-            })?
+            let Some((record, key)) = scan
+                .next_record(|record, _| Ok(encode_table_key(decode_table_key(record.key())?)))?
             else {
                 return Ok(None);
             };
@@ -151,10 +147,8 @@ impl<'db> Statement<'db> {
         Ok(scan_rows(move || {
             let Some((entry, _)) = scan.next_record(|entry, previous| {
                 let mut key = previous.unwrap_or_default();
-                entry.with_key(|bytes| {
-                    key.clear();
-                    key.extend_from_slice(bytes);
-                })?;
+                key.clear();
+                key.extend_from_slice(entry.key());
                 Ok(key)
             })?
             else {

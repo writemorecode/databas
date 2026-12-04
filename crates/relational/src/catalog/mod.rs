@@ -371,11 +371,9 @@ impl<'db> Catalog<'db> {
         let mut cursor = self.cursor(root)?;
         let mut rows = Vec::new();
         while let Some(record) = cursor.next_record()? {
-            rows.push(record.with_key_value(|key, bytes| {
-                decode_table_key(key)?;
-                let values = decode_refs(bytes).map_err(|e| invalid_row(name, e))?;
-                decode(&values).map_err(|e| invalid_row(name, e))
-            })??);
+            decode_table_key(record.key())?;
+            let values = decode_refs(record.value()).map_err(|e| invalid_row(name, e))?;
+            rows.push(decode(&values).map_err(|e| invalid_row(name, e))?);
         }
         Ok(rows)
     }

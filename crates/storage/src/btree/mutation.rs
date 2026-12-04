@@ -57,10 +57,8 @@ impl TreeCursor {
         let action = match edit {
             Edit::Insert(_) => Inverse::Delete,
             Edit::Replace(_) | Edit::Delete => {
-                let value = self
-                    .get(key)?
-                    .ok_or(PageError::KeyNotFound)?
-                    .with_value(|bytes| Box::<[u8]>::from(bytes))?;
+                let record = self.get(key)?.ok_or(PageError::KeyNotFound)?;
+                let value = Box::from(record.value());
                 if matches!(edit, Edit::Delete) {
                     Inverse::Insert(value)
                 } else {

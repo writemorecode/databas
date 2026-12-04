@@ -54,8 +54,7 @@ pub(super) fn sweep_unpublished_wal() -> RunResult<()> {
     drop(storage);
     sweep_recovery_cuts(&failed, "unpublished WAL", |_, storage| {
         let mut tree = storage.tree_cursor(root)?;
-        let value =
-            tree.get(b"key")?.map(|record| record.with_value(<[u8]>::to_vec)).transpose()?;
+        let value = tree.get(b"key")?.map(|record| record.value().to_vec());
         if value.as_deref() != Some(b"committed") {
             return Err(RunError::Mismatch("lost the committed value".into()));
         }

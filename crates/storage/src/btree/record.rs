@@ -1,144 +1,46 @@
-use crate::page::LeafCell;
-use std::fmt;
-use std::ops::Range;
+use super::payload::{append_overflow_chain_exact, cell_corruption};
+use super::{CorruptionKind, Leaf, PageCache, PageId, StorageResult};
 
-use super::payload::{cell_corruption, materialize_leaf_cell};
-use super::{CorruptionKind, Leaf, PageCache, PageId, PinGuard, StorageResult};
-
-pub(in crate::btree) enum RecordStorage {
-    PageResident { pin: PinGuard, key_range: Range<usize>, value_range: Range<usize> },
-    Materialized { key: Box<[u8]>, value: Box<[u8]> },
-}
-
-/// Raw record returned by tree reads and cursor iteration.
-///
-/// Records for cells that fit entirely in their leaf page borrow the page
-/// through an internal pin and only expose byte slices during accessor
-/// callbacks. Records for cells with overflow payload are materialized into
-/// fixed-size heap allocations. Copy bytes through the accessor callbacks when
-/// a stable snapshot is needed across later tree mutations.
+/// An owned key and value from a tree. It remains valid across later edits.
 pub struct Record {
-    page_id: PageId,
-    slot_index: u16,
-    storage: RecordStorage,
-}
-
-/// Borrowed record view valid only for the callback that receives it.
-#[derive(Debug, Clone, Copy)]
-pub struct RecordView<'a> {
-    key: &'a [u8],
-    value: &'a [u8],
-}
-
-impl<'a> RecordView<'a> {
-    fn new(key: &'a [u8], value: &'a [u8]) -> Self {
-        Self { key, value }
-    }
-
-    /// Returns the record key bytes.
-    pub(crate) fn key(&self) -> &'a [u8] {
-        self.key
-    }
-
-    /// Returns the record value bytes.
-    pub(crate) fn value(&self) -> &'a [u8] {
-        self.value
-    }
-
-    /// Returns the record key and value bytes.
-    fn key_value(&self) -> (&'a [u8], &'a [u8]) {
-        (self.key, self.value)
-    }
+    bytes: Vec<u8>,
+    key_len: usize,
 }
 
 impl Record {
-    /// Builds a record view from one raw leaf-page slot.
-    pub(crate) fn new(
-        page_cache: &PageCache,
-        page_id: PageId,
-        slot_index: u16,
-    ) -> StorageResult<Self> {
-        let pin = page_cache.fetch_page(page_id)?;
-        let LeafCell { key_len, value_len, first_overflow_page_id, inline_range } = {
+    pub(super) fn new(cache: &PageCache, page_id: PageId, slot: u16) -> StorageResult<Self> {
+        let (mut bytes, cell) = {
+            let pin = cache.fetch_page(page_id)?;
             let page = pin.read()?;
-            let leaf = page.open::<Leaf>()?;
-            leaf.cell(slot_index)?
+            let cell = page.open::<Leaf>()?.cell(slot)?;
+            let mut bytes = Vec::with_capacity(cell.key_len + cell.value_len);
+            bytes.extend_from_slice(&page.page()[cell.inline_range.clone()]);
+            (bytes, cell)
         };
-
-        let storage = match first_overflow_page_id {
-            None => {
-                if inline_range.len() != key_len + value_len {
-                    return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
-                }
-
-                let key_start = inline_range.start;
-                let value_start = key_start + key_len;
-                RecordStorage::PageResident {
-                    pin,
-                    key_range: key_start..value_start,
-                    value_range: value_start..inline_range.end,
-                }
-            }
-            Some(first_overflow_page_id) => {
-                let (key, value) = {
-                    let page = pin.read()?;
-                    materialize_leaf_cell(
-                        page_cache,
-                        page_id,
-                        &page.page()[inline_range],
-                        first_overflow_page_id,
-                        key_len,
-                        value_len,
-                    )?
-                };
-                drop(pin);
-
-                RecordStorage::Materialized { key, value }
-            }
-        };
-
-        Ok(Self { page_id, slot_index, storage })
-    }
-
-    /// Executes `f` with a borrowed view of this record.
-    pub(crate) fn with_view<R>(&self, f: impl FnOnce(RecordView<'_>) -> R) -> StorageResult<R> {
-        match &self.storage {
-            RecordStorage::PageResident { pin, key_range, value_range } => {
-                let page = pin.read()?;
-                let key = &page.page()[key_range.clone()];
-                let value = &page.page()[value_range.clone()];
-                Ok(f(RecordView::new(key, value)))
-            }
-            RecordStorage::Materialized { key, value } => {
-                Ok(f(RecordView::new(key.as_ref(), value.as_ref())))
-            }
+        let payload_len = cell.key_len + cell.value_len;
+        if let Some(first) = cell.first_overflow_page_id {
+            append_overflow_chain_exact(cache, first, &mut bytes, payload_len)?;
         }
+        if bytes.len() != payload_len {
+            return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
+        }
+        Ok(Self { bytes, key_len: cell.key_len })
     }
 
-    /// Executes `f` with a borrowed view of the record key.
-    pub fn with_key<R>(&self, f: impl FnOnce(&[u8]) -> R) -> StorageResult<R> {
-        self.with_view(|record| f(record.key()))
+    pub fn key(&self) -> &[u8] {
+        &self.bytes[..self.key_len]
     }
 
-    /// Executes `f` with a borrowed view of the record value.
-    pub fn with_value<R>(&self, f: impl FnOnce(&[u8]) -> R) -> StorageResult<R> {
-        self.with_view(|record| f(record.value()))
-    }
-
-    /// Executes `f` with borrowed views of the key and value.
-    pub fn with_key_value<R>(&self, f: impl FnOnce(&[u8], &[u8]) -> R) -> StorageResult<R> {
-        self.with_view(|record| {
-            let (key, value) = record.key_value();
-            f(key, value)
-        })
+    pub fn value(&self) -> &[u8] {
+        &self.bytes[self.key_len..]
     }
 }
 
-impl fmt::Debug for Record {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Record")
-            .field("page_id", &self.page_id)
-            .field("slot_index", &self.slot_index)
-            .finish_non_exhaustive()
+            .field("key_len", &self.key_len)
+            .field("value_len", &self.value().len())
+            .finish()
     }
 }
