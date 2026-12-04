@@ -29,18 +29,20 @@ logical locking. Direct storage callers serialize conflicting tree access.
 ```rust
 use databas_storage::{Direction, KeyBounds, Storage};
 
-let storage = Storage::open_or_create("example.db")?;
-let root = storage.write(|tx| {
-    let root = tx.create_tree()?;
-    tx.insert(root, b"key", b"value")?;
-    Ok(root)
-})?;
+fn main() -> databas_storage::error::StorageResult<()> {
+    let storage = Storage::open_or_create("example.db")?;
+    let root = storage.write(|tx| {
+        let root = tx.create_tree()?;
+        tx.insert(root, b"key", b"value")?;
+        Ok(root)
+    })?;
 
-let mut scan = storage.tree(root)?.scan(KeyBounds::all(), Direction::Forward);
-while let Some(record) = scan.next_record()? {
-    println!("{:?} => {:?}", record.key(), record.value());
+    let mut scan = storage.tree(root)?.scan(KeyBounds::all(), Direction::Forward);
+    while let Some(record) = scan.next_record()? {
+        println!("{:?} => {:?}", record.key(), record.value());
+    }
+    Ok(())
 }
-# Ok::<(), databas_storage::error::StorageError>(())
 ```
 
 A transaction-scoped scan borrows the transaction, and each returned record
@@ -177,8 +179,8 @@ clients share the storage engine and keep operating across injected I/O errors
 and power losses. Recovery checks the B+-trees against the client transaction
 history and checks exact separators, sibling links, and allocation ownership.
 Focused scenarios cover interrupted structural changes, pending page
-compensation, checkpoint capture, and recovery of frozen pre-refactor images. To replay a randomized
-failure, use the same build and seed and replace
+compensation, checkpoint capture, and recovery of frozen pre-refactor images.
+To replay a randomized failure, use the same build and seed and replace
 `--duration 15m` with the reported `--events N`.
 
 `DROP TABLE name;` removes a user table and all of its secondary indexes.

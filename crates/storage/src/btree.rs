@@ -99,11 +99,9 @@ enum LeafSplitCell<'a> {
     New { key: &'a [u8], value: &'a [u8] },
 }
 
-/// Child pointer plus the maximum key reachable through that child.
-#[derive(Debug, Clone)]
-struct ChildEntry {
-    page_id: PageId,
-    max_key: Option<Separator>,
+struct SeparatedChild {
+    page: PageId,
+    separator: Separator,
 }
 
 #[derive(Debug, Clone)]
