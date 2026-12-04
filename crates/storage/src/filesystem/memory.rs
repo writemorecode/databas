@@ -522,3 +522,42 @@ fn file_offset(offset: u64) -> io::Result<usize> {
 fn bounded_index(choice: u64, bound: usize) -> usize {
     (choice % bound as u64) as usize
 }
+
+impl MemoryFs {
+    /// Restore immutable durable file images with their original inode identities.
+    pub fn from_durable_fixture(mut archive: &[u8]) -> io::Result<Self> {
+        fn invalid() -> io::Error {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid simulator image")
+        }
+
+        let mut state = State::default();
+        while !archive.is_empty() {
+            let (id, rest) = archive.split_first_chunk().ok_or_else(invalid)?;
+            let id = u64::from_le_bytes(*id);
+            let (name_len, rest) = rest.split_first_chunk().ok_or_else(invalid)?;
+            let (file_len, rest) = rest.split_first_chunk().ok_or_else(invalid)?;
+            let (name, rest) = rest
+                .split_at_checked(usize::from(u16::from_le_bytes(*name_len)))
+                .ok_or_else(invalid)?;
+            let file_len = usize::try_from(u64::from_le_bytes(*file_len))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (bytes, rest) = rest.split_at_checked(file_len).ok_or_else(invalid)?;
+            let path = PathBuf::from(
+                std::str::from_utf8(name)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            );
+            let mut inode = Inode::default();
+            inode.write(0, bytes);
+            inode.sync();
+            if state.files.insert(id, inode).is_some()
+                || state.durable_names.insert(path, id).is_some()
+            {
+                return Err(invalid());
+            }
+            state.next_id = state.next_id.max(id);
+            archive = rest;
+        }
+        state.live_names.clone_from(&state.durable_names);
+        Ok(Self(Arc::new(Mutex::new(state))))
+    }
+}

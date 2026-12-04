@@ -182,38 +182,7 @@ pub struct LogRecord<'a> {
     /// Checksummed link to the previous record owned by this transaction.
     pub(crate) prev_lsn: Lsn,
     /// Record payload.
-    pub(crate) kind: LogRecordKind<'a>,
-}
-
-/// Borrowed WAL record payload.
-#[derive(Debug)]
-pub enum LogRecordKind<'a> {
-    /// Transaction start marker.
-    Begin,
-    /// Transaction commit marker.
-    Commit,
-    /// Transaction rollback-complete marker.
-    Rollback,
-    /// Page-local redo and inverse byte runs within one page incarnation.
-    PageUpdate {
-        page_id: PageId,
-        incarnation: Lsn,
-        before_lsn: Lsn,
-        redo: &'a PageOperation,
-        undo: &'a PagePatch,
-    },
-    /// Reserve a page and initialize a new incarnation without logging an image.
-    PageInit { page_id: PageId, kind: PageInitKind },
-    /// Deallocation of a database page by a transaction.
-    PageDealloc { page_id: PageId },
-    /// Redo-only page compensation with the next LSN to undo.
-    PageCompensation { page_id: PageId, incarnation: Lsn, redo: &'a PagePatch, undo_next_lsn: Lsn },
-    /// Redo-only compensation of one allocation bit.
-    AllocationCompensation { page_id: PageId, allocated: bool, undo_next_lsn: Lsn },
-    /// A completed edit replaces its physical undo entries with a key inverse.
-    LogicalEdit { undo: &'a LogicalUndo, undo_next_lsn: Lsn },
-    /// End a nested top action or a logical inverse; undo skips its physical work.
-    SkipUndo { undo_next_lsn: Lsn },
+    pub(crate) kind: &'a LogRecordKind,
 }
 
 /// Owned WAL record returned by recovery scans.
@@ -229,12 +198,12 @@ pub struct RecoveryLogRecord {
     /// Transaction that owns this record.
     pub(crate) txn_id: TxnId,
     /// Owned record payload.
-    pub(crate) kind: RecoveryLogRecordKind,
+    pub(crate) kind: LogRecordKind,
 }
 
 /// Owned WAL record payload used by crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryLogRecordKind {
+pub enum LogRecordKind {
     /// Transaction start marker.
     Begin,
     /// Transaction commit marker.
@@ -429,7 +398,7 @@ impl LogManager {
     pub(crate) fn append_record(
         &mut self,
         txn_id: TxnId,
-        kind: LogRecordKind<'_>,
+        kind: &LogRecordKind,
     ) -> Result<Lsn, LogManagerError> {
         if self.poisoned {
             return Err(LogManagerError::Poisoned);
@@ -668,46 +637,34 @@ fn read_log(
     Ok((wal_file, scan))
 }
 
-impl RecoveryLogRecordKind {
-    fn as_log_record_kind(&self) -> LogRecordKind<'_> {
-        match self {
-            Self::Begin => LogRecordKind::Begin,
-            Self::Commit => LogRecordKind::Commit,
-            Self::Rollback => LogRecordKind::Rollback,
-            Self::PageInit { page_id, kind } => {
-                LogRecordKind::PageInit { page_id: *page_id, kind: *kind }
-            }
-            Self::PageDealloc { page_id } => LogRecordKind::PageDealloc { page_id: *page_id },
-            Self::PageCompensation { page_id, incarnation, redo, undo_next_lsn } => {
-                LogRecordKind::PageCompensation {
-                    page_id: *page_id,
-                    incarnation: *incarnation,
-                    redo,
-                    undo_next_lsn: *undo_next_lsn,
-                }
-            }
-            Self::AllocationCompensation { page_id, allocated, undo_next_lsn } => {
-                LogRecordKind::AllocationCompensation {
-                    page_id: *page_id,
-                    allocated: *allocated,
-                    undo_next_lsn: *undo_next_lsn,
-                }
-            }
-            Self::LogicalEdit { undo, undo_next_lsn } => {
-                LogRecordKind::LogicalEdit { undo, undo_next_lsn: *undo_next_lsn }
-            }
-            Self::SkipUndo { undo_next_lsn } => {
-                LogRecordKind::SkipUndo { undo_next_lsn: *undo_next_lsn }
-            }
-            Self::PageUpdate { page_id, incarnation, before_lsn, redo, undo } => {
-                LogRecordKind::PageUpdate {
-                    page_id: *page_id,
-                    incarnation: *incarnation,
-                    before_lsn: *before_lsn,
-                    redo,
-                    undo,
-                }
-            }
-        }
+#[cfg(feature = "simulation")]
+pub fn verify_baseline_frame(fs: &FileSystem, path: &Path) -> crate::error::StorageResult<()> {
+    let identity = fs.open(path, OpenMode::Existing)?.identity()?;
+    let wal = path.with_added_extension("wal");
+    let (mut file, scan) = read_log(fs, &wal, identity, LogReadMode::Checkpoint)?;
+    let records: Vec<_> = scan
+        .records
+        .iter()
+        .filter(|record| record.txn_id == 500)
+        .map(|record| LogRecord {
+            txn_id: record.txn_id,
+            prev_lsn: record.prev_lsn,
+            kind: &record.kind,
+        })
+        .collect();
+    let mut encoded = Vec::new();
+    serialize_transaction(&mut encoded, 500, &records)?;
+    let frame_len = i64::try_from(encoded.len())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    file.seek(SeekFrom::End(-frame_len))?;
+    let mut found = vec![0; encoded.len()];
+    file.read_exact(&mut found)?;
+    if records.len() != 2 || found != encoded {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "baseline multi-record WAL frame changed",
+        )
+        .into());
     }
+    Ok(())
 }

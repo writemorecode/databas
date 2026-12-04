@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{StorageError, StorageResult};
 use crate::log_manager::{
-    LogManagerError, Lsn, RecoveryLogRecord, RecoveryLogRecordKind as Kind, TxnId, ZERO_LSN,
+    LogManagerError, LogRecordKind as Kind, Lsn, RecoveryLogRecord, TxnId, ZERO_LSN,
 };
 
 pub(super) struct Analysis<'a> {

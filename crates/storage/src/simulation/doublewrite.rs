@@ -163,3 +163,18 @@ pub(super) fn sweep_repair() -> RunResult<()> {
     }
     Ok(())
 }
+
+pub(super) fn check_baseline_image() -> RunResult<()> {
+    let fs = MemoryFs::from_durable_fixture(include_bytes!("fixtures/doublewrite.image"))
+        .map_err(StorageError::from)?;
+    let expected = [
+        header(25),
+        data(22, 25, 1),
+        data(10, 25, 2),
+        data(10, 25, 33),
+        data(30, 30, 44),
+        data(30, 30, 55),
+    ];
+    verify(&mut repair(&fs)?, &expected)?;
+    verify(&mut repair(&fs)?, &expected)
+}

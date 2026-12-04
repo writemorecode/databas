@@ -2,16 +2,16 @@
 
 use std::io::{Read, Write};
 
-use crc::{CRC_32_ISO_HDLC, Crc, Digest};
+use crc::{CRC_32_ISO_HDLC, Crc};
 
 use crate::logical_undo::{Inverse, LogicalUndo};
 use crate::page_operation::{LeafOperation, LeafPayload, PageOperation};
 use crate::page_patch::{InvalidPagePatch, PagePatch};
 use crate::page_recovery::PageInitKind;
 
-use super::{LogManagerError, LogRecord, LogRecordKind, Lsn, RecoveryLogRecordKind, TxnId};
+use super::{LogManagerError, LogRecord, LogRecordKind, Lsn, TxnId};
 
-pub(super) type DecodedRecord = (Lsn, RecoveryLogRecordKind);
+pub(super) type DecodedRecord = (Lsn, LogRecordKind);
 
 const HEADER_MAGIC: [u8; 8] = *b"DBWALHDR";
 const FOOTER_MAGIC: [u8; 8] = *b"DBWALFTR";
@@ -53,15 +53,22 @@ pub(super) fn serialize_transaction<W: Write>(
     validate_record_txn_ids(txn_id, records)?;
     let entry_count = u32::try_from(records.len())
         .map_err(|_out_of_range| LogManagerError::TooManyRecords { count: records.len() })?;
-    let payload_len = serialized_records_len(records)?;
-
+    // Validate the same fields that will be written before emitting the header.
+    let mut payload_len = 0u64;
+    encode_records(records, |bytes| {
+        payload_len = payload_len
+            .checked_add(bytes.len() as u64)
+            .ok_or(LogManagerError::PayloadLengthOverflow)?;
+        Ok(())
+    })?;
     write_frame_header(&mut writer, txn_id, entry_count, payload_len)?;
 
     let mut digest = CRC32.digest();
-    for record in records {
-        write_crc_u64(&mut writer, &mut digest, record.prev_lsn)?;
-        write_log_record_payload(&mut writer, &mut digest, &record.kind)?;
-    }
+    encode_records(records, |bytes| {
+        writer.write_all(bytes)?;
+        digest.update(bytes);
+        Ok(())
+    })?;
 
     write_frame_footer(&mut writer, txn_id, digest.finalize())?;
     Ok(())
@@ -141,7 +148,7 @@ struct FramePayload<'a>(&'a [u8]);
 
 impl<'a> FramePayload<'a> {
     fn read_record(&mut self) -> Result<DecodedRecord, LogManagerError> {
-        use RecoveryLogRecordKind as Kind;
+        use LogRecordKind as Kind;
         let prev_lsn = u64::from_le_bytes(self.read_array()?);
         let kind = match self.read_array::<1>()?[0] {
             KIND_BEGIN => Kind::Begin,
@@ -201,7 +208,7 @@ impl<'a> FramePayload<'a> {
         Ok((prev_lsn, kind))
     }
 
-    fn read_logical_undo(&mut self) -> Result<RecoveryLogRecordKind, LogManagerError> {
+    fn read_logical_undo(&mut self) -> Result<LogRecordKind, LogManagerError> {
         let undo_next_lsn = u64::from_le_bytes(self.read_array()?);
         let root = u64::from_le_bytes(self.read_array()?);
         let incarnation = u64::from_le_bytes(self.read_array()?);
@@ -223,7 +230,7 @@ impl<'a> FramePayload<'a> {
             INVERSE_INSERT => Inverse::Insert(value.into()),
             _ => Inverse::Replace(value.into()),
         };
-        Ok(RecoveryLogRecordKind::LogicalEdit {
+        Ok(LogRecordKind::LogicalEdit {
             undo: LogicalUndo { root, incarnation, key, action },
             undo_next_lsn,
         })
@@ -331,35 +338,15 @@ pub(super) fn validate_record_txn_ids(
     Ok(())
 }
 
-fn serialized_records_len(records: &[LogRecord<'_>]) -> Result<u64, LogManagerError> {
-    let mut len = 0u64;
+fn encode_records(
+    records: &[LogRecord<'_>],
+    mut emit: impl FnMut(&[u8]) -> Result<(), LogManagerError>,
+) -> Result<(), LogManagerError> {
     for record in records {
-        len = len
-            .checked_add(8 + serialized_record_len(&record.kind)?)
-            .ok_or(LogManagerError::PayloadLengthOverflow)?;
+        emit(&record.prev_lsn.to_le_bytes())?;
+        encode_record(&mut emit, record.kind)?;
     }
-    Ok(len)
-}
-
-fn serialized_record_len(kind: &LogRecordKind<'_>) -> Result<u64, LogManagerError> {
-    Ok(match kind {
-        LogRecordKind::Begin | LogRecordKind::Commit | LogRecordKind::Rollback => 1,
-        LogRecordKind::PageUpdate { redo, undo, .. } => {
-            1 + 8 + 8 + 8 + operation_len(redo) + 2 + undo.bytes().len() as u64
-        }
-        LogRecordKind::PageInit { .. } => 1 + 8 + 1,
-        LogRecordKind::PageDealloc { .. } => 1 + 8,
-        LogRecordKind::PageCompensation { redo, .. } => {
-            1 + 8 + 8 + 8 + 2 + redo.bytes().len() as u64
-        }
-        LogRecordKind::AllocationCompensation { .. } => 1 + 8 + 8 + 1,
-        LogRecordKind::LogicalEdit { undo, .. } => {
-            let (_, value) = inverse_payload(&undo.action);
-            let (key_len, value_len) = logical_lengths(undo, value)?;
-            1 + 8 + 8 + 8 + 1 + 2 + 2 + u64::from(key_len) + u64::from(value_len)
-        }
-        LogRecordKind::SkipUndo { .. } => 1 + 8,
-    })
+    Ok(())
 }
 
 fn logical_lengths(undo: &LogicalUndo, value: &[u8]) -> Result<(u16, u16), LogManagerError> {
@@ -378,16 +365,6 @@ fn inverse_payload(inverse: &Inverse) -> (u8, &[u8]) {
         Inverse::Delete => (INVERSE_DELETE, &[]),
         Inverse::Insert(value) => (INVERSE_INSERT, value),
         Inverse::Replace(value) => (INVERSE_REPLACE, value),
-    }
-}
-
-fn operation_len(operation: &PageOperation) -> u64 {
-    1 + match operation {
-        PageOperation::Patch(patch) => 2 + patch.bytes().len() as u64,
-        PageOperation::Leaf(
-            LeafOperation::Insert { cell, .. } | LeafOperation::Replace { cell, .. },
-        ) => 2 + 2 + 2 + 8 + cell.inline.len() as u64,
-        PageOperation::Leaf(LeafOperation::Delete { .. }) => 2,
     }
 }
 
@@ -414,87 +391,77 @@ fn write_frame_footer<W: Write>(
     writer.write_all(&payload_crc32.to_le_bytes())
 }
 
-fn write_log_record_payload<W: Write>(
-    writer: &mut W,
-    digest: &mut Digest<'_, u32>,
-    kind: &LogRecordKind<'_>,
+fn encode_record(
+    emit: &mut impl FnMut(&[u8]) -> Result<(), LogManagerError>,
+    kind: &LogRecordKind,
 ) -> Result<(), LogManagerError> {
     match kind {
-        LogRecordKind::Begin => write_crc_u8(writer, digest, KIND_BEGIN)?,
-        LogRecordKind::Commit => write_crc_u8(writer, digest, KIND_COMMIT)?,
-        LogRecordKind::Rollback => write_crc_u8(writer, digest, KIND_ROLLBACK)?,
+        LogRecordKind::Begin => emit(&[KIND_BEGIN])?,
+        LogRecordKind::Commit => emit(&[KIND_COMMIT])?,
+        LogRecordKind::Rollback => emit(&[KIND_ROLLBACK])?,
         LogRecordKind::PageUpdate { page_id, incarnation, before_lsn, redo, undo } => {
-            write_crc_u8(writer, digest, KIND_PAGE_UPDATE)?;
-            write_crc_u64(writer, digest, *page_id)?;
-            write_crc_u64(writer, digest, *incarnation)?;
-            write_crc_u64(writer, digest, *before_lsn)?;
-            write_operation(writer, digest, redo)?;
-            write_patch(writer, digest, undo)?;
+            emit(&[KIND_PAGE_UPDATE])?;
+            emit(&(*page_id).to_le_bytes())?;
+            emit(&(*incarnation).to_le_bytes())?;
+            emit(&(*before_lsn).to_le_bytes())?;
+            encode_operation(emit, redo)?;
+            encode_patch(emit, undo)?;
         }
         LogRecordKind::PageCompensation { page_id, incarnation, redo, undo_next_lsn } => {
-            write_crc_u8(writer, digest, KIND_PAGE_COMPENSATION)?;
-            write_crc_u64(writer, digest, *page_id)?;
-            write_crc_u64(writer, digest, *incarnation)?;
-            write_crc_u64(writer, digest, *undo_next_lsn)?;
-            write_patch(writer, digest, redo)?;
+            emit(&[KIND_PAGE_COMPENSATION])?;
+            emit(&(*page_id).to_le_bytes())?;
+            emit(&(*incarnation).to_le_bytes())?;
+            emit(&(*undo_next_lsn).to_le_bytes())?;
+            encode_patch(emit, redo)?;
         }
         LogRecordKind::AllocationCompensation { page_id, allocated, undo_next_lsn } => {
-            write_crc_u8(writer, digest, KIND_ALLOCATION_COMPENSATION)?;
-            write_crc_u64(writer, digest, *page_id)?;
-            write_crc_u64(writer, digest, *undo_next_lsn)?;
-            write_crc_u8(writer, digest, u8::from(*allocated))?;
+            emit(&[KIND_ALLOCATION_COMPENSATION])?;
+            emit(&(*page_id).to_le_bytes())?;
+            emit(&(*undo_next_lsn).to_le_bytes())?;
+            emit(&[u8::from(*allocated)])?;
         }
         LogRecordKind::LogicalEdit { undo, undo_next_lsn } => {
             let (tag, value) = inverse_payload(&undo.action);
             let (key_len, value_len) = logical_lengths(undo, value)?;
-            write_crc_u8(writer, digest, KIND_LOGICAL_EDIT)?;
-            write_crc_u64(writer, digest, *undo_next_lsn)?;
-            write_crc_u64(writer, digest, undo.root)?;
-            write_crc_u64(writer, digest, undo.incarnation)?;
-            write_crc_u8(writer, digest, tag)?;
-            write_crc_bytes(writer, digest, &key_len.to_le_bytes())?;
-            write_crc_bytes(writer, digest, &value_len.to_le_bytes())?;
-            write_crc_bytes(writer, digest, &undo.key)?;
-            write_crc_bytes(writer, digest, value)?;
+            emit(&[KIND_LOGICAL_EDIT])?;
+            emit(&(*undo_next_lsn).to_le_bytes())?;
+            emit(&(undo.root).to_le_bytes())?;
+            emit(&(undo.incarnation).to_le_bytes())?;
+            emit(&[tag])?;
+            emit(&key_len.to_le_bytes())?;
+            emit(&value_len.to_le_bytes())?;
+            emit(&undo.key)?;
+            emit(value)?;
         }
         LogRecordKind::SkipUndo { undo_next_lsn } => {
-            write_crc_u8(writer, digest, KIND_SKIP_UNDO)?;
-            write_crc_u64(writer, digest, *undo_next_lsn)?;
+            emit(&[KIND_SKIP_UNDO])?;
+            emit(&(*undo_next_lsn).to_le_bytes())?;
         }
         LogRecordKind::PageInit { page_id, kind } => {
-            write_crc_u8(writer, digest, KIND_PAGE_INIT)?;
-            write_crc_u64(writer, digest, *page_id)?;
-            write_crc_u8(writer, digest, *kind as u8)?;
+            emit(&[KIND_PAGE_INIT])?;
+            emit(&(*page_id).to_le_bytes())?;
+            emit(&[*kind as u8])?;
         }
         LogRecordKind::PageDealloc { page_id } => {
-            write_crc_u8(writer, digest, KIND_PAGE_DEALLOC)?;
-            write_crc_u64(writer, digest, *page_id)?;
+            emit(&[KIND_PAGE_DEALLOC])?;
+            emit(&(*page_id).to_le_bytes())?;
         }
     }
     Ok(())
 }
 
-fn write_crc_u8<W: Write>(
-    writer: &mut W,
-    digest: &mut Digest<'_, u32>,
-    value: u8,
-) -> std::io::Result<()> {
-    write_crc_bytes(writer, digest, &[value])
-}
-
-fn write_operation<W: Write>(
-    writer: &mut W,
-    digest: &mut Digest<'_, u32>,
+fn encode_operation(
+    emit: &mut impl FnMut(&[u8]) -> Result<(), LogManagerError>,
     operation: &PageOperation,
 ) -> Result<(), LogManagerError> {
     match operation {
         PageOperation::Patch(patch) => {
-            write_crc_u8(writer, digest, OP_PATCH)?;
-            write_patch(writer, digest, patch)?;
+            emit(&[OP_PATCH])?;
+            encode_patch(emit, patch)?;
         }
         PageOperation::Leaf(LeafOperation::Delete { slot }) => {
-            write_crc_u8(writer, digest, OP_LEAF_DELETE)?;
-            write_crc_bytes(writer, digest, &slot.to_le_bytes())?;
+            emit(&[OP_LEAF_DELETE])?;
+            emit(&slot.to_le_bytes())?;
         }
         PageOperation::Leaf(
             op @ (LeafOperation::Insert { slot, cell } | LeafOperation::Replace { slot, cell }),
@@ -509,42 +476,23 @@ fn write_operation<W: Write>(
             {
                 return Err(LogManagerError::InvalidPageOperation { tag });
             }
-            write_crc_u8(writer, digest, tag)?;
-            write_crc_bytes(writer, digest, &slot.to_le_bytes())?;
-            write_crc_bytes(writer, digest, &cell.key_len.to_le_bytes())?;
-            write_crc_bytes(writer, digest, &cell.value_len.to_le_bytes())?;
-            write_crc_u64(writer, digest, cell.overflow.unwrap_or(u64::MAX))?;
-            write_crc_bytes(writer, digest, &cell.inline)?;
+            emit(&[tag])?;
+            emit(&slot.to_le_bytes())?;
+            emit(&cell.key_len.to_le_bytes())?;
+            emit(&cell.value_len.to_le_bytes())?;
+            emit(&(cell.overflow.unwrap_or(u64::MAX)).to_le_bytes())?;
+            emit(&cell.inline)?;
         }
     }
     Ok(())
 }
 
-fn write_patch<W: Write>(
-    writer: &mut W,
-    digest: &mut Digest<'_, u32>,
+fn encode_patch(
+    emit: &mut impl FnMut(&[u8]) -> Result<(), LogManagerError>,
     patch: &PagePatch,
 ) -> Result<(), LogManagerError> {
     let len = u16::try_from(patch.bytes().len()).map_err(|_out_of_range| InvalidPagePatch)?;
-    write_crc_bytes(writer, digest, &len.to_le_bytes())?;
-    write_crc_bytes(writer, digest, patch.bytes())?;
-    Ok(())
-}
-
-fn write_crc_u64<W: Write>(
-    writer: &mut W,
-    digest: &mut Digest<'_, u32>,
-    value: u64,
-) -> std::io::Result<()> {
-    write_crc_bytes(writer, digest, &value.to_le_bytes())
-}
-
-fn write_crc_bytes<W: Write>(
-    writer: &mut W,
-    digest: &mut Digest<'_, u32>,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    writer.write_all(bytes)?;
-    digest.update(bytes);
+    emit(&len.to_le_bytes())?;
+    emit(patch.bytes())?;
     Ok(())
 }
