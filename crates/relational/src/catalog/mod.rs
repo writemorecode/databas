@@ -12,52 +12,61 @@ use format::{
 };
 
 use crate::cursor::{decode_table_key, encode_table_key};
-use crate::storage::{Direction, KeyBounds, Storage, Tree, TreeCursor};
+use crate::storage::{Direction, KeyBounds, Storage, Transaction, Tree, TreeId};
 use crate::tuple::{ValueRef, decode_refs};
 use crate::{
     CatalogId, ColumnSchema, ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind,
     IndexColumnSchema, IndexSchema, InvalidArgumentError, PageId, RelationalError,
-    RelationalResult, TableSchema, TupleSchema, TxnId,
+    RelationalResult, TableSchema, TupleSchema,
 };
 
 #[derive(Clone, Copy)]
 pub struct Catalog<'db> {
-    storage: &'db Storage,
-    transaction: Option<TxnId>,
+    source: Source<'db>,
+}
+
+#[derive(Clone, Copy)]
+enum Source<'db> {
+    Storage(&'db Storage),
+    Transaction(&'db Transaction),
 }
 
 pub struct TableMeta {
     pub schema: TableSchema,
-    pub root: PageId,
+    pub root: TreeId,
 }
 
 pub struct IndexMeta {
     pub schema: IndexSchema,
-    pub root: PageId,
+    pub root: TreeId,
 }
 
 impl<'db> Catalog<'db> {
-    pub fn new(storage: &'db Storage, transaction: Option<TxnId>) -> Self {
-        Self { storage, transaction }
+    pub fn new(storage: &'db Storage) -> Self {
+        Self { source: Source::Storage(storage) }
     }
 
-    pub fn initialize(&self) -> RelationalResult<()> {
+    pub fn in_transaction(transaction: &'db Transaction) -> Self {
+        Self { source: Source::Transaction(transaction) }
+    }
+
+    pub fn initialize(storage: &Storage) -> RelationalResult<()> {
         let mut allocated = 0;
         let mut missing = 0;
         for table in system_table_schemas() {
-            if self.storage.tree_root_is_allocated(table.root_page_id)? {
+            if storage.tree_root_is_allocated(table.root_page_id)? {
                 allocated += 1;
             } else if missing == 0 {
                 missing = table.root_page_id;
             }
         }
         if allocated == 0 {
-            let id = self.storage.begin_transaction()?;
-            if let Err(error) = self.seed(id) {
-                self.storage.rollback_transaction(id)?;
+            let mut transaction = storage.begin()?;
+            if let Err(error) = Self::seed(&transaction) {
+                transaction.rollback()?;
                 return Err(error);
             }
-            self.storage.commit_transaction(id)?;
+            transaction.commit()?;
         } else if missing != 0 {
             return Err(corruption(
                 Some(missing),
@@ -67,27 +76,28 @@ impl<'db> Catalog<'db> {
 
         let system = [SYS_TABLES_ROOT_PAGE_ID, SYS_INDEXES_ROOT_PAGE_ID, SYS_COLUMNS_ROOT_PAGE_ID];
         for root in system {
-            self.storage.validate_tree_page_formats(root)?;
+            storage.validate_tree_page_formats(root)?;
         }
-        let mut roots = self
+        let catalog = Catalog::new(storage);
+        let mut roots = catalog
             .tables()?
             .into_iter()
             .map(|row| row.root_page_id)
-            .chain(self.indexes()?.into_iter().map(|row| row.root_page_id))
+            .chain(catalog.indexes()?.into_iter().map(|row| row.root_page_id))
             .collect::<Vec<_>>();
         roots.sort_unstable();
         roots.dedup();
         for root in roots.into_iter().filter(|root| !system.contains(root)) {
-            self.storage.validate_tree_page_formats(root)?;
+            storage.validate_tree_page_formats(root)?;
         }
         // Validate column tuples on demand, as with table and index schema lookup.
         Ok(())
     }
 
-    fn seed(&self, id: TxnId) -> RelationalResult<()> {
+    fn seed(transaction: &Transaction) -> RelationalResult<()> {
         for table in system_table_schemas() {
             let expected = table.root_page_id;
-            let actual = self.storage.transaction_create_tree(id)?.root_page_id();
+            let actual = u64::from(transaction.create_tree()?);
             if actual != expected {
                 return Err(corruption(
                     Some(actual),
@@ -95,9 +105,8 @@ impl<'db> Catalog<'db> {
                 ));
             }
         }
-        let catalog = Self::new(self.storage, Some(id));
-        let mut tables = catalog.cursor(SYS_TABLES_ROOT_PAGE_ID)?;
-        let mut columns = catalog.cursor(SYS_COLUMNS_ROOT_PAGE_ID)?;
+        let tables = SYS_TABLES_ROOT_PAGE_ID.try_into()?;
+        let columns = SYS_COLUMNS_ROOT_PAGE_ID.try_into()?;
         let mut next_column = 1;
         for table in system_table_schemas() {
             let row = TableCatalogRow {
@@ -105,7 +114,7 @@ impl<'db> Catalog<'db> {
                 name: table.name.into(),
                 root_page_id: table.root_page_id,
             };
-            tables.insert(&encode_table_key(row.table_id), &row.to_bytes()?)?;
+            transaction.insert(tables, &encode_table_key(row.table_id), &row.to_bytes()?)?;
             for (ordinal, column) in table.columns.iter().enumerate() {
                 let row = ColumnCatalogRow {
                     column_id: next_column,
@@ -119,22 +128,29 @@ impl<'db> Catalog<'db> {
                     source_table_id: None,
                     source_column_ordinal: None,
                 };
-                columns.insert(&encode_table_key(row.column_id), &row.to_bytes()?)?;
+                transaction.insert(columns, &encode_table_key(row.column_id), &row.to_bytes()?)?;
                 next_column += 1;
             }
         }
         Ok(())
     }
 
-    pub fn cursor(&self, root: PageId) -> RelationalResult<TreeCursor> {
-        Ok(match self.transaction {
-            Some(id) => self.storage.transaction_tree_cursor(id, root)?,
-            None => self.storage.tree_cursor(root)?,
-        })
+    pub fn transaction(&self) -> RelationalResult<&'db Transaction> {
+        match self.source {
+            Source::Transaction(transaction) => Ok(transaction),
+            Source::Storage(_) => {
+                Err(RelationalError::Internal(crate::error::InternalError::InvariantViolation(
+                    crate::error::InvariantViolation::NoActiveTransaction,
+                )))
+            }
+        }
     }
 
-    pub fn read_tree(&self, root: PageId) -> RelationalResult<Tree<'db>> {
-        Ok(self.storage.tree(root.try_into()?)?)
+    pub fn read_tree(&self, root: TreeId) -> RelationalResult<Tree<'db>> {
+        Ok(match self.source {
+            Source::Transaction(transaction) => transaction.tree(root)?,
+            Source::Storage(storage) => storage.tree(root)?,
+        })
     }
 
     pub fn table(&self, name: &str) -> RelationalResult<TableMeta> {
@@ -153,7 +169,7 @@ impl<'db> Catalog<'db> {
                 name: table.name,
                 row: TupleSchema { columns: columns.into_iter().map(column_schema).collect() },
             },
-            root: table.root_page_id,
+            root: table.root_page_id.try_into()?,
         })
     }
 
@@ -200,18 +216,13 @@ impl<'db> Catalog<'db> {
                         unique: index.unique,
                         columns,
                     },
-                    root: index.root_page_id,
+                    root: index.root_page_id.try_into()?,
                 })
             })
             .collect()
     }
 
-    pub fn create_table(
-        &self,
-        id: TxnId,
-        name: &str,
-        row: TupleSchema,
-    ) -> RelationalResult<TableSchema> {
+    pub fn create_table(&self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
         validate_primary_key(name, &row)?;
         let tables = self.tables()?;
         if tables.iter().any(|row| row.name == name) {
@@ -227,17 +238,20 @@ impl<'db> Catalog<'db> {
                 column_row(column_id, CatalogObjectKind::Table, table_id, ordinal, column, None)
             })
             .collect::<RelationalResult<Vec<_>>>()?;
-        let root_page_id = self.storage.transaction_create_tree(id)?.root_page_id();
+        let transaction = self.transaction()?;
+        let root_page_id = transaction.create_tree()?.into();
         let entry = TableCatalogRow { table_id, name: name.into(), root_page_id };
-        self.cursor(SYS_TABLES_ROOT_PAGE_ID)?
-            .insert(&encode_table_key(table_id), &entry.to_bytes()?)?;
+        transaction.insert(
+            SYS_TABLES_ROOT_PAGE_ID.try_into()?,
+            &encode_table_key(table_id),
+            &entry.to_bytes()?,
+        )?;
         self.insert_columns(columns)?;
         Ok(TableSchema { table_id, name: name.into(), row })
     }
 
     pub fn create_index(
         &self,
-        id: TxnId,
         name: &str,
         table: &TableSchema,
         columns: &[&str],
@@ -292,16 +306,20 @@ impl<'db> Catalog<'db> {
                 )
             })
             .collect::<RelationalResult<Vec<_>>>()?;
-        let root = self.storage.transaction_create_tree(id)?.root_page_id();
+        let transaction = self.transaction()?;
+        let root = transaction.create_tree()?;
         let row = IndexCatalogRow {
             index_id,
             name: name.into(),
             table_id: table.table_id,
-            root_page_id: root,
+            root_page_id: root.into(),
             unique: false,
         };
-        self.cursor(SYS_INDEXES_ROOT_PAGE_ID)?
-            .insert(&encode_table_key(index_id), &row.to_bytes()?)?;
+        transaction.insert(
+            SYS_INDEXES_ROOT_PAGE_ID.try_into()?,
+            &encode_table_key(index_id),
+            &row.to_bytes()?,
+        )?;
         self.insert_columns(catalog_columns)?;
         Ok(IndexMeta {
             schema: IndexSchema {
@@ -315,7 +333,7 @@ impl<'db> Catalog<'db> {
         })
     }
 
-    pub fn drop_table(&self, id: TxnId, name: &str) -> RelationalResult<()> {
+    pub fn drop_table(&self, name: &str) -> RelationalResult<()> {
         let table = find_table(self.tables()?, name)?;
         if is_system_table(table.table_id) {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableDrop {
@@ -330,27 +348,31 @@ impl<'db> Catalog<'db> {
             CatalogObjectKind::Table => row.object_id == table.table_id,
             CatalogObjectKind::Index => index_ids.contains(&row.object_id),
         })?;
-        let mut cursor = self.cursor(SYS_INDEXES_ROOT_PAGE_ID)?;
+        let transaction = self.transaction()?;
+        let indexes_root = SYS_INDEXES_ROOT_PAGE_ID.try_into()?;
         for index in indexes {
-            self.storage.transaction_destroy_tree(id, index.root_page_id)?;
-            cursor.delete(&encode_table_key(index.index_id))?;
+            transaction.destroy_tree(index.root_page_id.try_into()?)?;
+            transaction.delete(indexes_root, &encode_table_key(index.index_id))?;
         }
-        self.storage.transaction_destroy_tree(id, table.root_page_id)?;
-        self.cursor(SYS_TABLES_ROOT_PAGE_ID)?.delete(&encode_table_key(table.table_id))?;
+        transaction.destroy_tree(table.root_page_id.try_into()?)?;
+        transaction
+            .delete(SYS_TABLES_ROOT_PAGE_ID.try_into()?, &encode_table_key(table.table_id))?;
         Ok(())
     }
 
-    pub fn drop_index(&self, id: TxnId, name: &str) -> RelationalResult<()> {
+    pub fn drop_index(&self, name: &str) -> RelationalResult<()> {
         let index = self.indexes()?.into_iter().find(|row| row.name == name).ok_or_else(|| {
             RelationalError::InvalidArgument(InvalidArgumentError::IndexNotFound {
                 name: name.into(),
             })
         })?;
-        self.storage.transaction_destroy_tree(id, index.root_page_id)?;
+        let transaction = self.transaction()?;
+        transaction.destroy_tree(index.root_page_id.try_into()?)?;
         self.delete_columns(|row| {
             row.object_kind == CatalogObjectKind::Index && row.object_id == index.index_id
         })?;
-        self.cursor(SYS_INDEXES_ROOT_PAGE_ID)?.delete(&encode_table_key(index.index_id))?;
+        transaction
+            .delete(SYS_INDEXES_ROOT_PAGE_ID.try_into()?, &encode_table_key(index.index_id))?;
         Ok(())
     }
 
@@ -372,7 +394,7 @@ impl<'db> Catalog<'db> {
         name: &'static str,
         decode: fn(&[ValueRef<'_>]) -> Result<T, CatalogError>,
     ) -> RelationalResult<Vec<T>> {
-        let mut scan = self.read_tree(root)?.scan(KeyBounds::all(), Direction::Forward);
+        let mut scan = self.read_tree(root.try_into()?)?.scan(KeyBounds::all(), Direction::Forward);
         let mut rows = Vec::new();
         while let Some(record) = scan.next_record()? {
             decode_table_key(record.key())?;
@@ -391,18 +413,20 @@ impl<'db> Catalog<'db> {
     }
 
     fn insert_columns(&self, rows: Vec<ColumnCatalogRow>) -> RelationalResult<()> {
-        let mut cursor = self.cursor(SYS_COLUMNS_ROOT_PAGE_ID)?;
+        let transaction = self.transaction()?;
+        let root = SYS_COLUMNS_ROOT_PAGE_ID.try_into()?;
         for row in rows {
-            cursor.insert(&encode_table_key(row.column_id), &row.to_bytes()?)?;
+            transaction.insert(root, &encode_table_key(row.column_id), &row.to_bytes()?)?;
         }
         Ok(())
     }
 
     fn delete_columns(&self, filter: impl Fn(&ColumnCatalogRow) -> bool) -> RelationalResult<()> {
         let rows = self.columns()?;
-        let mut cursor = self.cursor(SYS_COLUMNS_ROOT_PAGE_ID)?;
+        let transaction = self.transaction()?;
+        let root = SYS_COLUMNS_ROOT_PAGE_ID.try_into()?;
         for row in rows.iter().filter(|row| filter(row)) {
-            cursor.delete(&encode_table_key(row.column_id))?;
+            transaction.delete(root, &encode_table_key(row.column_id))?;
         }
         Ok(())
     }

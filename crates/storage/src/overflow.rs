@@ -54,7 +54,7 @@ pub fn next_page_id(page_id: PageId, bytes: &[u8; PAGE_SIZE]) -> StorageResult<O
 /// Writes `payload` into a newly allocated overflow chain.
 pub fn write_chain(
     page_cache: &PageCache,
-    txn_id: Option<TxnId>,
+    txn_id: TxnId,
     payload: &[u8],
 ) -> StorageResult<Option<PageId>> {
     write_chain_from_slices(page_cache, txn_id, payload, &[])
@@ -63,7 +63,7 @@ pub fn write_chain(
 /// Writes two consecutive payload slices without concatenating them in memory.
 pub fn write_chain_from_slices(
     page_cache: &PageCache,
-    txn_id: Option<TxnId>,
+    txn_id: TxnId,
     mut first: &[u8],
     mut second: &[u8],
 ) -> StorageResult<Option<PageId>> {

@@ -3,11 +3,11 @@ use super::root::read_page_kind;
 use super::{
     ChildEntry, ChildSlotRef, CorruptionComponent, CorruptionError, CorruptionKind, Interior, Leaf,
     LeafSplitCell, Ordering, PAGE_SIZE, PageError, PageId, PageKind, PathFrame, PendingSplit,
-    RawInterior, RawLeaf, Read, StorageError, StorageResult, TreeCursor, Write, page,
+    RawInterior, RawLeaf, Read, StorageError, StorageResult, TreeWriter, Write, page,
 };
 use crate::page::{InteriorCell, LeafCell};
 
-impl TreeCursor {
+impl TreeWriter {
     /// Returns the previous and next sibling pointers for a leaf page.
     fn read_leaf_page_links(
         &self,

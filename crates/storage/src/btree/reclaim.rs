@@ -4,7 +4,7 @@
 use super::root::read_page_kind;
 use super::{
     Interior, Leaf, PAGE_SIZE, PageCache, PageId, PageKind, RawInterior, RawLeaf, Read,
-    StorageResult, TreeCursor, TxnId, overflow, page,
+    StorageResult, TreeWriter, TxnId, overflow, page,
 };
 use std::collections::HashSet;
 
@@ -36,7 +36,7 @@ pub(super) fn overflow_roots(
 
 pub(super) fn reclaim_chains(
     cache: &PageCache,
-    txn_id: Option<TxnId>,
+    txn_id: TxnId,
     roots: Vec<PageId>,
 ) -> StorageResult<()> {
     let mut visited = HashSet::new();
@@ -58,7 +58,7 @@ pub(super) fn reclaim_chains(
     Ok(())
 }
 
-impl TreeCursor {
+impl TreeWriter {
     pub(super) fn reclaim_page_overflow(&self, page_id: PageId) -> StorageResult<()> {
         let pin = self.page_cache.fetch_page(page_id)?;
         let roots = overflow_roots(pin.read()?.page(), page_id)?;
@@ -106,7 +106,7 @@ pub fn destroy_tree(cache: &PageCache, txn_id: TxnId, root: PageId) -> StorageRe
     }
     cache.tree_mutation_epoch(root)?.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     for id in pages.into_iter().rev() {
-        cache.dealloc_page(Some(txn_id), id)?;
+        cache.dealloc_page(txn_id, id)?;
     }
     Ok(())
 }

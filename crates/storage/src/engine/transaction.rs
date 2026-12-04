@@ -1,0 +1,154 @@
+use std::{
+    cell::Cell,
+    marker::PhantomData,
+    sync::{Arc, Weak},
+};
+
+use crate::{
+    Tree, TreeId, TxnId,
+    btree::{TreeWriter, destroy_tree, initialize_empty_root},
+    error::{InternalError, InvariantViolation, StorageError, StorageResult},
+    transaction_manager::TransactionSavepoint,
+};
+
+use super::{Storage, StorageRuntime};
+
+/// A savepoint belongs to one transaction and one surviving undo prefix.
+#[derive(Clone, Debug)]
+pub struct Savepoint {
+    owner: Weak<StorageRuntime>,
+    mark: TransactionSavepoint,
+}
+
+/// The outcome or work state of a physical transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransactionStatus {
+    Active,
+    RollbackOnly,
+    CommitPending,
+    RollbackPending,
+    Closed,
+}
+
+/// Owns a physical transaction. A shared statement borrow supports reading and
+/// editing together. Outcome operations require an exclusive borrow.
+pub struct Transaction {
+    storage: Storage,
+    id: TxnId,
+    cleanup_on_drop: bool,
+    _exclusive: PhantomData<Cell<()>>,
+}
+
+impl Transaction {
+    pub(super) fn begin(storage: Storage) -> StorageResult<Self> {
+        let id = storage.runtime.begin_transaction()?;
+        Ok(Self { storage, id, cleanup_on_drop: true, _exclusive: PhantomData })
+    }
+
+    pub fn id(&self) -> TxnId {
+        self.id
+    }
+
+    pub fn status(&self) -> StorageResult<TransactionStatus> {
+        self.storage.runtime.transaction_status(self.id)
+    }
+
+    pub fn tree(&self, root: TreeId) -> StorageResult<Tree<'_>> {
+        self.storage.runtime.require_readable_transaction(self.id)?;
+        self.storage.tree(root)
+    }
+
+    pub fn create_tree(&self) -> StorageResult<TreeId> {
+        self.mutate(|| initialize_empty_root(&self.storage.page_cache, self.id)?.try_into())
+    }
+
+    /// The caller holds exclusive logical access and removes external root
+    /// references in this transaction.
+    pub fn destroy_tree(&self, root: TreeId) -> StorageResult<()> {
+        self.mutate(|| destroy_tree(&self.storage.page_cache, self.id, root.into()))
+    }
+
+    pub fn insert(&self, root: TreeId, key: &[u8], value: &[u8]) -> StorageResult<()> {
+        self.mutate(|| {
+            TreeWriter::new(self.storage.page_cache.clone(), root.into(), self.id)?
+                .insert(key, value)
+        })
+    }
+
+    pub fn update(&self, root: TreeId, key: &[u8], value: &[u8]) -> StorageResult<()> {
+        self.mutate(|| {
+            TreeWriter::new(self.storage.page_cache.clone(), root.into(), self.id)?
+                .update(key, value)
+        })
+    }
+
+    pub fn delete(&self, root: TreeId, key: &[u8]) -> StorageResult<()> {
+        self.mutate(|| {
+            TreeWriter::new(self.storage.page_cache.clone(), root.into(), self.id)?.delete(key)
+        })
+    }
+
+    pub fn savepoint(&self) -> StorageResult<Savepoint> {
+        let mark = self.storage.runtime.mutation_boundary(self.id)?;
+        Ok(Savepoint { owner: Arc::downgrade(&self.storage.runtime), mark })
+    }
+
+    pub fn rollback_to(&mut self, mark: &Savepoint) -> StorageResult<()> {
+        if mark.mark.txn_id != self.id
+            || !Weak::ptr_eq(&mark.owner, &Arc::downgrade(&self.storage.runtime))
+        {
+            return Err(StorageError::Internal(InternalError::InvariantViolation(
+                InvariantViolation::ForeignSavepoint { txn_id: self.id },
+            )));
+        }
+        crate::transaction_manager::rollback_to_savepoint(
+            &self.storage.runtime,
+            &self.storage.page_cache,
+            mark.mark,
+        )
+    }
+
+    pub fn commit(&mut self) -> StorageResult<()> {
+        self.storage.runtime.commit_transaction(self.id)
+    }
+
+    pub fn rollback(&mut self) -> StorageResult<()> {
+        crate::transaction_manager::rollback_transaction(
+            &self.storage.runtime,
+            &self.storage.page_cache,
+            self.id,
+        )
+    }
+
+    /// Finish an outstanding outcome, or roll back unfinished work. A cleanup
+    /// failure requires reopening the database.
+    pub fn close(&mut self) -> StorageResult<()> {
+        if !self.cleanup_on_drop {
+            return Ok(());
+        }
+        self.cleanup_on_drop = false;
+        let result = match self.status() {
+            Ok(TransactionStatus::Closed) => Ok(()),
+            Ok(TransactionStatus::CommitPending) => self.commit(),
+            Ok(_) => self.rollback(),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            let _ = self.storage.runtime.abandon_transaction(self.id);
+        }
+        result
+    }
+
+    fn mutate<T>(&self, work: impl FnOnce() -> StorageResult<T>) -> StorageResult<T> {
+        let boundary = self.storage.runtime.mutation_boundary(self.id)?;
+        work().inspect_err(|_| {
+            let _ = self.storage.runtime.mark_failed_prefix(boundary);
+        })
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}

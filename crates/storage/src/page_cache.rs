@@ -14,7 +14,7 @@ use std::sync::{
 
 use thiserror::Error;
 
-use crate::error::{InternalError, InvariantViolation, StorageError, StorageResult};
+use crate::error::{StorageError, StorageResult};
 use crate::log_manager::{LogManagerError, ZERO_LSN};
 use crate::logical_undo::LogicalUndo;
 use crate::page::{NodeMarker, Page, PageResult, Read};
@@ -54,12 +54,6 @@ pub type PageCacheResult<T> = Result<T, PageCacheError>;
 
 fn runtime_error(error: StorageError) -> PageCacheError {
     PageCacheError::Storage(Box::new(error))
-}
-
-fn mutation_txn(txn_id: Option<TxnId>) -> StorageResult<TxnId> {
-    txn_id.ok_or(StorageError::Internal(InternalError::InvariantViolation(
-        InvariantViolation::NoActiveTransaction,
-    )))
 }
 
 fn try_read_page_data(
@@ -213,33 +207,6 @@ impl PageCache {
         })
     }
 
-    /// Run a raw mutation in an implicit physical transaction. An uncertain
-    /// completion is not safe to retry as a fresh operation; reopen instead.
-    pub(crate) fn autocommit<T>(
-        &self,
-        operation: impl FnOnce(TxnId) -> StorageResult<T>,
-    ) -> StorageResult<T> {
-        let txn_id = self.inner.runtime.begin_transaction()?;
-        let result = operation(txn_id).and_then(|value| {
-            self.inner.runtime.validate_transaction_write(txn_id)?;
-            Ok(value)
-        });
-        match result {
-            Ok(value) => {
-                self.inner.runtime.commit_transaction(txn_id)?;
-                Ok(value)
-            }
-            Err(error) => {
-                crate::transaction_manager::rollback_transaction(
-                    &self.inner.runtime,
-                    self,
-                    txn_id,
-                )?;
-                Err(error)
-            }
-        }
-    }
-
     pub(crate) fn rollback_epoch(&self) -> u64 {
         self.inner.rollback_epoch.load(Ordering::Acquire)
     }
@@ -311,8 +278,8 @@ impl PageCache {
         Ok(PinGuard::new(Arc::clone(&self.inner), frame_id, page_id))
     }
 
-    pub(crate) fn validate_transaction_write(&self, txn_id: Option<TxnId>) -> StorageResult<()> {
-        self.inner.runtime.validate_transaction_write(mutation_txn(txn_id)?)
+    pub(crate) fn validate_transaction_write(&self, txn_id: TxnId) -> StorageResult<()> {
+        self.inner.runtime.validate_transaction_write(txn_id)
     }
 
     /// Allocates a new on-disk page and returns it pinned in the cache.
@@ -321,12 +288,11 @@ impl PageCache {
     /// returns `NoEvictableFrame` without growing the file.
     pub(crate) fn new_page(
         &self,
-        txn_id: Option<TxnId>,
+        txn_id: TxnId,
         kind: PageInitKind,
     ) -> PageCacheResult<(PageId, PinGuard)> {
         let mut meta = self.inner.lock_meta()?;
         let frame_id = meta.select_victim().ok_or(PageCacheError::NoEvictableFrame)?;
-        let txn_id = mutation_txn(txn_id).map_err(runtime_error)?;
         let (page_id, init_lsn) =
             self.inner.runtime.new_page(txn_id, kind).map_err(runtime_error)?;
         // A recycled page can still be cached. Reuse its frame rather than
@@ -339,18 +305,13 @@ impl PageCache {
         Ok((page_id, PinGuard::new(Arc::clone(&self.inner), frame_id, page_id)))
     }
 
-    pub(crate) fn dealloc_page(
-        &self,
-        txn_id: Option<TxnId>,
-        page_id: PageId,
-    ) -> PageCacheResult<()> {
+    pub(crate) fn dealloc_page(&self, txn_id: TxnId, page_id: PageId) -> PageCacheResult<()> {
         let meta = self.inner.lock_meta()?;
         if let Some(frame_id) = Self::resident_frame_id(&meta, page_id)?
             && meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0)
         {
             return Err(PageCacheError::PinnedPage { page_id });
         }
-        let txn_id = mutation_txn(txn_id).map_err(runtime_error)?;
         self.inner.runtime.dealloc_page(txn_id, page_id).map_err(runtime_error)
     }
 
@@ -498,22 +459,14 @@ impl PinGuard {
         Ok(PageReadGuard { page })
     }
 
-    pub(crate) fn apply_leaf(
-        &self,
-        txn_id: Option<TxnId>,
-        operation: LeafOperation,
-    ) -> StorageResult<()> {
+    pub(crate) fn apply_leaf(&self, txn_id: TxnId, operation: LeafOperation) -> StorageResult<()> {
         self.edit(txn_id, |after| {
             operation.apply(after)?;
             Ok(Some(operation))
         })
     }
 
-    pub(crate) fn replace_body(
-        &self,
-        txn_id: Option<TxnId>,
-        image: &[u8; PAGE_SIZE],
-    ) -> StorageResult<()> {
+    pub(crate) fn replace_body(&self, txn_id: TxnId, image: &[u8; PAGE_SIZE]) -> StorageResult<()> {
         self.edit_body(txn_id, |after| {
             after[..PAGE_CONTENT_END].copy_from_slice(&image[..PAGE_CONTENT_END]);
             Ok(())
@@ -524,7 +477,7 @@ impl PinGuard {
     /// operate only on those bytes.
     pub(crate) fn edit_body(
         &self,
-        txn_id: Option<TxnId>,
+        txn_id: TxnId,
         edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> StorageResult<()>,
     ) -> StorageResult<()> {
         self.edit(txn_id, |after| {
@@ -535,10 +488,9 @@ impl PinGuard {
 
     fn edit(
         &self,
-        txn_id: Option<TxnId>,
+        txn_id: TxnId,
         edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> StorageResult<Option<LeafOperation>>,
     ) -> StorageResult<()> {
-        let txn_id = mutation_txn(txn_id)?;
         let runtime = &self.page_cache.runtime;
         runtime.validate_transaction_write(txn_id)?;
         let frame = &self.page_cache.frames[self.frame_id];

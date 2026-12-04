@@ -5,7 +5,7 @@
 //! rollback-sensitive writes.
 
 use super::{
-    ChildEntry, INTERIOR_CELL_PREFIX_SIZE, LeafSplitCell, PageKind, TreeCursor, local_payload_len,
+    ChildEntry, INTERIOR_CELL_PREFIX_SIZE, LeafSplitCell, PageKind, TreeWriter, local_payload_len,
     page,
 };
 
@@ -29,7 +29,7 @@ fn choose_balanced_split(
         .map(|(_, split_index)| split_index)
 }
 
-impl TreeCursor {
+impl TreeWriter {
     /// Chooses a split index that keeps both leaf siblings fit and occupied.
     pub(super) fn choose_leaf_rebalance_split(cells: &[LeafSplitCell<'_>]) -> Option<usize> {
         Self::choose_leaf_split(cells, MinimumOccupancy::Required)

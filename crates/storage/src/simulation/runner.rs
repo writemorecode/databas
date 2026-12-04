@@ -1,8 +1,8 @@
 use std::{io, path::Path};
 
 use crate::{
-    PageId, Storage, StorageOptions,
-    error::{InternalError, InvariantViolation, StorageError},
+    Storage, StorageOptions, TransactionStatus, TreeId,
+    error::StorageError,
     filesystem::{
         FileSystem, OpenMode,
         memory::{Effect, Fault, Hit, MemoryFs, Operation},
@@ -22,7 +22,7 @@ pub struct Simulation {
     faults: Rng,
     fs: MemoryFs,
     storage: Option<Storage>,
-    roots: Vec<PageId>,
+    roots: Vec<TreeId>,
     clients: Vec<Client>,
     model: Vec<Contents>,
     pending_commit: Option<Changes>,
@@ -60,22 +60,24 @@ impl Simulation {
         oracle::check_bounded_scans()?;
         super::doublewrite::sweep_repair()?;
         check_outcome_retries()?;
+        check_savepoint_ownership()?;
         super::restart::sweep_unpublished_wal()?;
         super::restart::sweep_retained_structure()?;
         super::restart::sweep_split_prefixes()?;
         let mut rng = Rng::new(seed);
         let fs = MemoryFs::default();
         let storage = open(&fs, OpenMode::CreateNew)?;
-        let mut raw = storage.create_tree()?;
-        raw.insert(b"implicit transaction", &[0x45; 5000])?;
-        raw.update(b"implicit transaction", b"short value")?;
-        raw.delete(b"implicit transaction")?;
-        let transaction = storage.begin_transaction()?;
-        let mut roots = vec![raw.root_page_id()];
-        for _ in 1..TREES {
-            roots.push(storage.transaction_create_tree(transaction)?.root_page_id());
-        }
-        storage.commit_transaction(transaction)?;
+        let root = storage.write(crate::Transaction::create_tree)?;
+        storage.write(|tx| tx.insert(root, b"implicit transaction", &[0x45; 5000]))?;
+        storage.write(|tx| tx.update(root, b"implicit transaction", b"short value"))?;
+        storage.write(|tx| tx.delete(root, b"implicit transaction"))?;
+        let mut roots = vec![root];
+        storage.write(|tx| {
+            for _ in 1..TREES {
+                roots.push(tx.create_tree()?);
+            }
+            Ok(())
+        })?;
         storage.checkpoint()?;
         let faults = Rng::new(rng.next());
         let clients = (0..CLIENTS).map(|_| Client::new(rng.next())).collect();
@@ -200,19 +202,10 @@ impl Simulation {
                     self.clients[client].ready += 30;
                     return Ok(());
                 }
-                let storage = self.engine()?;
-                let id = storage.begin_transaction()?;
-                let cursors = trees
-                    .into_iter()
-                    .map(|tree| {
-                        storage
-                            .transaction_tree_cursor(id, self.roots[tree])
-                            .map(|cursor| (tree, cursor))
-                    })
-                    .collect::<Result<_, _>>()?;
+                let physical = self.engine()?.begin()?;
                 self.clients[client].transaction = Some(Transaction {
-                    id,
-                    cursors,
+                    physical,
+                    trees,
                     writes: Changes::new(),
                     savepoint: None,
                     remaining,
@@ -220,29 +213,25 @@ impl Simulation {
                 });
             }
             Command::Commit => {
-                let id = transaction(&mut self.clients[client])?.id;
-                self.engine()?.commit_transaction(id)?;
+                transaction(&mut self.clients[client])?.physical.commit()?;
             }
             Command::Rollback => {
-                let id = transaction(&mut self.clients[client])?.id;
-                self.engine()?.rollback_transaction(id)?;
+                transaction(&mut self.clients[client])?.physical.rollback()?;
                 self.clients[client].transaction = None;
                 self.stats.rollbacks += 1;
             }
             Command::Savepoint => {
-                let id = transaction(&mut self.clients[client])?.id;
-                let savepoint = self.engine()?.statement_savepoint(id)?;
                 let tx = transaction(&mut self.clients[client])?;
-                tx.savepoint = Some((savepoint, tx.writes.clone()));
+                tx.savepoint = Some((tx.physical.savepoint()?, tx.writes.clone()));
                 tx.remaining -= 1;
             }
             Command::RollbackToSavepoint => {
-                let (savepoint, writes) = transaction(&mut self.clients[client])?
+                let tx = transaction(&mut self.clients[client])?;
+                let (savepoint, writes) = tx
                     .savepoint
                     .take()
                     .ok_or_else(|| RunError::Mismatch("client has no savepoint".into()))?;
-                self.engine()?.rollback_to_savepoint(savepoint)?;
-                let tx = transaction(&mut self.clients[client])?;
+                tx.physical.rollback_to(&savepoint)?;
                 tx.writes = writes;
                 tx.remaining -= 1;
                 self.stats.savepoint_rollbacks += 1;
@@ -269,11 +258,11 @@ impl Simulation {
                 let value = workload::value(len, token);
                 let key = workload::key(key);
                 let tx = transaction(&mut self.clients[client])?;
-                let cursor = cursor(tx, tree)?;
+                let root = self.roots[tree];
                 if prior.is_some() {
-                    cursor.update(&key, &value)?;
+                    tx.physical.update(root, &key, &value)?;
                 } else {
-                    cursor.insert(&key, &value)?;
+                    tx.physical.insert(root, &key, &value)?;
                 }
                 tx.writes.insert((tree, key), Some(value));
                 self.stats.sets += 1;
@@ -283,7 +272,7 @@ impl Simulation {
                 let tx = transaction(&mut self.clients[client])?;
                 let key = workload::key(key);
                 if prior.is_some() {
-                    cursor(tx, tree)?.delete(&key)?;
+                    tx.physical.delete(self.roots[tree], &key)?;
                 }
                 tx.writes.insert((tree, key), None);
                 self.stats.deletes += 1;
@@ -296,7 +285,10 @@ impl Simulation {
         let tx = transaction(&mut self.clients[client])?;
         tx.remaining -= 1;
         let encoded = workload::key(key);
-        let result = cursor(tx, tree)?.get(&encoded)?;
+        if !tx.uses(tree) {
+            return Err(RunError::Mismatch(format!("transaction does not own tree {tree}")));
+        }
+        let result = tx.physical.tree(self.roots[tree])?.get(&encoded)?;
         Ok(result.map(|record| record.value().to_vec()))
     }
 
@@ -316,23 +308,14 @@ impl Simulation {
             (Err(RunError::Storage(StorageError::Io(error))), Some(Effect::Error { kind, .. })) => {
                 error.kind() == kind
             }
-            // A write guard can consume the original append error on drop.
-            // Later work in the same command may observe either the poisoned
-            // transaction or the poisoned WAL (for example during eviction).
-            // Accept these only when this event actually injected a write error;
-            // restart and let the recovery oracle verify the durable contents.
-            (
-                Err(RunError::Storage(StorageError::Internal(InternalError::InvariantViolation(
-                    InvariantViolation::TransactionPoisoned { .. }
-                    | InvariantViolation::WalPoisoned,
-                )))),
-                Some(Effect::Error { operation: Operation::Write, .. }),
-            ) => true,
             _ => false,
         };
         if power_loss || io_error {
             if let Some(client) = commit {
-                self.pending_commit = self.clients[client].transaction.take().map(|tx| tx.writes);
+                self.pending_commit = self.clients[client]
+                    .transaction
+                    .as_mut()
+                    .map(|tx| std::mem::take(&mut tx.writes));
             }
             self.recovery_cuts_left =
                 if self.faults.chance(9) { 1 + self.faults.below(3) } else { 0 };
@@ -445,10 +428,10 @@ fn check_outcome_retries() -> RunResult<()> {
     for commit in [true, false] {
         let fs = MemoryFs::default();
         let storage = open(&fs, OpenMode::CreateNew)?;
-        let txn = storage.begin_transaction()?;
-        let root = storage.transaction_create_tree(txn)?.root_page_id();
-        let finish = |commit| {
-            if commit { storage.commit_transaction(txn) } else { storage.rollback_transaction(txn) }
+        let mut txn = storage.begin()?;
+        let root = txn.create_tree()?;
+        let finish = |txn: &mut crate::Transaction, commit| {
+            if commit { txn.commit() } else { txn.rollback() }
         };
         let last_lsn = || {
             let probe = FileSystem::Memory(fs.fork_for_recovery());
@@ -466,29 +449,70 @@ fn check_outcome_retries() -> RunResult<()> {
                 after: true,
             },
         });
-        if !matches!(finish(commit), Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::Other)
+        if !matches!(finish(&mut txn, commit), Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::Other)
             || fs.take_hit().is_none()
         {
             return Err(RunError::Mismatch("outcome sync fault did not fire".into()));
         }
         let pending = last_lsn()?;
-        if !storage.transaction_is_active(txn)?
-            || storage.begin_transaction().is_ok()
-            || finish(!commit).is_ok()
+        if txn.status()?
+            != if commit {
+                TransactionStatus::CommitPending
+            } else {
+                TransactionStatus::RollbackPending
+            }
+            || storage.begin().is_ok()
+            || finish(&mut txn, !commit).is_ok()
         {
             return Err(RunError::Mismatch(
                 "uncertain outcome did not block conflicting work".into(),
             ));
         }
-        finish(commit)?;
+        finish(&mut txn, commit)?;
         if last_lsn()? != pending
-            || storage.transaction_is_active(txn)?
-            || storage.tree_root_is_allocated(root)? != commit
+            || txn.status()? != TransactionStatus::Closed
+            || storage.tree_root_is_allocated(root.into())? != commit
         {
             return Err(RunError::Mismatch(
                 "outcome retry appended or finalized incorrectly".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn check_savepoint_ownership() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let storage = open(&fs, OpenMode::CreateNew)?;
+    let other = open(&MemoryFs::default(), OpenMode::CreateNew)?;
+    let mut txn = storage.begin()?;
+    let mut unrelated = other.begin()?;
+    let begin = txn.savepoint()?;
+    if unrelated.id() != txn.id() || unrelated.rollback_to(&begin).is_ok() {
+        return Err(RunError::Mismatch("accepted a savepoint from a different engine".into()));
+    }
+    unrelated.rollback()?;
+
+    let root = txn.create_tree()?;
+    let empty = txn.savepoint()?;
+    txn.insert(root, b"before", b"first")?;
+    let stale = txn.savepoint()?;
+    txn.rollback_to(&empty)?;
+    txn.insert(root, b"after", b"second")?;
+    if txn.rollback_to(&stale).is_ok() || txn.status()? != TransactionStatus::Active {
+        return Err(RunError::Mismatch(
+            "stale savepoint was accepted or poisoned the transaction".into(),
+        ));
+    }
+    txn.rollback_to(&empty)?;
+    txn.rollback_to(&empty)?;
+    txn.commit()?;
+
+    let abandoned = storage.begin()?;
+    abandoned.insert(root, b"abandoned", b"row")?;
+    drop(abandoned);
+    if storage.tree(root)?.get(b"abandoned")?.is_some() {
+        return Err(RunError::Mismatch("abandoned transaction left changes visible".into()));
     }
     Ok(())
 }
@@ -502,11 +526,4 @@ fn transaction(client: &mut Client) -> RunResult<&mut Transaction> {
         .transaction
         .as_mut()
         .ok_or_else(|| RunError::Mismatch("client has no transaction".into()))
-}
-
-fn cursor(tx: &mut Transaction, tree: usize) -> RunResult<&mut crate::TreeCursor> {
-    tx.cursors
-        .iter_mut()
-        .find_map(|(id, cursor)| (*id == tree).then_some(cursor))
-        .ok_or_else(|| RunError::Mismatch(format!("transaction does not own tree {tree}")))
 }

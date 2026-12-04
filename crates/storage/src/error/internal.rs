@@ -45,9 +45,11 @@ pub enum InvariantViolation {
     #[error("active transaction mismatch: expected {expected}, got {actual}")]
     TransactionMismatch { expected: TxnId, actual: TxnId },
     #[error(
-        "invalid transaction savepoint for transaction {txn_id}: undo length {undo_len} exceeds active undo length {active_undo_len}"
+        "invalid transaction savepoint for transaction {txn_id}: undo boundary {undo_len} is outside the surviving prefix (length {active_undo_len})"
     )]
     InvalidTransactionSavepoint { txn_id: TxnId, undo_len: usize, active_undo_len: usize },
+    #[error("savepoint belongs to a different transaction than {txn_id}")]
+    ForeignSavepoint { txn_id: TxnId },
     #[error("transaction id space exhausted")]
     TransactionIdExhausted,
     #[error("transaction {txn_id} failed before commit")]

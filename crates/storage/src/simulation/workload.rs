@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::{TransactionSavepoint, TreeCursor, TxnId};
+use crate::{Savepoint, Transaction as PhysicalTransaction};
 
 pub const CLIENTS: usize = 8;
 pub const TREES: usize = 6;
@@ -88,7 +88,7 @@ impl Client {
             };
         }
 
-        let tree = transaction.cursors[rng.index(transaction.cursors.len())].0;
+        let tree = transaction.trees[rng.index(transaction.trees.len())];
         let key = if rng.chance(3) { rng.below(KEYS) } else { rng.below(96) };
         let command = rng.below(100);
         if command < if transaction.read_heavy { 94 } else { 44 } {
@@ -116,17 +116,17 @@ fn tree_choice(rng: &mut Rng, client: usize) -> usize {
 }
 
 pub struct Transaction {
-    pub id: TxnId,
-    pub cursors: Vec<(usize, TreeCursor)>,
+    pub physical: PhysicalTransaction,
+    pub trees: Vec<usize>,
     pub writes: Changes,
-    pub savepoint: Option<(TransactionSavepoint, Changes)>,
+    pub savepoint: Option<(Savepoint, Changes)>,
     pub remaining: u64,
     pub read_heavy: bool,
 }
 
 impl Transaction {
     pub fn uses(&self, tree: usize) -> bool {
-        self.cursors.iter().any(|(id, _)| *id == tree)
+        self.trees.contains(&tree)
     }
 }
 

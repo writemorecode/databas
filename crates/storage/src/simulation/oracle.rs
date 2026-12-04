@@ -1,4 +1,4 @@
-use crate::{Direction, KeyBounds, PageId, Storage, Tree};
+use crate::{Direction, KeyBounds, Storage, Tree, TreeId};
 
 use super::{
     RunError, RunResult,
@@ -22,7 +22,7 @@ pub fn apply(model: &mut [Contents], changes: Changes) {
 /// interrupted commit. Choose the outcome once across all its trees.
 pub fn reconcile(
     storage: &Storage,
-    roots: &[PageId],
+    roots: &[TreeId],
     model: &mut Vec<Contents>,
     pending_commit: Option<Changes>,
 ) -> RunResult<bool> {
@@ -36,7 +36,7 @@ pub fn reconcile(
     let mut first_difference = None;
     super::topology::verify(storage, roots)?;
     for (tree, root) in roots.iter().enumerate() {
-        let reader = storage.tree((*root).try_into()?)?;
+        let reader = storage.tree(*root)?;
         let actual = scan(&reader, Direction::Forward)?;
         if actual != scan(&reader, Direction::Reverse)? {
             return Err(RunError::Mismatch(format!("reverse scan differs in tree {tree}")));
@@ -114,8 +114,7 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
         StorageOptions { cache_frames: 16 },
         OpenMode::CreateNew,
     )?;
-    let mut writer = storage.create_tree()?;
-    let root = writer.root_page_id().try_into()?;
+    let root = storage.write(crate::Transaction::create_tree)?;
     let tree = storage.tree(root)?;
     let mut empty = tree.scan(KeyBounds::all(), Direction::Forward);
     if empty.next_record()?.is_some() {
@@ -125,11 +124,11 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
     let prefix = vec![b'x'; 800];
     let keys: Vec<_> = (0..=4).map(|i| [&prefix[..], &[i]].concat()).collect();
     for index in [0, 2, 4] {
-        writer.insert(&keys[index], b"old")?;
+        storage.write(|tx| tx.insert(root, &keys[index], b"old"))?;
     }
     let long_value = vec![0x4d; 9000];
     for (direction, expected) in [(Direction::Forward, [2, 4]), (Direction::Reverse, [2, 0])] {
-        writer.update(&keys[2], b"old")?;
+        storage.write(|tx| tx.update(root, &keys[2], b"old"))?;
         let (lower, upper) = match direction {
             Direction::Forward => {
                 (Bound::Excluded(keys[1].clone()), Bound::Included(keys[4].clone()))
@@ -141,7 +140,7 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
         let mut scan = tree.scan(KeyBounds::new(lower, upper), direction);
         let before =
             scan.next_record()?.ok_or_else(|| RunError::Mismatch("missing start row".into()))?;
-        writer.update(&keys[2], &long_value)?;
+        storage.write(|tx| tx.update(root, &keys[2], &long_value))?;
         let after =
             scan.next_record()?.ok_or_else(|| RunError::Mismatch("missing resumed row".into()))?;
         if before.key() != keys[expected[0]]
@@ -155,12 +154,13 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
         }
     }
 
-    let txn = storage.begin_transaction()?;
-    storage.transaction_destroy_tree(txn, root.into())?;
-    storage.commit_transaction(txn)?;
-    let mut replacement = storage.create_tree()?;
-    replacement.insert(b"replacement", b"new")?;
-    if replacement.root_page_id() != u64::from(root) || tree.get(b"replacement").is_ok() {
+    storage.write(|tx| tx.destroy_tree(root))?;
+    let replacement = storage.write(|tx| {
+        let replacement = tx.create_tree()?;
+        tx.insert(replacement, b"replacement", b"new")?;
+        Ok(replacement)
+    })?;
+    if replacement != root || tree.get(b"replacement").is_ok() {
         return Err(RunError::Mismatch("stale tree reader accepted the replacement root".into()));
     }
     if empty.next_record()?.is_some() {

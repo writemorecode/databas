@@ -6,10 +6,7 @@ use super::{
 };
 
 /// Allocates and initializes a brand-new empty raw root leaf page.
-pub fn initialize_empty_root(
-    page_cache: &PageCache,
-    txn_id: Option<TxnId>,
-) -> StorageResult<PageId> {
+pub fn initialize_empty_root(page_cache: &PageCache, txn_id: TxnId) -> StorageResult<PageId> {
     let (page_id, _pin) = page_cache.new_page(txn_id, PageInitKind::Leaf)?;
     Ok(page_id)
 }

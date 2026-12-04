@@ -3,10 +3,10 @@
 use super::root::read_page_kind;
 use super::{
     ChildSlotRef, Interior, PageError, PageId, PageKind, PathFrame, PendingSplit, StorageResult,
-    TreeCursor,
+    TreeWriter,
 };
 
-impl TreeCursor {
+impl TreeWriter {
     /// Replaces an empty interior root with its sole child while preserving the root page id.
     pub(super) fn shrink_root_if_empty(&self) -> StorageResult<()> {
         let root_page_id = self.root_page_id();
