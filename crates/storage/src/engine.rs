@@ -196,6 +196,11 @@ impl Storage {
         self.runtime.validate_transaction_write(txn_id)
     }
 
+    /// Opens a read handle to a live tree. The caller serializes conflicting access.
+    pub fn tree(&self, root: crate::TreeId) -> StorageResult<crate::Tree<'_>> {
+        crate::Tree::open(&self.page_cache, root)
+    }
+
     /// Returns a raw cursor rooted at an existing tree. The caller must
     /// serialize raw mutations with other access to that tree.
     pub fn tree_cursor(&self, root_page_id: PageId) -> StorageResult<TreeCursor> {

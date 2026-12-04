@@ -156,6 +156,7 @@ struct PageCacheInner {
     runtime: Arc<StorageRuntime>,
     meta: Mutex<CacheMeta>,
     frames: Vec<Frame>,
+    rollback_epoch: AtomicU64,
 }
 
 impl PageCacheInner {
@@ -207,6 +208,7 @@ impl PageCache {
                     tree_mutation_epochs: HashMap::new(),
                 }),
                 frames,
+                rollback_epoch: AtomicU64::new(0),
             }),
         })
     }
@@ -265,6 +267,10 @@ impl PageCache {
         Ok(())
     }
 
+    pub(crate) fn rollback_epoch(&self) -> u64 {
+        self.inner.rollback_epoch.load(Ordering::Acquire)
+    }
+
     fn undo_one(
         &self,
         txn_id: TxnId,
@@ -272,6 +278,7 @@ impl PageCache {
     ) -> StorageResult<bool> {
         let runtime = &self.inner.runtime;
         let result = (|| {
+            self.inner.rollback_epoch.fetch_add(1, Ordering::AcqRel);
             match runtime.prepare_undo(txn_id, savepoint)? {
                 UndoStep::Done => return Ok(false),
                 UndoStep::Allocation => {}

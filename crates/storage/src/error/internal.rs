@@ -60,10 +60,6 @@ pub enum InvariantViolation {
     InvalidPageDeallocation { page_id: PageId },
     #[error("leaf split has no left-hand cells")]
     EmptyLeafSplit,
-    #[error("leaf split target key is missing")]
-    LeafSplitTargetMissing,
-    #[error("leaf split target slot {slot_index} exceeds the slot-id range")]
-    LeafSplitTargetSlotOutOfRange { slot_index: usize },
     #[error("page {page_id} pin count overflowed")]
     PagePinCountOverflow { page_id: PageId },
 }

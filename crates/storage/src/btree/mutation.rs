@@ -27,11 +27,11 @@ struct Deletion {
 
 impl TreeCursor {
     fn mutate(&mut self, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
+        self.mark_tree_mutated();
         if let Some(txn_id) = self.txn_id {
             return self.logged_edit(txn_id, key, edit);
         }
 
-        let state = self.state;
         let result = self.page_cache.clone().autocommit(|txn_id| {
             self.txn_id = Some(txn_id);
             let result = self.logged_edit(txn_id, key, edit);
@@ -39,13 +39,12 @@ impl TreeCursor {
             result
         });
         if result.is_err() {
-            self.state = state;
             self.mark_tree_mutated();
         }
         result
     }
 
-    fn logged_edit(&mut self, txn_id: TxnId, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
+    fn logged_edit(&self, txn_id: TxnId, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
         self.page_cache.validate_transaction_write(Some(txn_id))?;
         let root = self.root_page_id();
         let identity = self.root_recovery()?;
@@ -89,7 +88,7 @@ impl TreeCursor {
     }
 
     fn retain_leaf_split_if_needed(
-        &mut self,
+        &self,
         txn_id: TxnId,
         key: &[u8],
         value: &[u8],
@@ -124,11 +123,7 @@ impl TreeCursor {
         self.page_cache.complete_action(txn_id, boundary, None)
     }
 
-    fn retain_leaf_rebalance_if_needed(
-        &mut self,
-        txn_id: TxnId,
-        leaf: PageId,
-    ) -> StorageResult<()> {
+    fn retain_leaf_rebalance_if_needed(&self, txn_id: TxnId, leaf: PageId) -> StorageResult<()> {
         if !self.leaf_page_underoccupied(leaf)? {
             return Ok(());
         }
@@ -148,7 +143,7 @@ impl TreeCursor {
         txn_id: TxnId,
         inverse: &LogicalUndo,
     ) -> StorageResult<()> {
-        let mut cursor = Self::new(cache, inverse.root)?.for_transaction(txn_id);
+        let cursor = Self::new(cache, inverse.root)?.for_transaction(txn_id);
         cursor.root_recovery()?.require_incarnation(inverse.root, inverse.incarnation)?;
         match &inverse.action {
             Inverse::Delete => cursor.delete_preserving_searchability(&inverse.key).map(|_| ()),
@@ -157,12 +152,12 @@ impl TreeCursor {
         }
     }
 
-    fn root_recovery(&self) -> StorageResult<PageRecovery> {
+    pub(super) fn root_recovery(&self) -> StorageResult<PageRecovery> {
         let pin = self.page_cache.fetch_page(self.root_page_id())?;
         Ok(PageRecovery::read(pin.read()?.page()))
     }
 
-    fn apply_physical_edit(&mut self, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
+    fn apply_physical_edit(&self, key: &[u8], edit: Edit<'_>) -> StorageResult<()> {
         match edit {
             Edit::Insert(value) => self.insert_inner(key, value),
             Edit::Replace(value) => self.update_inner(key, value),
@@ -310,7 +305,7 @@ impl TreeCursor {
         self.mutate(key, Edit::Insert(value))
     }
 
-    fn insert_inner(&mut self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+    fn insert_inner(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         let (leaf_page_id, leaf_pin_guard, tree_path) = self.leaf_page_pin_path_for_key(key)?;
         let (slot_index, has_capacity, old_slot_count) = {
             let leaf_read_guard = leaf_pin_guard.read()?;
@@ -334,7 +329,6 @@ impl TreeCursor {
                 let cell = self.prepare_logged_leaf_payload(key, value)?;
                 leaf_guard.apply_leaf(LeafOperation::Insert { slot: slot_index, cell })?;
                 self.mark_tree_mutated();
-                self.set_positioned_state(leaf_page_id, slot_index);
                 inserted_new_leaf_max = slot_index == old_slot_count;
             }
             drop(leaf_pin_guard);
@@ -356,7 +350,7 @@ impl TreeCursor {
         self.mutate(key, Edit::Replace(value))
     }
 
-    fn update_inner(&mut self, key: &[u8], value: &[u8]) -> StorageResult<()> {
+    fn update_inner(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         let (leaf_page_id, tree_path) = self.leaf_page_path_for_key(key)?;
         let slot_index = match self.search_leaf_slot(leaf_page_id, key)? {
             SearchResult::Found(slot_index) => slot_index,
@@ -384,7 +378,6 @@ impl TreeCursor {
                     old_overflow.into_iter().collect(),
                 )?;
                 self.mark_tree_mutated();
-                self.set_positioned_state(leaf_page_id, slot_index);
             }
             drop(leaf_pin_guard);
             self.refresh_path_separators(&tree_path)?;
@@ -403,12 +396,12 @@ impl TreeCursor {
         self.mutate(key, Edit::Delete)
     }
 
-    fn delete_inner(&mut self, key: &[u8]) -> StorageResult<()> {
+    fn delete_inner(&self, key: &[u8]) -> StorageResult<()> {
         let deleted = self.delete_row(key)?;
         self.repair_after_delete(deleted.leaf, &deleted.path)
     }
 
-    fn delete_preserving_searchability(&mut self, key: &[u8]) -> StorageResult<Option<PageId>> {
+    fn delete_preserving_searchability(&self, key: &[u8]) -> StorageResult<Option<PageId>> {
         let Deletion { leaf, path, empty } = self.delete_row(key)?;
         if empty && !path.is_empty() {
             self.repair_after_delete(leaf, &path)?;
@@ -418,7 +411,7 @@ impl TreeCursor {
         Ok((!path.is_empty()).then_some(leaf))
     }
 
-    fn delete_row(&mut self, key: &[u8]) -> StorageResult<Deletion> {
+    fn delete_row(&self, key: &[u8]) -> StorageResult<Deletion> {
         let (leaf_page_id, tree_path) = self.leaf_page_path_for_key(key)?;
         let slot_index = match self.search_leaf_slot(leaf_page_id, key)? {
             SearchResult::Found(slot_index) => slot_index,
@@ -440,11 +433,10 @@ impl TreeCursor {
             old_overflow.into_iter().collect(),
         )?;
 
-        self.set_page_state(leaf_page_id);
         Ok(Deletion { leaf: leaf_page_id, path: tree_path, empty })
     }
 
-    fn repair_after_delete(&mut self, leaf: PageId, path: &[PathFrame]) -> StorageResult<()> {
+    fn repair_after_delete(&self, leaf: PageId, path: &[PathFrame]) -> StorageResult<()> {
         self.rebalance_after_leaf_delete(leaf, path)?;
         self.shrink_root_if_empty()?;
         self.refresh_subtree_separators()

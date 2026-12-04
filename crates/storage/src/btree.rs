@@ -33,38 +33,21 @@ mod rebalance_repair;
 mod reclaim;
 mod record;
 mod root;
+mod scan;
 mod search;
 mod split;
 
 pub use record::Record;
 pub use root::{initialize_empty_root, validate_tree_page_formats};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorState {
-    /// The cursor is anchored to a page but not yet to a specific slot.
-    Page {
-        /// The page currently referenced by the cursor.
-        page_id: PageId,
-    },
-    /// The cursor currently references a slot inside a leaf page.
-    Positioned {
-        /// The leaf page currently holding the cursor record.
-        page_id: PageId,
-        /// The slot index within the leaf page.
-        slot_index: u16,
-    },
-    /// The cursor ran past the end of the tree.
-    Exhausted,
-}
+pub use scan::{Direction, KeyBounds, Scan, Tree};
 
 /// Public handle to a single raw B+-tree rooted at `root_page_id`.
 #[derive(Clone)]
 pub struct TreeCursor {
     page_cache: PageCache,
-    root_page_id: Arc<AtomicU64>,
+    root_page_id: PageId,
     mutation_epoch: Arc<AtomicU64>,
     txn_id: Option<TxnId>,
-    state: CursorState,
 }
 
 /// Identifies which child pointer of an interior page led to a descended path.

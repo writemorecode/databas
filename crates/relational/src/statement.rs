@@ -7,11 +7,11 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::catalog::{Catalog, IndexMeta, TableMeta, is_system_table};
-use crate::cursor::{Scan, decode_table_key, encode_table_key, index_target};
+use crate::cursor::{decode_table_key, encode_table_key, index_target, storage_direction};
 use crate::records::{
     RowChange, backfill, change_row, decode_record, invalid_record, validate_row,
 };
-use crate::storage::Storage;
+use crate::storage::{KeyBounds, Storage};
 use crate::{
     IndexSchema, IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError,
     RelationalResult, Row, ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange,
@@ -109,16 +109,12 @@ impl<'db> Statement<'db> {
         direction: ScanDirection,
     ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
         let table = self.authorize(table, LockMode::Shared)?;
-        let cursor = self.catalog.cursor(table.table.root)?;
-        let bounds = (table_bound(range.lower), table_bound(range.upper));
-        let mut scan = Scan::new(cursor, bounds, direction);
+        let bounds = KeyBounds::new(table_bound(range.lower), table_bound(range.upper));
+        let mut scan =
+            self.catalog.read_tree(table.table.root)?.scan(bounds, storage_direction(direction));
         Ok(scan_rows(move || {
-            let Some((record, key)) = scan
-                .next_record(|record, _| Ok(encode_table_key(decode_table_key(record.key())?)))?
-            else {
-                return Ok(None);
-            };
-            decode_record(&table.table.schema, decode_table_key(key)?, &record).map(Some)
+            let Some(record) = scan.next_record()? else { return Ok(None) };
+            decode_record(&table.table.schema, decode_table_key(record.key())?, &record).map(Some)
         }))
     }
 
@@ -142,20 +138,16 @@ impl<'db> Statement<'db> {
                 InvalidArgumentError::BoundedCompositeIndexScan { name: index.schema.name.clone() },
             ));
         }
-        let mut scan = Scan::new(self.catalog.cursor(index.root)?, range.encode()?, direction);
-        let mut cursor = self.catalog.cursor(table.table.root)?;
+        let (lower, upper) = range.encode()?;
+        let mut scan = self
+            .catalog
+            .read_tree(index.root)?
+            .scan(KeyBounds::new(lower, upper), storage_direction(direction));
+        let tree = self.catalog.read_tree(table.table.root)?;
         Ok(scan_rows(move || {
-            let Some((entry, _)) = scan.next_record(|entry, previous| {
-                let mut key = previous.unwrap_or_default();
-                key.clear();
-                key.extend_from_slice(entry.key());
-                Ok(key)
-            })?
-            else {
-                return Ok(None);
-            };
+            let Some(entry) = scan.next_record()? else { return Ok(None) };
             let key = index_target(&entry)?;
-            let record = cursor.get(&encode_table_key(key))?.ok_or_else(|| {
+            let record = tree.get(&encode_table_key(key))?.ok_or_else(|| {
                 invalid_record(&table.table.schema, key, "index entry references missing table row")
             })?;
             decode_record(&table.table.schema, key, &record).map(Some)
@@ -264,10 +256,10 @@ impl<'db> Statement<'db> {
     }
 }
 
-fn table_bound(bound: Option<TableKeyBound>) -> Bound<crate::cursor::EncodedTableKey> {
+fn table_bound(bound: Option<TableKeyBound>) -> Bound<Vec<u8>> {
     match bound {
-        Some(TableKeyBound::Inclusive(key)) => Bound::Included(encode_table_key(key)),
-        Some(TableKeyBound::Exclusive(key)) => Bound::Excluded(encode_table_key(key)),
+        Some(TableKeyBound::Inclusive(key)) => Bound::Included(encode_table_key(key).to_vec()),
+        Some(TableKeyBound::Exclusive(key)) => Bound::Excluded(encode_table_key(key).to_vec()),
         None => Bound::Unbounded,
     }
 }

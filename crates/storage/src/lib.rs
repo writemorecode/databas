@@ -33,10 +33,10 @@ mod transaction_manager;
 
 mod types;
 pub(crate) use types::SlotId;
-pub use types::{CheckpointOutcome, Lsn, PageId, TxnId};
+pub use types::{CheckpointOutcome, Lsn, PageId, TreeId, TxnId};
 pub(crate) use types::{PAGE_SIZE, PAGE_SIZE_U16};
 
-pub use btree::{CursorState, Record, TreeCursor};
+pub use btree::{Direction, KeyBounds, Record, Scan, Tree, TreeCursor};
 pub use engine::{Storage, StorageOptions};
 
 pub use std::sync::{
