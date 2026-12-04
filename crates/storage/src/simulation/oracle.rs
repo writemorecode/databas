@@ -34,9 +34,13 @@ pub fn reconcile(
     let mut matches_base = true;
     let mut matches_alternate = alternate.is_some();
     let mut first_difference = None;
+    super::topology::verify(storage, roots)?;
     for (tree, root) in roots.iter().enumerate() {
-        storage.validate_tree_page_formats(*root)?;
-        let actual = scan(&mut storage.tree_cursor(*root)?)?;
+        let cursor = storage.tree_cursor(*root)?;
+        let actual = scan(cursor.clone(), false)?;
+        if actual != scan(cursor, true)? {
+            return Err(RunError::Mismatch(format!("reverse scan differs in tree {tree}")));
+        }
         if actual != model[tree] {
             matches_base = false;
             first_difference.get_or_insert_with(|| difference(tree, &model[tree], &actual));
@@ -58,16 +62,22 @@ pub fn reconcile(
     )))
 }
 
-fn scan(cursor: &mut TreeCursor) -> RunResult<Contents> {
+fn scan(mut cursor: TreeCursor, reverse: bool) -> RunResult<Contents> {
     let mut actual = Contents::new();
-    if cursor.seek_to_first()? {
+    let found = if reverse { cursor.seek_to_last()? } else { cursor.seek_to_first()? };
+    if found {
         let mut record = cursor.current()?;
         while let Some(row) = record {
             let (key, value) = row.with_key_value(|key, value| (key.to_vec(), value.to_vec()))?;
             drop(row);
-            if actual.last_key_value().is_some_and(|(last, _)| last >= &key) {
+            let out_of_order = if reverse {
+                actual.first_key_value().is_some_and(|(last, _)| last <= &key)
+            } else {
+                actual.last_key_value().is_some_and(|(last, _)| last >= &key)
+            };
+            if out_of_order {
                 return Err(RunError::Mismatch(
-                    "ordered scan returned a repeated or descending key".into(),
+                    "scan returned a repeated or out-of-order key".into(),
                 ));
             }
             actual.insert(key, value);
@@ -76,7 +86,7 @@ fn scan(cursor: &mut TreeCursor) -> RunResult<Contents> {
                     "ordered scan exceeded the workload keyspace".into(),
                 ));
             }
-            record = cursor.next_record()?;
+            record = if reverse { cursor.previous_record()? } else { cursor.next_record()? };
         }
     }
     Ok(actual)
