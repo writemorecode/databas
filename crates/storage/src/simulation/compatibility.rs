@@ -158,3 +158,56 @@ fn overwrite(fs: &FileSystem, path: &Path, bytes: &[u8]) -> StorageResult<()> {
     fs.open(path, OpenMode::Truncate)?.write_all(bytes)?;
     Ok(())
 }
+
+pub(super) fn check_baseline_images() -> RunResult<()> {
+    use crate::filesystem::memory::MemoryFs;
+
+    let rows = [
+        (b"a".to_vec(), vec![0x67; 87]),
+        (b"b".to_vec(), vec![0x42; 511]),
+        (b"c".to_vec(), vec![0x55; 5400]),
+    ];
+    let retained = (1..=6).map(|key| (vec![key], vec![0x5c; 499]));
+    let cases = [
+        (
+            "checkpoint",
+            "corpus.db",
+            &include_bytes!("fixtures/checkpoint.image")[..],
+            rows.clone().into_iter().collect(),
+        ),
+        (
+            "loser",
+            "corpus.db",
+            &include_bytes!("fixtures/loser.image")[..],
+            rows.clone().into_iter().collect(),
+        ),
+        (
+            "multirecord",
+            "corpus.db",
+            &include_bytes!("fixtures/multirecord.image")[..],
+            rows.into_iter().collect(),
+        ),
+        (
+            "retained CLR",
+            "restart.db",
+            &include_bytes!("fixtures/retained-clr.image")[..],
+            retained.collect(),
+        ),
+    ];
+    for (name, path, archive, expected) in cases {
+        let device = MemoryFs::from_durable_fixture(archive).map_err(StorageError::from)?;
+        let fs = FileSystem::Memory(device);
+        let path = Path::new(path);
+        if name == "multirecord" {
+            crate::log_manager::verify_baseline_frame(&fs, path)?;
+        }
+        let mut expected = vec![expected];
+        let storage = open(&fs, path, OpenMode::Existing)?;
+        super::oracle::reconcile(&storage, &[1], &mut expected, None)?;
+        storage.checkpoint()?;
+        drop(storage);
+        let storage = open(&fs, path, OpenMode::Existing)?;
+        super::oracle::reconcile(&storage, &[1], &mut expected, None)?;
+    }
+    super::doublewrite::check_baseline_image()
+}

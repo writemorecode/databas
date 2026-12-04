@@ -75,7 +75,7 @@ fn publish_replacement(
                 &[LogRecord {
                     txn_id: record.txn_id,
                     prev_lsn: record.prev_lsn,
-                    kind: record.kind.as_log_record_kind(),
+                    kind: &record.kind,
                 }],
             )?;
         }

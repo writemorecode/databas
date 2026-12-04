@@ -6,7 +6,7 @@ use crate::disk_manager::{DiskManager, DiskManagerError};
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
-use crate::log_manager::{LogManagerError, RecoveryLogRecord, RecoveryLogRecordKind as Kind};
+use crate::log_manager::{LogManagerError, LogRecordKind as Kind, RecoveryLogRecord};
 use crate::page_allocator::PageAllocator;
 use crate::page_patch::PagePatch;
 use crate::page_recovery::{PageInitKind, PageRecovery};

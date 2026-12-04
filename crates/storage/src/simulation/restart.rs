@@ -11,7 +11,7 @@ use crate::{
         FileSystem, OpenMode,
         memory::{Effect, Fault, MemoryFs, Operation},
     },
-    log_manager::{RecoveryLogRecordKind, read_recovery_log},
+    log_manager::{LogRecordKind, read_recovery_log},
     page::format::{KIND_OFFSET, PageKind},
     page_allocator::PageAllocator,
 };
@@ -108,10 +108,7 @@ pub(super) fn sweep_retained_structure() -> RunResult<()> {
         .and_then(|file| file.identity())
         .map_err(StorageError::from)?;
     let scan = read_recovery_log(&probe, path, identity).map_err(StorageError::from)?;
-    if !scan
-        .records
-        .iter()
-        .any(|record| matches!(record.kind, RecoveryLogRecordKind::PageUpdate { .. }))
+    if !scan.records.iter().any(|record| matches!(record.kind, LogRecordKind::PageUpdate { .. }))
         || scan.redo_from != scan.last_assigned_lsn + 1
     {
         return Err(RunError::Mismatch(
