@@ -267,3 +267,80 @@ fn open(fs: &MemoryFs, mode: OpenMode) -> Result<Storage, StorageError> {
         mode,
     )
 }
+
+pub(super) fn check_deep_tree_repair() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let storage = open(&fs, OpenMode::CreateNew)?;
+    let root = storage.write(crate::Transaction::create_tree)?;
+    let mut expected = vec![super::workload::Contents::new()];
+    let keys: Vec<_> = (0u16..640)
+        .map(|index| {
+            let mut key = index.to_be_bytes().to_vec();
+            if index % 20 != 3 {
+                key.resize(850, 0x7d);
+            }
+            key
+        })
+        .collect();
+    storage.write(|tx| {
+        for key in &keys {
+            let value = vec![0x31; 510usize.saturating_sub(key.len())];
+            tx.insert(root, key, &value)?;
+            expected[0].insert(key.clone(), value);
+        }
+        Ok(())
+    })?;
+    if super::topology::verify(&storage, &[root])? < 2 {
+        return Err(RunError::Mismatch("deep tree has fewer than three levels".into()));
+    }
+    oracle::reconcile(&storage, &[root], &mut expected, None)?;
+    storage.checkpoint()?;
+
+    let mut txn = storage.begin()?;
+    let (visits, _) = storage.simulation_page_visits();
+    txn.delete(root, &keys[40])?;
+    if storage.simulation_page_visits().0 - visits >= 150 {
+        return Err(RunError::Mismatch("single-row deletion visited too many pages".into()));
+    }
+    txn.rollback()?;
+    oracle::reconcile(&storage, &[root], &mut expected, None)?;
+
+    let before_growth = storage.simulation_page_visits().1;
+    for index in (3..keys.len()).step_by(20) {
+        storage.write(|tx| tx.delete(root, &keys[index]))?;
+        expected[0].remove(&keys[index]);
+    }
+    oracle::reconcile(&storage, &[root], &mut expected, None)?;
+
+    if storage.simulation_page_visits().1 == before_growth {
+        return Err(RunError::Mismatch(
+            "deleting short maxima did not split an interior node".into(),
+        ));
+    }
+
+    let loser = storage.begin()?;
+    for index in (0..keys.len()).rev() {
+        if expected[0].contains_key(&keys[index]) {
+            loser.delete(root, &keys[index])?;
+        }
+    }
+    storage.flush()?;
+    let restarted = fs.restart(true);
+    drop(loser);
+    drop(storage);
+    let storage = open(&restarted, OpenMode::Existing)?;
+    oracle::reconcile(&storage, &[root], &mut expected, None)?;
+
+    storage.write(|tx| {
+        for key in expected[0].keys() {
+            tx.delete(root, key)?;
+        }
+        Ok(())
+    })?;
+    expected[0].clear();
+    oracle::reconcile(&storage, &[root], &mut expected, None)?;
+    if super::topology::verify(&storage, &[root])? != 0 {
+        return Err(RunError::Mismatch("empty tree did not collapse to its root".into()));
+    }
+    Ok(())
+}

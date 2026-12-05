@@ -5,10 +5,10 @@ use crate::page_operation::{LeafOperation, LeafPayload};
 
 use super::payload::cell_corruption;
 use super::{
-    CorruptionComponent, CorruptionError, CorruptionKind, INTERIOR_CELL_PREFIX_SIZE,
-    LEAF_CELL_PREFIX_SIZE, Leaf, MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, PageError, PageId, PathFrame,
-    RawInterior, RawLeaf, SearchResult, StorageError, StorageResult, TreeWriter, Write,
-    local_payload_len, overflow, page, payload_uses_overflow,
+    CorruptionComponent, CorruptionError, CorruptionKind, LEAF_CELL_PREFIX_SIZE, Leaf,
+    MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, PageError, PageId, PathFrame, RawInterior, RawLeaf,
+    SearchResult, StorageError, StorageResult, TreeWriter, Write, local_payload_len, overflow,
+    page, payload_uses_overflow,
 };
 
 #[derive(Clone, Copy)]
@@ -22,6 +22,7 @@ struct Deletion {
     leaf: PageId,
     path: Vec<PathFrame>,
     empty: bool,
+    removed_maximum: bool,
 }
 
 impl TreeWriter {
@@ -105,7 +106,6 @@ impl TreeWriter {
         let pending = self.split_existing_leaf(page_id, &pin)?;
         drop(pin);
         self.propagate_split(&path, pending)?;
-        self.refresh_path_separators(&path)?;
         self.page_cache.complete_action(txn_id, boundary, None)
     }
 
@@ -120,7 +120,7 @@ impl TreeWriter {
             return Err(Self::missing_child_max_key_error(leaf));
         }
         let boundary = self.page_cache.begin_action(txn_id)?;
-        self.repair_after_delete(leaf, &path)?;
+        self.repair_deleted_leaf(leaf, &path, false, false, true)?;
         self.page_cache.complete_action(txn_id, boundary, None)
     }
 
@@ -157,11 +157,6 @@ impl TreeWriter {
         let payload_len = key.len() + value.len();
         self.checked_payload_len(payload_len)?;
         Ok(LEAF_CELL_PREFIX_SIZE + local_payload_len(payload_len))
-    }
-
-    pub(super) fn interior_cell_local_size(&self, key: &[u8]) -> StorageResult<usize> {
-        self.checked_payload_len(key.len())?;
-        Ok(INTERIOR_CELL_PREFIX_SIZE + local_payload_len(key.len()))
     }
 
     /// Builds the local leaf payload bytes and optional overflow chain for one key/value cell.
@@ -235,44 +230,26 @@ impl TreeWriter {
         Ok(LeafPayload::new(key.len(), value.len(), overflow, &inline[..len])?)
     }
 
-    pub(super) fn insert_interior_payload_at(
+    pub(super) fn insert_separator(
         &self,
         interior: &mut RawInterior<Write<'_>>,
-        slot_index: u16,
         left_child: PageId,
-        key: &[u8],
-    ) -> StorageResult<u16> {
-        let (overflow, inline) = self.prepare_interior_payload(key)?;
-        Ok(interior.insert_payload_at(slot_index, left_child, key.len(), overflow, inline)?)
-    }
-
-    pub(super) fn prepare_interior_payload<'a>(
-        &self,
-        key: &'a [u8],
-    ) -> StorageResult<(Option<PageId>, &'a [u8])> {
-        self.checked_payload_len(key.len())?;
-        let (first_overflow_page_id, inline_payload): (Option<PageId>, &[u8]) =
-            if payload_uses_overflow(key.len()) {
-                (
-                    Some(
-                        overflow::write_chain(
-                            &self.page_cache,
-                            self.txn_id,
-                            &key[MAX_INLINE_OVERFLOW_PAYLOAD_BYTES..],
-                        )?
-                        .ok_or_else(|| {
-                            cell_corruption(
-                                self.root_page_id(),
-                                CorruptionKind::CellLengthOutOfBounds,
-                            )
-                        })?,
-                    ),
-                    &key[..MAX_INLINE_OVERFLOW_PAYLOAD_BYTES],
-                )
-            } else {
-                (None, key)
-            };
-        Ok((first_overflow_page_id, inline_payload))
+        separator: &super::Separator,
+    ) -> StorageResult<()> {
+        let (len, inline, overflow) = match separator {
+            super::Separator::Stored { inline, len, overflow } => {
+                (*len, inline.as_ref(), *overflow)
+            }
+            super::Separator::New(key) if payload_uses_overflow(key.len()) => {
+                self.checked_payload_len(key.len())?;
+                let (inline, tail) = key.split_at(MAX_INLINE_OVERFLOW_PAYLOAD_BYTES);
+                let overflow = overflow::write_chain(&self.page_cache, self.txn_id, tail)?;
+                (key.len(), inline, overflow)
+            }
+            super::Separator::New(key) => (key.len(), key.as_slice(), None),
+        };
+        interior.insert_payload_at(interior.slot_count(), left_child, len, overflow, inline)?;
+        Ok(())
     }
 
     pub(super) fn missing_child_max_key_error(page_id: PageId) -> StorageError {
@@ -290,7 +267,7 @@ impl TreeWriter {
 
     fn insert_inner(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         let (leaf_page_id, leaf_pin_guard, tree_path) = self.leaf_page_pin_path_for_key(key)?;
-        let (slot_index, has_capacity, old_slot_count) = {
+        let (slot_index, has_capacity) = {
             let leaf_read_guard = leaf_pin_guard.read()?;
             let page = leaf_read_guard.open::<Leaf>()?;
             let slot_index = match self.search_leaf_slot_in_page(
@@ -303,7 +280,7 @@ impl TreeWriter {
                 SearchResult::InsertAt(slot_index) => slot_index,
             };
             let needed = self.leaf_cell_local_size(key, value)? + page::format::SLOT_ENTRY_SIZE;
-            (slot_index, page.total_reclaimable_space()? >= needed, page.slot_count())
+            (slot_index, page.total_reclaimable_space()? >= needed)
         };
         if has_capacity {
             let cell = self.prepare_logged_leaf_payload(key, value)?;
@@ -311,9 +288,6 @@ impl TreeWriter {
                 .apply_leaf(self.txn_id, LeafOperation::Insert { slot: slot_index, cell })?;
             self.mark_tree_mutated();
             drop(leaf_pin_guard);
-            if slot_index == old_slot_count {
-                self.refresh_insert_path_after_leaf_max_change(&tree_path, key)?;
-            }
             return Ok(());
         }
 
@@ -325,8 +299,7 @@ impl TreeWriter {
             value,
         )?;
         drop(leaf_pin_guard);
-        self.propagate_split(&tree_path, pending)?;
-        self.refresh_path_separators(&tree_path)
+        self.propagate_split(&tree_path, pending)
     }
 
     /// Replaces the value stored for an existing `key`.
@@ -362,7 +335,6 @@ impl TreeWriter {
                 old_overflow.into_iter().collect(),
             )?;
             self.mark_tree_mutated();
-            self.refresh_path_separators(&tree_path)?;
             return Ok(());
         }
 
@@ -374,8 +346,7 @@ impl TreeWriter {
             value,
         )?;
         drop(leaf_pin_guard);
-        self.propagate_split(&tree_path, pending)?;
-        self.refresh_path_separators(&tree_path)
+        self.propagate_split(&tree_path, pending)
     }
 
     /// Deletes the record identified by `key`.
@@ -385,17 +356,19 @@ impl TreeWriter {
 
     fn delete_inner(&self, key: &[u8]) -> StorageResult<()> {
         let deleted = self.delete_row(key)?;
-        self.repair_after_delete(deleted.leaf, &deleted.path)
+        self.repair_deleted_leaf(
+            deleted.leaf,
+            &deleted.path,
+            deleted.removed_maximum,
+            deleted.empty,
+            true,
+        )
     }
 
     fn delete_preserving_searchability(&self, key: &[u8]) -> StorageResult<Option<PageId>> {
-        let Deletion { leaf, path, empty } = self.delete_row(key)?;
-        if empty && !path.is_empty() {
-            self.repair_after_delete(leaf, &path)?;
-            return Ok(None);
-        }
-        self.refresh_subtree_separators()?;
-        Ok((!path.is_empty()).then_some(leaf))
+        let Deletion { leaf, path, empty, removed_maximum } = self.delete_row(key)?;
+        self.repair_deleted_leaf(leaf, &path, removed_maximum, empty, empty)?;
+        Ok((!empty && !path.is_empty()).then_some(leaf))
     }
 
     fn delete_row(&self, key: &[u8]) -> StorageResult<Deletion> {
@@ -405,10 +378,14 @@ impl TreeWriter {
             SearchResult::InsertAt(_) => return Err(PageError::KeyNotFound.into()),
         };
         let pin = self.page_cache.fetch_page(leaf_page_id)?;
-        let (old_overflow, empty) = {
+        let (old_overflow, empty, removed_maximum) = {
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;
-            (leaf.cell(slot_index)?.first_overflow_page_id, leaf.slot_count() == 1)
+            (
+                leaf.cell(slot_index)?.first_overflow_page_id,
+                leaf.slot_count() == 1,
+                slot_index + 1 == leaf.slot_count(),
+            )
         };
         pin.apply_leaf(self.txn_id, LeafOperation::Delete { slot: slot_index })?;
         drop(pin);
@@ -419,12 +396,6 @@ impl TreeWriter {
             old_overflow.into_iter().collect(),
         )?;
 
-        Ok(Deletion { leaf: leaf_page_id, path: tree_path, empty })
-    }
-
-    fn repair_after_delete(&self, leaf: PageId, path: &[PathFrame]) -> StorageResult<()> {
-        self.rebalance_after_leaf_delete(leaf, path)?;
-        self.shrink_root_if_empty()?;
-        self.refresh_subtree_separators()
+        Ok(Deletion { leaf: leaf_page_id, path: tree_path, empty, removed_maximum })
     }
 }

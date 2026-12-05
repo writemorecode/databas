@@ -29,7 +29,6 @@ mod mutation;
 mod payload;
 mod rebalance;
 mod rebalance_policy;
-mod rebalance_repair;
 mod reclaim;
 mod record;
 mod root;
@@ -90,7 +89,7 @@ struct PathFrame {
 #[derive(Debug, Clone)]
 struct PendingSplit {
     /// Separator key promoted out of the split page.
-    separator: Vec<u8>,
+    separator: Separator,
     /// Left child page after the split.
     left_page_id: PageId,
     /// Right child page after the split.
@@ -106,7 +105,39 @@ enum LeafSplitCell<'a> {
 #[derive(Debug, Clone)]
 struct ChildEntry {
     page_id: PageId,
-    max_key: Option<Vec<u8>>,
+    max_key: Option<Separator>,
+}
+
+#[derive(Debug, Clone)]
+enum Separator {
+    Stored { inline: Box<[u8]>, len: usize, overflow: Option<PageId> },
+    New(Vec<u8>),
+}
+
+impl Separator {
+    fn encoded_size(&self) -> usize {
+        INTERIOR_CELL_PREFIX_SIZE
+            + match self {
+                Self::Stored { inline, .. } => inline.len(),
+                Self::New(key) => local_payload_len(key.len()),
+            }
+    }
+
+    fn key(&self, cache: &PageCache, page: PageId) -> StorageResult<Vec<u8>> {
+        match self {
+            Self::Stored { inline, len, overflow } => {
+                payload::materialize_payload(cache, page, inline, *overflow, *len)
+            }
+            Self::New(key) => Ok(key.clone()),
+        }
+    }
+
+    fn overflow(&self) -> Option<PageId> {
+        match self {
+            Self::Stored { overflow, .. } => *overflow,
+            Self::New(_) => None,
+        }
+    }
 }
 
 impl LeafSplitCell<'_> {

@@ -4,7 +4,7 @@
 use super::root::read_page_kind;
 use super::{
     Interior, Leaf, PAGE_SIZE, PageCache, PageId, PageKind, RawInterior, RawLeaf, Read,
-    StorageResult, TreeWriter, TxnId, overflow, page,
+    StorageResult, TxnId, overflow, page,
 };
 use std::collections::HashSet;
 
@@ -56,15 +56,6 @@ pub(super) fn reclaim_chains(
         }
     }
     Ok(())
-}
-
-impl TreeWriter {
-    pub(super) fn reclaim_page_overflow(&self, page_id: PageId) -> StorageResult<()> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let roots = overflow_roots(pin.read()?.page(), page_id)?;
-        drop(pin);
-        reclaim_chains(&self.page_cache, self.txn_id, roots)
-    }
 }
 
 /// Enumerate ownership edges first, rejecting cycles and shared pages before

@@ -5,92 +5,11 @@ use crate::error::{InternalError, InvariantViolation};
 use super::payload::cell_corruption;
 use super::root::read_page_kind;
 use super::{
-    ChildEntry, ChildSlotRef, CorruptionKind, Interior, LeafSplitCell, PAGE_SIZE, PageError,
-    PageId, PageKind, PathFrame, PendingSplit, PinGuard, RawInterior, RawLeaf, Read, StorageError,
-    StorageResult, TreeWriter, Write, page,
+    CorruptionKind, LeafSplitCell, PAGE_SIZE, PageError, PageId, PageKind, PendingSplit, PinGuard,
+    RawInterior, RawLeaf, Read, Separator, StorageError, StorageResult, TreeWriter, Write, page,
 };
 
 impl TreeWriter {
-    /// Bubbles one pending split up the recorded tree path until it lands.
-    pub(super) fn propagate_split(
-        &self,
-        tree_path: &[PathFrame],
-        mut pending: PendingSplit,
-    ) -> StorageResult<()> {
-        for &parent_frame in tree_path.iter().rev() {
-            match self.insert_into_parent(parent_frame, pending)? {
-                Some(next_pending) => pending = next_pending,
-                None => return Ok(()),
-            }
-        }
-
-        self.install_new_root(&pending)
-    }
-
-    /// Re-points the parent-side child reference after inserting a separator.
-    fn update_interior_child_ref(
-        interior_page: &mut RawInterior<Write<'_>>,
-        child_ref: ChildSlotRef,
-        inserted_slot_index: u16,
-        child_page_id: PageId,
-    ) -> StorageResult<()> {
-        match child_ref {
-            ChildSlotRef::Slot(slot_index) => {
-                let updated_slot_index =
-                    if inserted_slot_index <= slot_index { slot_index + 1 } else { slot_index };
-                interior_page.set_left_child(updated_slot_index, child_page_id)?;
-            }
-            ChildSlotRef::Rightmost => {
-                interior_page.set_rightmost_child(child_page_id);
-            }
-        }
-        Ok(())
-    }
-
-    /// Inserts one promoted separator into an interior page or reports another split.
-    pub(super) fn insert_into_parent(
-        &self,
-        parent_frame: PathFrame,
-        pending: PendingSplit,
-    ) -> StorageResult<Option<PendingSplit>> {
-        let interior_page_guard = self.page_cache.fetch_page(parent_frame.page_id)?;
-        let (insert_slot_index, has_capacity) = {
-            let interior_read_guard = interior_page_guard.read()?;
-            let page = interior_read_guard.open::<Interior>()?;
-            let insert_slot_index = match parent_frame.child_ref {
-                ChildSlotRef::Slot(slot_index) => slot_index,
-                ChildSlotRef::Rightmost => page.slot_count(),
-            };
-            let needed =
-                self.interior_cell_local_size(&pending.separator)? + page::format::SLOT_ENTRY_SIZE;
-            (insert_slot_index, page.total_reclaimable_space()? >= needed)
-        };
-
-        if has_capacity {
-            let (overflow, inline) = self.prepare_interior_payload(&pending.separator)?;
-            interior_page_guard.edit_body(self.txn_id, |bytes| {
-                let mut interior = RawInterior::<Write<'_>>::open(bytes)?;
-                let inserted_slot = interior.insert_payload_at(
-                    insert_slot_index,
-                    pending.left_page_id,
-                    pending.separator.len(),
-                    overflow,
-                    inline,
-                )?;
-                Self::update_interior_child_ref(
-                    &mut interior,
-                    parent_frame.child_ref,
-                    inserted_slot,
-                    pending.right_page_id,
-                )
-            })?;
-            Ok(None)
-        } else {
-            drop(interior_page_guard);
-            self.insert_with_interior_page_split(parent_frame, pending).map(Some)
-        }
-    }
-
     /// Returns whether the provided leaf cells fit into one leaf page.
     pub(super) fn leaf_cells_fit(cells: &[LeafSplitCell<'_>]) -> bool {
         let cell_bytes = cells.iter().map(LeafSplitCell::encoded_size).sum::<usize>();
@@ -242,10 +161,14 @@ impl TreeWriter {
         self.mark_tree_mutated();
 
         if let Some(next_page_id) = next_page_id {
-            self.set_leaf_prev_page_id(next_page_id, Some(right_page_id))?;
+            self.set_previous(next_page_id, PageKind::RawLeaf, Some(right_page_id))?;
         }
 
-        Ok(PendingSplit { separator, left_page_id: leaf_page_id, right_page_id })
+        Ok(PendingSplit {
+            separator: Separator::New(separator),
+            left_page_id: leaf_page_id,
+            right_page_id,
+        })
     }
 
     pub(super) fn split_existing_leaf(
@@ -293,64 +216,6 @@ impl TreeWriter {
         Ok(split)
     }
 
-    /// Splits a full interior page while inserting a propagated separator.
-    fn insert_with_interior_page_split(
-        &self,
-        parent_frame: PathFrame,
-        pending: PendingSplit,
-    ) -> StorageResult<PendingSplit> {
-        let PendingSplit { separator, left_page_id, right_page_id: incoming_right_page_id } =
-            pending;
-        let (prev_page_id, next_page_id) = self.read_interior_page_links(parent_frame.page_id)?;
-        let mut children = self.read_interior_child_entries_from_page(parent_frame.page_id)?;
-        let child_index = match parent_frame.child_ref {
-            ChildSlotRef::Slot(slot_index) => slot_index as usize,
-            ChildSlotRef::Rightmost => children.len() - 1,
-        };
-        let original_max_key = children[child_index].max_key.take();
-        children[child_index] = ChildEntry { page_id: left_page_id, max_key: Some(separator) };
-        children.insert(
-            child_index + 1,
-            ChildEntry { page_id: incoming_right_page_id, max_key: original_max_key },
-        );
-
-        let (right_page_id, right_page_guard) =
-            self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Interior)?;
-        drop(right_page_guard);
-
-        let split_index = Self::choose_interior_fitting_split(&children)
-            .ok_or(PageError::PageFull { needed: PAGE_SIZE + 1, available: PAGE_SIZE })?;
-        let (left_children, right_children) = children.split_at(split_index);
-
-        let propagated_separator = left_children
-            .last()
-            .and_then(|child| child.max_key.clone())
-            .ok_or_else(|| Self::missing_child_max_key_error(parent_frame.page_id))?;
-
-        self.rewrite_interior_page(
-            parent_frame.page_id,
-            left_children,
-            prev_page_id,
-            Some(right_page_id),
-        )?;
-        self.rewrite_interior_page(
-            right_page_id,
-            right_children,
-            Some(parent_frame.page_id),
-            next_page_id,
-        )?;
-
-        if let Some(next_page_id) = next_page_id {
-            self.set_interior_prev_page_id(next_page_id, Some(right_page_id))?;
-        }
-
-        Ok(PendingSplit {
-            separator: propagated_separator,
-            left_page_id: parent_frame.page_id,
-            right_page_id,
-        })
-    }
-
     /// Installs a new interior root in the existing root page after the old root split.
     pub(super) fn install_new_root(&self, pending: &PendingSplit) -> StorageResult<()> {
         let root_page_id = self.root_page_id();
@@ -373,7 +238,7 @@ impl TreeWriter {
         let mut image = [0; PAGE_SIZE];
         let mut root_page =
             RawInterior::<Write<'_>>::initialize_with_rightmost(&mut image, pending.right_page_id);
-        self.insert_interior_payload_at(&mut root_page, 0, left_page_id, &pending.separator)?;
+        self.insert_separator(&mut root_page, left_page_id, &pending.separator)?;
         root_pin.replace_body(self.txn_id, &image)?;
         Ok(())
     }
@@ -385,12 +250,7 @@ impl TreeWriter {
     ) -> StorageResult<()> {
         let left_pin = self.page_cache.fetch_page(left_page_id)?;
         let kind = read_page_kind(left_pin.read()?.page(), left_page_id)?;
-        match kind {
-            PageKind::RawLeaf => self.set_leaf_prev_page_id(right_page_id, Some(left_page_id))?,
-            PageKind::RawInterior => {
-                self.set_interior_prev_page_id(right_page_id, Some(left_page_id))?
-            }
-        }
+        self.set_previous(right_page_id, kind, Some(left_page_id))?;
         left_pin.edit_body(self.txn_id, |bytes| {
             page::format::write_optional_u64(bytes, page::format::PREV_PAGE_ID_OFFSET, None);
             page::format::write_optional_u64(

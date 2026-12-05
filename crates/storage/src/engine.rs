@@ -162,6 +162,11 @@ impl Storage {
     }
 
     #[cfg(feature = "simulation")]
+    pub(crate) fn simulation_page_visits(&self) -> (u64, u64) {
+        self.page_cache.simulation_page_visits()
+    }
+
+    #[cfg(feature = "simulation")]
     pub(crate) fn simulation_page(&self, page_id: PageId) -> StorageResult<[u8; crate::PAGE_SIZE]> {
         let pin = self.page_cache.fetch_page(page_id)?;
         Ok(*pin.read()?.page())

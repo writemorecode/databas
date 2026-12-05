@@ -28,20 +28,21 @@ struct Level {
     next: Option<PageId>,
 }
 
-pub(super) fn verify(storage: &Storage, roots: &[TreeId]) -> RunResult<()> {
+pub(super) fn verify(storage: &Storage, roots: &[TreeId]) -> RunResult<usize> {
     let mut owned = HashSet::new();
+    let mut depth = 0;
     for &root in roots {
-        verify_tree(storage, root.into(), &mut owned)?;
+        depth = depth.max(verify_tree(storage, root.into(), &mut owned)?);
     }
     let mut leaked =
         storage.simulation_allocated_pages()?.into_iter().filter(|id| !owned.contains(id));
     if let Some(id) = leaked.next() {
         return Err(invalid(id, "allocated page has no owner"));
     }
-    Ok(())
+    Ok(depth)
 }
 
-fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> RunResult<()> {
+fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> RunResult<usize> {
     let mut pending = vec![Child { id: root, lower: None, upper: None, depth: 0 }];
     let mut levels = Vec::<Level>::new();
     let mut leaf_depth = None;
@@ -136,7 +137,7 @@ fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> 
     if let Some(previous) = levels.into_iter().find_map(|level| level.next.and(level.previous)) {
         return Err(invalid(previous, "last sibling has a next link"));
     }
-    Ok(())
+    Ok(leaf_depth.unwrap_or_default())
 }
 
 fn claim(storage: &Storage, owned: &mut HashSet<PageId>, id: PageId) -> RunResult<[u8; PAGE_SIZE]> {

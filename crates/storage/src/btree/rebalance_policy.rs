@@ -4,10 +4,7 @@
 //! rules reviewable without mixing them with sibling links, parent repair, and
 //! rollback-sensitive writes.
 
-use super::{
-    ChildEntry, INTERIOR_CELL_PREFIX_SIZE, LeafSplitCell, PageKind, TreeWriter, local_payload_len,
-    page,
-};
+use super::{ChildEntry, LeafSplitCell, PageKind, TreeWriter, page};
 
 #[derive(Clone, Copy)]
 enum MinimumOccupancy {
@@ -80,7 +77,7 @@ impl TreeWriter {
             let Some(key) = child.max_key.as_ref() else {
                 return false;
             };
-            cell_bytes += INTERIOR_CELL_PREFIX_SIZE + local_payload_len(key.len());
+            cell_bytes += key.encoded_size();
         }
         let used_bytes = PageKind::RawInterior.header_size()
             + (children.len() - 1) * page::format::SLOT_ENTRY_SIZE
@@ -95,7 +92,7 @@ impl TreeWriter {
             let Some(key) = child.max_key.as_ref() else {
                 return true;
             };
-            cell_bytes += INTERIOR_CELL_PREFIX_SIZE + local_payload_len(key.len());
+            cell_bytes += key.encoded_size();
         }
         let occupied_variable_bytes =
             children.len().saturating_sub(1) * page::format::SLOT_ENTRY_SIZE + cell_bytes;
