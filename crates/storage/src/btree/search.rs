@@ -51,13 +51,6 @@ impl TreeReader {
         Record::new(&self.page_cache, position.page, position.slot)
     }
 
-    pub(super) fn raw_interior_slot_count(&self, page_id: PageId) -> StorageResult<u16> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        Ok(interior.slot_count())
-    }
-
     fn compare_leaf_key_in_page(
         &self,
         page_id: PageId,
@@ -82,18 +75,6 @@ impl TreeReader {
             first_overflow_page_id,
             key_len,
         )
-    }
-
-    pub(super) fn compare_interior_key(
-        &self,
-        page_id: PageId,
-        slot_index: u16,
-        key: &[u8],
-    ) -> StorageResult<Ordering> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        self.compare_interior_key_in_page(page_id, page.page(), &interior, slot_index, key)
     }
 
     fn compare_interior_key_in_page(

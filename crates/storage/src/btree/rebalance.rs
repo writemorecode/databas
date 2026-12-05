@@ -1,35 +1,60 @@
-use super::payload::{append_overflow_prefix, cell_corruption, materialize_payload};
-use super::root::read_page_kind;
-use super::{
-    ChildEntry, ChildSlotRef, CorruptionComponent, CorruptionError, CorruptionKind, Interior, Leaf,
-    LeafSplitCell, Ordering, PAGE_SIZE, PageError, PageId, PageKind, PathFrame, PendingSplit,
-    RawInterior, RawLeaf, Read, StorageError, StorageResult, TreeWriter, Write, page,
-};
+//! Sibling balancing and upward propagation of exact child maxima.
+
+use std::collections::BTreeSet;
+
 use crate::page::{InteriorCell, LeafCell};
 
+use super::Separator;
+use super::payload::{append_overflow_prefix, cell_corruption};
+use super::root::{expect_page_kind, read_page_kind};
+use super::{
+    ChildEntry, ChildSlotRef, CorruptionComponent, CorruptionError, CorruptionKind, Interior, Leaf,
+    LeafSplitCell, PAGE_SIZE, PageError, PageId, PageKind, PathFrame, PendingSplit, RawInterior,
+    Read, StorageError, StorageResult, TreeWriter, Write, page,
+};
+
+enum Change {
+    Present { maximum: Option<Vec<u8>>, rebalance: bool },
+    Empty,
+    Split { pages: PendingSplit, maximum: Option<Vec<u8>> },
+}
+
+#[derive(Clone, Copy)]
+enum Balance {
+    Merge,
+    Redistribute(usize),
+}
+
+struct Pair<T> {
+    left: usize,
+    items: Vec<T>,
+}
+
+#[derive(Default)]
+struct OverflowMoves {
+    before: BTreeSet<PageId>,
+    kept: BTreeSet<PageId>,
+}
+
+impl OverflowMoves {
+    fn capture(&mut self, children: &[ChildEntry]) {
+        self.before.extend(separator_chains(children));
+    }
+
+    fn keep_page(&mut self, children: &[ChildEntry]) {
+        self.kept.extend(separator_chains(&children[..children.len().saturating_sub(1)]));
+    }
+
+    fn keep_separator(&mut self, separator: &Separator) {
+        self.kept.extend(separator.overflow());
+    }
+}
+
+fn separator_chains(children: &[ChildEntry]) -> impl Iterator<Item = PageId> {
+    children.iter().filter_map(|child| child.max_key.as_ref()?.overflow())
+}
+
 impl TreeWriter {
-    /// Returns the previous and next sibling pointers for a leaf page.
-    fn read_leaf_page_links(
-        &self,
-        page_id: PageId,
-    ) -> StorageResult<(Option<PageId>, Option<PageId>)> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let leaf = page.open::<Leaf>()?;
-        Ok((leaf.prev_page_id(), leaf.next_page_id()))
-    }
-
-    /// Returns the previous and next sibling pointers for an interior page.
-    pub(super) fn read_interior_page_links(
-        &self,
-        page_id: PageId,
-    ) -> StorageResult<(Option<PageId>, Option<PageId>)> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        Ok((interior.prev_page_id(), interior.next_page_id()))
-    }
-
     /// Returns the largest key in a leaf page, or `None` when the page is empty.
     pub(super) fn read_leaf_max_key(&self, page_id: PageId) -> StorageResult<Option<Vec<u8>>> {
         let pin = self.page_cache.fetch_page(page_id)?;
@@ -68,158 +93,15 @@ impl TreeWriter {
         Ok(Some(key))
     }
 
-    /// Executes `f` with the largest key reachable from the subtree rooted at `page_id`.
-    ///
-    /// Inline leaf keys are borrowed from the page for the duration of `f`; keys
-    /// that cross into overflow are materialized before the callback.
-    fn with_subtree_max_key<R>(
-        &self,
-        page_id: PageId,
-        f: impl FnOnce(Option<&[u8]>) -> StorageResult<R>,
-    ) -> StorageResult<R> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        match read_page_kind(page.page(), page_id)? {
-            PageKind::RawLeaf => {
-                let leaf = page.open::<Leaf>()?;
-                let slot_count = leaf.slot_count();
-                if slot_count == 0 {
-                    return f(None);
-                }
-
-                let LeafCell { key_len, first_overflow_page_id, inline_range, .. } =
-                    leaf.cell(slot_count - 1)?;
-                let inline_payload = &page.page()[inline_range];
-                let inline_key_len = key_len.min(inline_payload.len());
-                if inline_key_len == key_len {
-                    return f(Some(&inline_payload[..inline_key_len]));
-                }
-
-                let mut key = Vec::with_capacity(key_len);
-                key.extend_from_slice(&inline_payload[..inline_key_len]);
-                let first_overflow_page_id = first_overflow_page_id.ok_or_else(|| {
-                    cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds)
-                })?;
-                append_overflow_prefix(
-                    &self.page_cache,
-                    first_overflow_page_id,
-                    &mut key,
-                    key_len,
-                )?;
-                if key.len() != key_len {
-                    return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
-                }
-
-                f(Some(&key))
-            }
-            PageKind::RawInterior => {
-                let interior = page.open::<Interior>()?;
-                let next = interior.rightmost_child();
-                drop(page);
-                drop(pin);
-                self.with_subtree_max_key(next, f)
-            }
-        }
-    }
-
-    /// Reads child page ids from an interior page in logical left-to-right order.
-    fn read_interior_child_page_ids(&self, page_id: PageId) -> StorageResult<Vec<PageId>> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        let mut children = Vec::with_capacity(interior.slot_count() as usize + 1);
-        for slot_index in 0..interior.slot_count() {
-            let left_child = interior.cell(slot_index)?.left_child;
-            children.push(left_child);
-        }
-        children.push(interior.rightmost_child());
-        Ok(children)
-    }
-
-    /// Reads one child page id from an interior page in logical left-to-right order.
-    pub(super) fn read_interior_child_page_id(
-        &self,
-        page_id: PageId,
-        child_index: usize,
-    ) -> StorageResult<PageId> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        let slot_count = interior.slot_count();
-        if child_index == usize::from(slot_count) {
-            return Ok(interior.rightmost_child());
-        }
-        let slot_index = u16::try_from(child_index).map_err(|_out_of_range| {
-            PageError::InvalidSlotIndex { slot_index: u16::MAX, slot_count }
-        })?;
-        if slot_index > slot_count {
-            return Err(PageError::InvalidSlotIndex { slot_index, slot_count }.into());
-        }
-
-        let left_child = interior.cell(slot_index)?.left_child;
-        Ok(left_child)
-    }
-
-    /// Returns whether `child_page_id` is still linked from `parent_page_id`.
-    pub(super) fn interior_page_has_child(
-        &self,
-        parent_page_id: PageId,
-        child_page_id: PageId,
-    ) -> StorageResult<bool> {
-        let pin = self.page_cache.fetch_page(parent_page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        for slot_index in 0..interior.slot_count() {
-            let left_child = interior.cell(slot_index)?.left_child;
-            if left_child == child_page_id {
-                return Ok(true);
-            }
-        }
-        Ok(interior.rightmost_child() == child_page_id)
-    }
-
-    /// Returns the largest key reachable from the subtree rooted at `page_id`.
-    fn subtree_max_key(&self, page_id: PageId) -> StorageResult<Option<Vec<u8>>> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let next = {
-            let page = pin.read()?;
-            match read_page_kind(page.page(), page_id)? {
-                PageKind::RawLeaf => {
-                    drop(page);
-                    drop(pin);
-                    return self.read_leaf_max_key(page_id);
-                }
-                PageKind::RawInterior => {
-                    let interior = page.open::<Interior>()?;
-                    interior.rightmost_child()
-                }
-            }
-        };
-        drop(pin);
-        self.subtree_max_key(next)
-    }
-
-    /// Collects ordered child entries for an interior page with refreshed max keys.
-    pub(super) fn read_interior_child_entries(
-        &self,
-        page_id: PageId,
-    ) -> StorageResult<Vec<ChildEntry>> {
-        let child_page_ids = self.read_interior_child_page_ids(page_id)?;
-        let mut children = Vec::with_capacity(child_page_ids.len());
-        for child_page_id in child_page_ids {
-            children.push(ChildEntry {
-                page_id: child_page_id,
-                max_key: self.subtree_max_key(child_page_id)?,
-            });
-        }
-        Ok(children)
-    }
-
     /// Collects ordered child entries using separator keys already stored in one interior page.
-    pub(super) fn read_interior_child_entries_from_page(
+    fn read_children(&self, page_id: PageId) -> StorageResult<Vec<ChildEntry>> {
+        self.read_children_with_links(page_id).map(|(children, _, _)| children)
+    }
+
+    fn read_children_with_links(
         &self,
         page_id: PageId,
-    ) -> StorageResult<Vec<ChildEntry>> {
+    ) -> StorageResult<(Vec<ChildEntry>, Option<PageId>, Option<PageId>)> {
         let snapshot = {
             let pin = self.page_cache.fetch_page(page_id)?;
             let page = pin.read()?;
@@ -230,100 +112,19 @@ impl TreeWriter {
         for slot_index in 0..interior.slot_count() {
             let InteriorCell { left_child, key_len, first_overflow_page_id, inline_range } =
                 interior.cell(slot_index)?;
-            let key = materialize_payload(
-                &self.page_cache,
-                page_id,
-                &snapshot[inline_range],
-                first_overflow_page_id,
-                key_len,
-            )?;
-            children.push(ChildEntry { page_id: left_child, max_key: Some(key) });
+            let separator = Separator::Stored {
+                inline: snapshot[inline_range].into(),
+                len: key_len,
+                overflow: first_overflow_page_id,
+            };
+            children.push(ChildEntry { page_id: left_child, max_key: Some(separator) });
         }
         children.push(ChildEntry { page_id: interior.rightmost_child(), max_key: None });
-        Ok(children)
-    }
-
-    /// Rewrites one stored separator while preserving the rest of the interior page.
-    fn replace_interior_separator(
-        &self,
-        page_id: PageId,
-        slot_index: u16,
-        key: &[u8],
-    ) -> StorageResult<()> {
-        let mut children = self.read_interior_child_entries_from_page(page_id)?;
-        let child_index = slot_index as usize;
-        if child_index + 1 >= children.len() {
-            return Err(StorageError::Corruption(CorruptionError {
-                component: CorruptionComponent::InteriorPage,
-                page_id: Some(page_id),
-                kind: CorruptionKind::CellLengthOutOfBounds,
-            }));
-        }
-        let child = &mut children[child_index];
-        child.max_key = Some(key.to_vec());
-
-        let (prev_page_id, next_page_id) = self.read_interior_page_links(page_id)?;
-        self.rewrite_interior_page(page_id, &children, prev_page_id, next_page_id)
-    }
-
-    /// Updates ancestors after a leaf max key changed without changing tree shape.
-    pub(super) fn refresh_insert_path_after_leaf_max_change(
-        &self,
-        tree_path: &[PathFrame],
-        max_key: &[u8],
-    ) -> StorageResult<()> {
-        for frame in tree_path.iter().rev() {
-            match frame.child_ref {
-                ChildSlotRef::Slot(slot_index) => {
-                    self.replace_interior_separator(frame.page_id, slot_index, max_key)?;
-                    return Ok(());
-                }
-                ChildSlotRef::Rightmost => {}
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Locates a child page within its parent's ordered child list.
-    fn child_index_in_parent(
-        &self,
-        parent_page_id: PageId,
-        child_page_id: PageId,
-    ) -> StorageResult<usize> {
-        let pin = self.page_cache.fetch_page(parent_page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        for slot_index in 0..interior.slot_count() {
-            let left_child = interior.cell(slot_index)?.left_child;
-            if left_child == child_page_id {
-                return Ok(slot_index as usize);
-            }
-        }
-        if interior.rightmost_child() == child_page_id {
-            return Ok(interior.slot_count() as usize);
-        }
-        Err(StorageError::Corruption(CorruptionError {
-            component: CorruptionComponent::InteriorPage,
-            page_id: Some(parent_page_id),
-            kind: CorruptionKind::CellLengthOutOfBounds,
-        }))
-    }
-
-    /// Reinitializes a leaf page with `cells` and updated sibling links.
-    fn rewrite_leaf_page(
-        &self,
-        page_id: PageId,
-        cells: &[LeafSplitCell<'_>],
-        prev_page_id: Option<PageId>,
-        next_page_id: Option<PageId>,
-    ) -> StorageResult<()> {
-        let image = self.build_leaf_page(cells, prev_page_id, next_page_id)?;
-        self.page_cache.fetch_page(page_id)?.replace_body(self.txn_id, &image)
+        Ok((children, interior.prev_page_id(), interior.next_page_id()))
     }
 
     /// Reinitializes an interior page from ordered `children` and sibling links.
-    pub(super) fn rewrite_interior_page(
+    fn rewrite_interior_page(
         &self,
         page_id: PageId,
         children: &[ChildEntry],
@@ -337,23 +138,6 @@ impl TreeWriter {
                 kind: CorruptionKind::CellLengthOutOfBounds,
             })
         })?;
-        let mut used_bytes = PageKind::RawInterior.header_size()
-            + (children.len() - 1) * page::format::SLOT_ENTRY_SIZE;
-        for child in &children[..children.len() - 1] {
-            let key = child
-                .max_key
-                .as_deref()
-                .ok_or_else(|| Self::missing_child_max_key_error(page_id))?;
-            used_bytes += self.interior_cell_local_size(key)?;
-        }
-        if used_bytes > page::format::USABLE_SPACE_END {
-            return Err(PageError::PageFull {
-                needed: used_bytes,
-                available: page::format::USABLE_SPACE_END,
-            }
-            .into());
-        }
-
         let mut page_image = [0; PAGE_SIZE];
         {
             let mut interior = RawInterior::<Write<'_>>::initialize_with_rightmost(
@@ -363,296 +147,25 @@ impl TreeWriter {
             interior.set_prev_page_id(prev_page_id);
             interior.set_next_page_id(next_page_id);
             for child in &children[..children.len() - 1] {
-                let key = child
+                let separator = child
                     .max_key
-                    .as_deref()
+                    .as_ref()
                     .ok_or_else(|| Self::missing_child_max_key_error(page_id))?;
-                let slot_index = interior.slot_count();
-                self.insert_interior_payload_at(&mut interior, slot_index, child.page_id, key)?;
+                self.insert_separator(&mut interior, child.page_id, separator)?;
             }
         }
 
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let old_roots = super::reclaim::overflow_roots(pin.read()?.page(), page_id)?;
-        pin.replace_body(self.txn_id, &page_image)?;
-        drop(pin);
-        super::reclaim::reclaim_chains(&self.page_cache, self.txn_id, old_roots)
-    }
-
-    /// Returns whether an interior page already matches refreshed child maxima.
-    pub(super) fn interior_page_matches_child_max_keys(
-        &self,
-        page_id: PageId,
-    ) -> StorageResult<bool> {
-        let child_page_ids = self.read_interior_child_page_ids(page_id)?;
-        for (slot_index, &child_page_id) in
-            (0u16..).zip(&child_page_ids[..child_page_ids.len() - 1])
-        {
-            let matches = self.with_subtree_max_key(child_page_id, |expected_key| {
-                let expected_key =
-                    expected_key.ok_or_else(|| Self::missing_child_max_key_error(page_id))?;
-                self.compare_interior_key(page_id, slot_index, expected_key)
-                    .map(|ordering| ordering == Ordering::Equal)
-            })?;
-            if !matches {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
-    }
-
-    /// Refreshes one interior page only when one of its separators changed.
-    pub(super) fn refresh_interior_page_separators(&self, page_id: PageId) -> StorageResult<()> {
-        if self.interior_page_matches_child_max_keys(page_id)? {
-            return Ok(());
-        }
-
-        let children = self.read_interior_child_entries(page_id)?;
-
-        let (prev_page_id, next_page_id) = self.read_interior_page_links(page_id)?;
-        self.rewrite_interior_page(page_id, &children, prev_page_id, next_page_id)
-    }
-
-    /// Returns whether a leaf page is below the minimum occupancy target.
-    pub(super) fn leaf_page_underoccupied(&self, page_id: PageId) -> StorageResult<bool> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let leaf = page.open::<Leaf>()?;
-        Ok(leaf.is_underoccupied()?)
-    }
-
-    /// Returns whether an interior page is below the minimum occupancy target.
-    fn interior_page_underoccupied(&self, page_id: PageId) -> StorageResult<bool> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        let page = pin.read()?;
-        let interior = page.open::<Interior>()?;
-        Ok(interior.is_underoccupied()?)
-    }
-
-    /// Updates the previous-sibling link for a leaf page.
-    pub(super) fn set_leaf_prev_page_id(
-        &self,
-        page_id: PageId,
-        prev_page_id: Option<PageId>,
-    ) -> StorageResult<()> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        pin.edit_body(self.txn_id, |bytes| {
-            RawLeaf::<Write<'_>>::open(bytes)?.set_prev_page_id(prev_page_id);
-            Ok(())
-        })
-    }
-
-    /// Updates the previous-sibling link for an interior page.
-    pub(super) fn set_interior_prev_page_id(
-        &self,
-        page_id: PageId,
-        prev_page_id: Option<PageId>,
-    ) -> StorageResult<()> {
-        let pin = self.page_cache.fetch_page(page_id)?;
-        pin.edit_body(self.txn_id, |bytes| {
-            RawInterior::<Write<'_>>::open(bytes)?.set_prev_page_id(prev_page_id);
-            Ok(())
-        })
-    }
-
-    /// Removes `child_page_id` from `parent_page_id` and rewrites the parent.
-    fn remove_child_from_parent(
-        &self,
-        parent_page_id: PageId,
-        child_page_id: PageId,
-    ) -> StorageResult<()> {
-        let mut children = self.read_interior_child_entries(parent_page_id)?;
-        let child_index =
-            children.iter().position(|child| child.page_id == child_page_id).ok_or({
-                StorageError::Corruption(CorruptionError {
-                    component: CorruptionComponent::InteriorPage,
-                    page_id: Some(parent_page_id),
-                    kind: CorruptionKind::CellLengthOutOfBounds,
-                })
-            })?;
-        children.remove(child_index);
-        let (prev_page_id, next_page_id) = self.read_interior_page_links(parent_page_id)?;
-        self.rewrite_interior_page(parent_page_id, &children, prev_page_id, next_page_id)
-    }
-
-    /// Rewrites adjacent leaf siblings after redistributing their combined cells.
-    fn redistribute_leaf_pair(
-        &self,
-        left_page_id: PageId,
-        right_page_id: PageId,
-        cells: &[LeafSplitCell<'_>],
-        split_index: usize,
-    ) -> StorageResult<()> {
-        let (left_prev_page_id, _) = self.read_leaf_page_links(left_page_id)?;
-        let (_, right_next_page_id) = self.read_leaf_page_links(right_page_id)?;
-        self.rewrite_leaf_page(
-            left_page_id,
-            &cells[..split_index],
-            left_prev_page_id,
-            Some(right_page_id),
-        )?;
-        self.rewrite_leaf_page(
-            right_page_id,
-            &cells[split_index..],
-            Some(left_page_id),
-            right_next_page_id,
-        )
-    }
-
-    /// Merges two adjacent leaf pages into `survivor_page_id`.
-    fn merge_leaf_pages(
-        &self,
-        survivor_page_id: PageId,
-        removed_page_id: PageId,
-        cells: &[LeafSplitCell<'_>],
-    ) -> StorageResult<()> {
-        let (survivor_prev_page_id, _) = self.read_leaf_page_links(survivor_page_id)?;
-        let (_, removed_next_page_id) = self.read_leaf_page_links(removed_page_id)?;
-        self.rewrite_leaf_page(
-            survivor_page_id,
-            cells,
-            survivor_prev_page_id,
-            removed_next_page_id,
-        )?;
-        if let Some(next_page_id) = removed_next_page_id {
-            self.set_leaf_prev_page_id(next_page_id, Some(survivor_page_id))?;
-        }
-        Ok(())
-    }
-
-    /// Rebalances an underoccupied leaf against siblings.
-    ///
-    /// Returns `true` when a merge removed one child from the parent page.
-    fn rebalance_leaf_page(
-        &self,
-        leaf_page_id: PageId,
-        parent_page_id: PageId,
-    ) -> StorageResult<bool> {
-        let child_index = self.child_index_in_parent(parent_page_id, leaf_page_id)?;
-        let parent_children = self.read_interior_child_page_ids(parent_page_id)?;
-
-        let mut left_snapshot = [0; PAGE_SIZE];
-        let mut left_leaf_snapshot = [0; PAGE_SIZE];
-        let left_cells = if child_index > 0 {
-            let left_page_id = parent_children[child_index - 1];
-            let cells = self.snapshot_leaf_pair_cells(
-                left_page_id,
-                &mut left_snapshot,
-                leaf_page_id,
-                &mut left_leaf_snapshot,
-            )?;
-            if let Some(split_index) = Self::choose_leaf_rebalance_split(&cells) {
-                self.redistribute_leaf_pair(left_page_id, leaf_page_id, &cells, split_index)?;
-                return Ok(false);
-            }
-            Some(cells)
-        } else {
-            None
-        };
-
-        let mut right_leaf_snapshot = [0; PAGE_SIZE];
-        let mut right_snapshot = [0; PAGE_SIZE];
-        let right_cells = if child_index + 1 < parent_children.len() {
-            let right_page_id = parent_children[child_index + 1];
-            let cells = self.snapshot_leaf_pair_cells(
-                leaf_page_id,
-                &mut right_leaf_snapshot,
-                right_page_id,
-                &mut right_snapshot,
-            )?;
-            if let Some(split_index) = Self::choose_leaf_rebalance_split(&cells) {
-                self.redistribute_leaf_pair(leaf_page_id, right_page_id, &cells, split_index)?;
-                return Ok(false);
-            }
-            Some(cells)
-        } else {
-            None
-        };
-
-        if let Some(cells) = left_cells.as_ref() {
-            let left_page_id = parent_children[child_index - 1];
-            if Self::leaf_cells_fit(cells) {
-                self.merge_leaf_pages(left_page_id, leaf_page_id, cells)?;
-                self.remove_child_from_parent(parent_page_id, leaf_page_id)?;
-                self.page_cache.dealloc_page(self.txn_id, leaf_page_id)?;
-                return Ok(true);
-            }
-            if let Some(split_index) = Self::choose_leaf_fitting_split(cells) {
-                self.redistribute_leaf_pair(left_page_id, leaf_page_id, cells, split_index)?;
-                return Ok(false);
-            }
-        }
-
-        if let Some(cells) = right_cells.as_ref() {
-            let right_page_id = parent_children[child_index + 1];
-            if Self::leaf_cells_fit(cells) {
-                self.merge_leaf_pages(leaf_page_id, right_page_id, cells)?;
-                self.remove_child_from_parent(parent_page_id, right_page_id)?;
-                self.page_cache.dealloc_page(self.txn_id, right_page_id)?;
-                return Ok(true);
-            }
-            if let Some(split_index) = Self::choose_leaf_fitting_split(cells) {
-                self.redistribute_leaf_pair(leaf_page_id, right_page_id, cells, split_index)?;
-                return Ok(false);
-            }
-        }
-
-        Ok(false)
-    }
-
-    /// Rewrites adjacent interior siblings after redistributing their children.
-    fn redistribute_interior_pair(
-        &self,
-        left_page_id: PageId,
-        right_page_id: PageId,
-        children: &[ChildEntry],
-        split_index: usize,
-    ) -> StorageResult<()> {
-        let (left_prev_page_id, _) = self.read_interior_page_links(left_page_id)?;
-        let (_, right_next_page_id) = self.read_interior_page_links(right_page_id)?;
-        self.rewrite_interior_page(
-            left_page_id,
-            &children[..split_index],
-            left_prev_page_id,
-            Some(right_page_id),
-        )?;
-        self.rewrite_interior_page(
-            right_page_id,
-            &children[split_index..],
-            Some(left_page_id),
-            right_next_page_id,
-        )
-    }
-
-    /// Merges two adjacent interior pages into `survivor_page_id`.
-    fn merge_interior_pages(
-        &self,
-        survivor_page_id: PageId,
-        removed_page_id: PageId,
-        children: &[ChildEntry],
-    ) -> StorageResult<()> {
-        let (survivor_prev_page_id, _) = self.read_interior_page_links(survivor_page_id)?;
-        let (_, removed_next_page_id) = self.read_interior_page_links(removed_page_id)?;
-        self.rewrite_interior_page(
-            survivor_page_id,
-            children,
-            survivor_prev_page_id,
-            removed_next_page_id,
-        )?;
-        if let Some(next_page_id) = removed_next_page_id {
-            self.set_interior_prev_page_id(next_page_id, Some(survivor_page_id))?;
-        }
-        Ok(())
+        self.page_cache.fetch_page(page_id)?.replace_body(self.txn_id, &page_image)
     }
 
     /// Splits an existing interior page after refreshed separators no longer fit.
-    pub(super) fn split_existing_interior_page(
+    fn split_existing_interior_page(
         &self,
         page_id: PageId,
         children: &[ChildEntry],
+        overflow: &mut OverflowMoves,
     ) -> StorageResult<PendingSplit> {
-        let (prev_page_id, next_page_id) = self.read_interior_page_links(page_id)?;
+        let (prev_page_id, next_page_id) = self.links(page_id, PageKind::RawInterior)?;
         let (right_page_id, right_page_guard) =
             self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Interior)?;
         drop(right_page_guard);
@@ -666,143 +179,434 @@ impl TreeWriter {
             .and_then(|child| child.max_key.clone())
             .ok_or_else(|| Self::missing_child_max_key_error(page_id))?;
 
+        overflow.keep_page(left_children);
+        overflow.keep_page(right_children);
+        overflow.keep_separator(&propagated_separator);
         self.rewrite_interior_page(page_id, left_children, prev_page_id, Some(right_page_id))?;
         self.rewrite_interior_page(right_page_id, right_children, Some(page_id), next_page_id)?;
 
         if let Some(next_page_id) = next_page_id {
-            self.set_interior_prev_page_id(next_page_id, Some(right_page_id))?;
+            self.set_previous(next_page_id, PageKind::RawInterior, Some(right_page_id))?;
         }
 
         Ok(PendingSplit { separator: propagated_separator, left_page_id: page_id, right_page_id })
     }
 
-    /// Rebalances an underoccupied interior page against siblings.
-    ///
-    /// Returns `true` when a merge removed one child from the parent page.
-    fn rebalance_interior_page(
+    pub(super) fn propagate_split(
         &self,
-        interior_page_id: PageId,
-        parent_page_id: PageId,
-    ) -> StorageResult<bool> {
-        let child_index = self.child_index_in_parent(parent_page_id, interior_page_id)?;
-        let parent_children = self.read_interior_child_page_ids(parent_page_id)?;
-
-        let left_children = if child_index > 0 {
-            let left_page_id = parent_children[child_index - 1];
-            let mut children = self.read_interior_child_entries(left_page_id)?;
-            children.extend(self.read_interior_child_entries(interior_page_id)?);
-            if let Some(split_index) = Self::choose_interior_rebalance_split(&children) {
-                self.redistribute_interior_pair(
-                    left_page_id,
-                    interior_page_id,
-                    &children,
-                    split_index,
-                )?;
-                return Ok(false);
-            }
-            Some(children)
-        } else {
-            None
-        };
-
-        let right_children = if child_index + 1 < parent_children.len() {
-            let right_page_id = parent_children[child_index + 1];
-            let mut children = self.read_interior_child_entries(interior_page_id)?;
-            children.extend(self.read_interior_child_entries(right_page_id)?);
-            if let Some(split_index) = Self::choose_interior_rebalance_split(&children) {
-                self.redistribute_interior_pair(
-                    interior_page_id,
-                    right_page_id,
-                    &children,
-                    split_index,
-                )?;
-                return Ok(false);
-            }
-            Some(children)
-        } else {
-            None
-        };
-
-        if let Some(children) = left_children.as_ref() {
-            let left_page_id = parent_children[child_index - 1];
-            if Self::interior_children_fit(children) {
-                self.merge_interior_pages(left_page_id, interior_page_id, children)?;
-                self.remove_child_from_parent(parent_page_id, interior_page_id)?;
-                self.reclaim_page_overflow(interior_page_id)?;
-                self.page_cache.dealloc_page(self.txn_id, interior_page_id)?;
-                return Ok(true);
-            }
-            if let Some(split_index) = Self::choose_interior_fitting_split(children) {
-                self.redistribute_interior_pair(
-                    left_page_id,
-                    interior_page_id,
-                    children,
-                    split_index,
-                )?;
-                return Ok(false);
-            }
-        }
-
-        if let Some(children) = right_children.as_ref() {
-            let right_page_id = parent_children[child_index + 1];
-            if Self::interior_children_fit(children) {
-                self.merge_interior_pages(interior_page_id, right_page_id, children)?;
-                self.remove_child_from_parent(parent_page_id, right_page_id)?;
-                self.reclaim_page_overflow(right_page_id)?;
-                self.page_cache.dealloc_page(self.txn_id, right_page_id)?;
-                return Ok(true);
-            }
-            if let Some(split_index) = Self::choose_interior_fitting_split(children) {
-                self.redistribute_interior_pair(
-                    interior_page_id,
-                    right_page_id,
-                    children,
-                    split_index,
-                )?;
-                return Ok(false);
-            }
-        }
-
-        Ok(false)
-    }
-
-    /// Runs post-delete rebalancing from the modified leaf toward the root.
-    pub(super) fn rebalance_after_leaf_delete(
-        &self,
-        leaf_page_id: PageId,
-        tree_path: &[PathFrame],
+        path: &[PathFrame],
+        split: PendingSplit,
     ) -> StorageResult<()> {
-        if tree_path.is_empty() {
-            return Ok(());
-        }
-        if !self.leaf_page_underoccupied(leaf_page_id)? {
-            return Ok(());
-        }
+        self.repair_path(split.left_page_id, path, Change::Split { pages: split, maximum: None })
+    }
 
-        let mut depth = tree_path.len() - 1;
-        let parent_page_id = tree_path[depth].page_id;
-        if !self.rebalance_leaf_page(leaf_page_id, parent_page_id)? {
-            return Ok(());
+    pub(super) fn repair_deleted_leaf(
+        &self,
+        leaf: PageId,
+        path: &[PathFrame],
+        removed_maximum: bool,
+        empty: bool,
+        rebalance: bool,
+    ) -> StorageResult<()> {
+        let change = if empty {
+            Change::Empty
+        } else {
+            let maximum = if removed_maximum { self.read_leaf_max_key(leaf)? } else { None };
+            Change::Present { maximum, rebalance }
+        };
+        self.repair_path(leaf, path, change)
+    }
+
+    /// The saved path still names each parent even after we replace one or two
+    /// of its children. The next iteration consumes the change to that parent.
+    fn repair_path(
+        &self,
+        mut child: PageId,
+        path: &[PathFrame],
+        mut change: Change,
+    ) -> StorageResult<()> {
+        let mut kind = PageKind::RawLeaf;
+        for frame in path.iter().rev() {
+            let parent = frame.page_id;
+            let rebalance = match &change {
+                Change::Present { maximum, rebalance } => {
+                    let rebalance = *rebalance && self.underoccupied(child, kind)?;
+                    if !rebalance {
+                        if maximum.is_none() {
+                            return Ok(());
+                        }
+                        if frame.child_ref == ChildSlotRef::Rightmost {
+                            let pin = self.page_cache.fetch_page(parent)?;
+                            if pin.read()?.open::<Interior>()?.rightmost_child() != child {
+                                return Err(cell_corruption(
+                                    parent,
+                                    CorruptionKind::InvalidPageGraph,
+                                ));
+                            }
+                            child = parent;
+                            kind = PageKind::RawInterior;
+                            continue;
+                        }
+                    }
+                    rebalance
+                }
+                _ => false,
+            };
+            let (mut children, previous, next) = self.read_children_with_links(parent)?;
+            let child_index = match frame.child_ref {
+                ChildSlotRef::Slot(slot) => usize::from(slot),
+                ChildSlotRef::Rightmost => children.len() - 1,
+            };
+            if children.get(child_index).is_none_or(|entry| entry.page_id != child) {
+                return Err(cell_corruption(parent, CorruptionKind::InvalidPageGraph));
+            }
+
+            let rightmost = child_index + 1 == children.len();
+            let mut overflow = OverflowMoves::default();
+            overflow.capture(&children);
+            let mut parent_maximum = None;
+            let mut retired = None;
+            #[cfg(feature = "simulation")]
+            let incoming_split = matches!(change, Change::Split { .. });
+            let rewrite = match change {
+                Change::Split { pages, maximum } => {
+                    let right_maximum = if rightmost {
+                        parent_maximum = maximum;
+                        None
+                    } else {
+                        maximum.map(Separator::New).or_else(|| children[child_index].max_key.take())
+                    };
+                    children.splice(
+                        child_index..=child_index,
+                        [
+                            ChildEntry { page_id: child, max_key: Some(pages.separator) },
+                            ChildEntry { page_id: pages.right_page_id, max_key: right_maximum },
+                        ],
+                    );
+                    true
+                }
+                Change::Empty => {
+                    self.unlink_page(child, kind)?;
+                    children.remove(child_index);
+                    if rightmost {
+                        parent_maximum = children
+                            .last_mut()
+                            .and_then(|entry| entry.max_key.take())
+                            .map(|separator| separator.key(&self.page_cache, parent))
+                            .transpose()?;
+                    }
+                    retired = Some(child);
+                    true
+                }
+                Change::Present { maximum, .. } => {
+                    let mut rewrite = false;
+                    if rightmost {
+                        parent_maximum = maximum;
+                    } else if let Some(maximum) = maximum {
+                        children[child_index].max_key = Some(Separator::New(maximum));
+                        rewrite = true;
+                    }
+                    if rebalance
+                        && let Some(removed) =
+                            self.balance_pair(&mut children, child_index, kind, &mut overflow)?
+                    {
+                        retired = removed;
+                        rewrite = true;
+                    }
+                    rewrite
+                }
+            };
+            change = if children.is_empty() {
+                if parent == self.root_page_id() {
+                    let image = self.build_leaf_page(&[], None, None)?;
+                    self.page_cache.fetch_page(parent)?.replace_body(self.txn_id, &image)?;
+                    Change::Present { maximum: None, rebalance: false }
+                } else {
+                    Change::Empty
+                }
+            } else if rewrite && !Self::interior_children_fit(&children) {
+                #[cfg(feature = "simulation")]
+                if !incoming_split {
+                    self.page_cache.note_separator_growth();
+                }
+                Change::Split {
+                    pages: self.split_existing_interior_page(parent, &children, &mut overflow)?,
+                    maximum: parent_maximum,
+                }
+            } else {
+                overflow.keep_page(&children);
+                if rewrite {
+                    self.rewrite_interior_page(parent, &children, previous, next)?;
+                }
+                Change::Present { maximum: parent_maximum, rebalance: retired.is_some() }
+            };
+
+            super::reclaim::reclaim_chains(
+                &self.page_cache,
+                self.txn_id,
+                overflow.before.difference(&overflow.kept).copied().collect(),
+            )?;
+            if let Some(retired) = retired {
+                self.page_cache.dealloc_page(self.txn_id, retired)?;
+            }
+            if matches!(change, Change::Present { maximum: None, rebalance: false }) {
+                return Ok(());
+            }
+            child = parent;
+            kind = PageKind::RawInterior;
         }
-
-        loop {
-            let page_id = tree_path[depth].page_id;
-            if page_id == self.root_page_id() {
-                self.shrink_root_if_empty()?;
-                return Ok(());
-            }
-            if !self.interior_page_underoccupied(page_id)? {
-                return Ok(());
-            }
-            if depth == 0 {
-                return Ok(());
-            }
-
-            let parent_page_id = tree_path[depth - 1].page_id;
-            if !self.rebalance_interior_page(page_id, parent_page_id)? {
-                return Ok(());
-            }
-            depth -= 1;
+        match change {
+            Change::Split { pages, .. } => self.install_new_root(&pages),
+            _ => self.shrink_root(),
         }
     }
+
+    fn balance_pair(
+        &self,
+        children: &mut Vec<ChildEntry>,
+        child: usize,
+        kind: PageKind,
+        overflow: &mut OverflowMoves,
+    ) -> StorageResult<Option<Option<PageId>>> {
+        let left = child.checked_sub(1);
+        let right = (child + 1 < children.len()).then_some(child);
+        let (index, balance, separator) = match kind {
+            PageKind::RawLeaf => {
+                let mut left_snapshots = ([0; PAGE_SIZE], [0; PAGE_SIZE]);
+                let mut right_snapshots = ([0; PAGE_SIZE], [0; PAGE_SIZE]);
+                let load =
+                    |index: usize, first, second| -> StorageResult<Pair<LeafSplitCell<'_>>> {
+                        let items = self.snapshot_leaf_pair_cells(
+                            children[index].page_id,
+                            first,
+                            children[index + 1].page_id,
+                            second,
+                        )?;
+                        Ok(Pair { left: index, items })
+                    };
+                let left = left
+                    .map(|i| load(i, &mut left_snapshots.0, &mut left_snapshots.1))
+                    .transpose()?;
+                let right = right
+                    .map(|i| load(i, &mut right_snapshots.0, &mut right_snapshots.1))
+                    .transpose()?;
+                let Some((pair, balance)) = choose_pair(
+                    left,
+                    right,
+                    Self::choose_leaf_rebalance_split,
+                    Self::leaf_cells_fit,
+                    Self::choose_leaf_fitting_split,
+                ) else {
+                    return Ok(None);
+                };
+                let separator = self.write_sibling_pair(
+                    children,
+                    &pair,
+                    balance,
+                    kind,
+                    |this, page, cells, prev, next| {
+                        let image = this.build_leaf_page(cells, prev, next)?;
+                        this.page_cache.fetch_page(page)?.replace_body(this.txn_id, &image)
+                    },
+                    |this, page, cell| cell.key(&this.page_cache, page).map(Separator::New),
+                )?;
+                (separator.0, balance, separator.1)
+            }
+            PageKind::RawInterior => {
+                let load = |index: usize| -> StorageResult<Pair<ChildEntry>> {
+                    let mut items = self.read_children(children[index].page_id)?;
+                    let boundary = items.last_mut().ok_or_else(|| {
+                        Self::missing_child_max_key_error(children[index].page_id)
+                    })?;
+                    boundary.max_key.clone_from(&children[index].max_key);
+                    items.extend(self.read_children(children[index + 1].page_id)?);
+                    Ok(Pair { left: index, items })
+                };
+                let Some((pair, balance)) = choose_pair(
+                    left.map(load).transpose()?,
+                    right.map(load).transpose()?,
+                    Self::choose_interior_rebalance_split,
+                    Self::interior_children_fit,
+                    Self::choose_interior_fitting_split,
+                ) else {
+                    return Ok(None);
+                };
+                overflow.capture(&pair.items);
+                match balance {
+                    Balance::Merge => overflow.keep_page(&pair.items),
+                    Balance::Redistribute(split) => {
+                        overflow.keep_page(&pair.items[..split]);
+                        overflow.keep_page(&pair.items[split..]);
+                    }
+                }
+                let separator = self.write_sibling_pair(
+                    children,
+                    &pair,
+                    balance,
+                    kind,
+                    Self::rewrite_interior_page,
+                    |_this, page, child| {
+                        child.max_key.clone().ok_or_else(|| Self::missing_child_max_key_error(page))
+                    },
+                )?;
+                (separator.0, balance, separator.1)
+            }
+        };
+        match balance {
+            Balance::Merge => {
+                let right = children.remove(index + 1);
+                children[index].max_key = right.max_key;
+                Ok(Some(Some(right.page_id)))
+            }
+            Balance::Redistribute(_) => {
+                children[index].max_key = separator;
+                Ok(Some(None))
+            }
+        }
+    }
+
+    fn write_sibling_pair<T>(
+        &self,
+        parent: &[ChildEntry],
+        pair: &Pair<T>,
+        balance: Balance,
+        kind: PageKind,
+        write: impl Fn(&Self, PageId, &[T], Option<PageId>, Option<PageId>) -> StorageResult<()>,
+        maximum: impl FnOnce(&Self, PageId, &T) -> StorageResult<Separator>,
+    ) -> StorageResult<(usize, Option<Separator>)> {
+        let left = parent[pair.left].page_id;
+        let right = parent[pair.left + 1].page_id;
+        let (prev, left_next) = self.links(left, kind)?;
+        let (right_prev, next) = self.links(right, kind)?;
+        if left_next != Some(right) || right_prev != Some(left) {
+            return Err(cell_corruption(left, CorruptionKind::InvalidPageGraph));
+        }
+
+        let separator = match balance {
+            Balance::Merge => {
+                write(self, left, &pair.items, prev, next)?;
+                if let Some(next) = next {
+                    self.set_previous(next, kind, Some(left))?;
+                }
+                None
+            }
+            Balance::Redistribute(split) => {
+                let (left_items, right_items) = pair.items.split_at(split);
+                let last =
+                    left_items.last().ok_or_else(|| Self::missing_child_max_key_error(left))?;
+                let separator = maximum(self, left, last)?;
+                write(self, left, left_items, prev, Some(right))?;
+                write(self, right, right_items, Some(left), next)?;
+                Some(separator)
+            }
+        };
+        Ok((pair.left, separator))
+    }
+
+    pub(super) fn leaf_page_underoccupied(&self, leaf: PageId) -> StorageResult<bool> {
+        self.underoccupied(leaf, PageKind::RawLeaf)
+    }
+
+    fn underoccupied(&self, page: PageId, kind: PageKind) -> StorageResult<bool> {
+        let pin = self.page_cache.fetch_page(page)?;
+        let guard = pin.read()?;
+        Ok(match kind {
+            PageKind::RawLeaf => guard.open::<Leaf>()?.is_underoccupied()?,
+            PageKind::RawInterior => guard.open::<Interior>()?.is_underoccupied()?,
+        })
+    }
+
+    fn links(&self, id: PageId, kind: PageKind) -> StorageResult<(Option<PageId>, Option<PageId>)> {
+        let pin = self.page_cache.fetch_page(id)?;
+        let guard = pin.read()?;
+        expect_page_kind(guard.page(), id, kind, "B+-tree sibling")?;
+        Ok((
+            page::format::read_optional_u64(guard.page(), page::format::PREV_PAGE_ID_OFFSET),
+            page::format::read_optional_u64(guard.page(), page::format::NEXT_PAGE_ID_OFFSET),
+        ))
+    }
+
+    pub(super) fn set_previous(
+        &self,
+        page: PageId,
+        kind: PageKind,
+        previous: Option<PageId>,
+    ) -> StorageResult<()> {
+        self.set_link(page, kind, page::format::PREV_PAGE_ID_OFFSET, previous)
+    }
+
+    fn set_link(
+        &self,
+        id: PageId,
+        kind: PageKind,
+        offset: usize,
+        target: Option<PageId>,
+    ) -> StorageResult<()> {
+        self.page_cache.fetch_page(id)?.edit_body(self.txn_id, |bytes| {
+            expect_page_kind(bytes, id, kind, "B+-tree sibling")?;
+            page::format::write_optional_u64(bytes, offset, target);
+            Ok(())
+        })
+    }
+
+    fn unlink_page(&self, id: PageId, kind: PageKind) -> StorageResult<()> {
+        let (previous, next) = self.links(id, kind)?;
+        if let Some(previous) = previous {
+            self.set_link(previous, kind, page::format::NEXT_PAGE_ID_OFFSET, next)?;
+        }
+        if let Some(next) = next {
+            self.set_previous(next, kind, previous)?;
+        }
+        Ok(())
+    }
+
+    fn shrink_root(&self) -> StorageResult<()> {
+        let root = self.root_page_id();
+        loop {
+            let pin = self.page_cache.fetch_page(root)?;
+            let child = {
+                let page = pin.read()?;
+                if read_page_kind(page.page(), root)? == PageKind::RawLeaf {
+                    return Ok(());
+                }
+                let interior = page.open::<Interior>()?;
+                if interior.slot_count() != 0 {
+                    return Ok(());
+                }
+                interior.rightmost_child()
+            };
+            let mut image = *self.page_cache.fetch_page(child)?.read()?.page();
+            page::format::write_optional_u64(&mut image, page::format::PREV_PAGE_ID_OFFSET, None);
+            page::format::write_optional_u64(&mut image, page::format::NEXT_PAGE_ID_OFFSET, None);
+            pin.replace_body(self.txn_id, &image)?;
+            self.page_cache.dealloc_page(self.txn_id, child)?;
+        }
+    }
+}
+
+fn choose_pair<T>(
+    left: Option<Pair<T>>,
+    right: Option<Pair<T>>,
+    occupy: impl Fn(&[T]) -> Option<usize>,
+    fits: impl Fn(&[T]) -> bool,
+    divide: impl Fn(&[T]) -> Option<usize>,
+) -> Option<(Pair<T>, Balance)> {
+    let occupied = |pair: &Pair<T>| occupy(&pair.items);
+    let fallback = |pair: &Pair<T>| {
+        if fits(&pair.items) {
+            Some(Balance::Merge)
+        } else {
+            divide(&pair.items).map(Balance::Redistribute)
+        }
+    };
+    if let Some(index) = left.as_ref().and_then(occupied) {
+        return left.map(|pair| (pair, Balance::Redistribute(index)));
+    }
+    if let Some(index) = right.as_ref().and_then(occupied) {
+        return right.map(|pair| (pair, Balance::Redistribute(index)));
+    }
+    [left, right]
+        .into_iter()
+        .flatten()
+        .find_map(|pair| fallback(&pair).map(|balance| (pair, balance)))
 }

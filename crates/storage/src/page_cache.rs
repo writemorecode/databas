@@ -146,6 +146,10 @@ struct PageCacheInner {
     meta: Mutex<CacheMeta>,
     frames: Vec<RwLock<FrameData>>,
     rollback_epoch: AtomicU64,
+    #[cfg(feature = "simulation")]
+    separator_growth: AtomicU64,
+    #[cfg(feature = "simulation")]
+    fetches: AtomicU64,
 }
 
 impl PageCacheInner {
@@ -203,8 +207,25 @@ impl PageCache {
                 }),
                 frames,
                 rollback_epoch: AtomicU64::new(0),
+                #[cfg(feature = "simulation")]
+                separator_growth: AtomicU64::new(0),
+                #[cfg(feature = "simulation")]
+                fetches: AtomicU64::new(0),
             }),
         })
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn note_separator_growth(&self) {
+        self.inner.separator_growth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "simulation")]
+    pub(crate) fn simulation_page_visits(&self) -> (u64, u64) {
+        (
+            self.inner.fetches.load(Ordering::Relaxed),
+            self.inner.separator_growth.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn rollback_epoch(&self) -> u64 {
@@ -258,6 +279,8 @@ impl PageCache {
     }
 
     fn fetch_page_impl(&self, page_id: PageId, restoring: bool) -> PageCacheResult<PinGuard> {
+        #[cfg(feature = "simulation")]
+        self.inner.fetches.fetch_add(1, Ordering::Relaxed);
         let mut meta = self.inner.lock_meta()?;
         if !restoring && !self.inner.runtime.page_is_live(page_id).map_err(runtime_error)? {
             return Err(runtime_error(

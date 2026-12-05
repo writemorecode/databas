@@ -89,18 +89,6 @@ impl<A> Page<A, Interior>
 where
     A: PageAccessMut,
 {
-    /// Updates the page id stored in the rightmost-child header field.
-    pub(crate) fn set_rightmost_child(&mut self, page_id: PageId) {
-        format::write_u64(self.bytes_mut(), RIGHTMOST_CHILD_OFFSET, page_id);
-    }
-
-    pub(crate) fn set_left_child(&mut self, slot: SlotId, child: PageId) -> PageResult<()> {
-        let offset = usize::from(self.slot_offset(slot)?);
-        InteriorCell::decode(self.bytes(), slot, offset)?;
-        format::write_u64(self.bytes_mut(), offset + LEFT_CHILD_OFFSET, child);
-        Ok(())
-    }
-
     /// Inserts an interior cell whose separator key may continue in an overflow chain.
     pub(crate) fn insert_payload_at(
         &mut self,

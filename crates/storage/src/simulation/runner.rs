@@ -64,6 +64,7 @@ impl Simulation {
         super::restart::sweep_unpublished_wal()?;
         super::restart::sweep_retained_structure()?;
         super::restart::sweep_split_prefixes()?;
+        super::restart::check_deep_tree_repair()?;
         let mut rng = Rng::new(seed);
         let fs = MemoryFs::default();
         let storage = open(&fs, OpenMode::CreateNew)?;
