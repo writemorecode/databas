@@ -44,6 +44,7 @@ mod types;
 
 use databas_storage as storage;
 
+pub use catalog::ForeignKeyDefinition;
 pub use cursor::{Row, RowLocator};
 pub use database::{Database, StatementTransactionMode};
 pub use decimal::{Decimal, DecimalError, MAX_DECIMAL_PRECISION};

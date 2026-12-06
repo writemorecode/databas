@@ -165,6 +165,30 @@ client that understands them. Older clients can still query results containing
 only the original value types. The existing integer primary-key rules are
 unchanged.
 
+### Foreign keys
+
+Use a table-level declaration such as `FOREIGN KEY (customer_id) REFERENCES
+customers (id)` inside `CREATE TABLE`. A non-NULL child key must reference a
+parent visible in the same transaction. A NULL in any component exempts the
+row; omitting a `NULLABLE` column on insert stores NULL. Checks are immediate
+and row ordered: self-references and references to
+rows already inserted by the transaction work, but forward references within
+one multi-row insert do not. Failed statements roll back their row and index
+changes. A referenced parent key cannot be removed, and a parent table cannot
+be dropped while another table declares a reference to it. There are no
+cascades or deferred constraints.
+
+The parser and catalog represent ordered column lists. This version accepts
+references to the declared single-column `INT` primary key; composite parent
+keys need composite primary key support, and current secondary indexes do not
+enforce uniqueness. Foreign-key probes use table scans in this version.
+
+Foreign-key metadata adds a read-only `sys_foreign_keys` catalog on first use,
+without changing the storage format. Existing files need no migration unless a
+user table already uses that name; it must be moved or removed before creating
+foreign keys. Do not write to a file with foreign keys using an older engine:
+it does not enforce them. `FOREIGN` and `REFERENCES` are SQL keywords.
+
 ### Query execution tests
 
 Use the query fixtures for SQL execution coverage. Run them with

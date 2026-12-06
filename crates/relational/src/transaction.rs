@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
+use crate::catalog::Catalog;
 use crate::error::{InternalError, InvariantViolation};
 use crate::storage::{Savepoint, Transaction, TransactionStatus, error::StorageResult};
 use crate::{
@@ -48,7 +49,9 @@ impl<'db> ActiveTransaction<'db> {
     /// restoration requires full rollback.
     ///
     /// Declare the tables and modes an ordinary statement will access. Duplicate
-    /// requests use the strongest mode, and locks are acquired in table ID order.
+    /// requests use the strongest mode. Foreign keys add shared locks on each
+    /// declared write table's parents and children, without authorizing callers
+    /// to access those tables directly. Locks are acquired in table ID order.
     /// DDL requires the transaction to be alone and grants access to all tables
     /// (system catalogs remain read-only). Its admission failure leaves active
     /// work intact; table-lock acquisition failure aborts the transaction.
@@ -81,7 +84,28 @@ impl<'db> ActiveTransaction<'db> {
         for &(table, mode) in tables {
             access.entry(table).and_modify(|held| *held = (*held).max(mode)).or_insert(mode);
         }
-        for (&table, &mode) in &access {
+        // Registering this transaction excludes concurrent DDL, so the
+        // relationships cannot change between discovery and lock admission.
+        let mut requests = access.clone();
+        let foreign_keys = if !ddl && access.values().any(|mode| *mode == LockMode::Exclusive) {
+            let mut keys = Catalog::in_transaction(&self.physical).foreign_keys()?;
+            keys.retain(|key| {
+                let (child, parent) = (key.child.into(), key.parent.into());
+                let write_child = access.get(&child) == Some(&LockMode::Exclusive);
+                let write_parent = access.get(&parent) == Some(&LockMode::Exclusive);
+                if write_child {
+                    requests.entry(parent).or_insert(LockMode::Shared);
+                }
+                if write_parent {
+                    requests.entry(child).or_insert(LockMode::Shared);
+                }
+                write_child || write_parent
+            });
+            keys
+        } else {
+            Vec::new()
+        };
+        for (table, mode) in requests {
             if let Err(error) = self.database.locks.acquire(self.physical.id(), table, mode) {
                 self.rollback()?;
                 return Err(RelationalError::from(error).into());
@@ -89,7 +113,7 @@ impl<'db> ActiveTransaction<'db> {
         }
         let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
         let result = {
-            let mut statement = Statement::new(&self.physical, ddl, access);
+            let mut statement = Statement::new(&self.physical, ddl, access, foreign_keys);
             catch_unwind(AssertUnwindSafe(|| work(&mut statement)))
         };
         match result {

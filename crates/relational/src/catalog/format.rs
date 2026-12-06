@@ -183,6 +183,10 @@ pub enum CatalogError {
     InvalidDataType { actual: i32 },
     /// A `sys_columns.object_kind` tag is not recognized.
     UnknownObjectKind { actual: i32 },
+    /// A foreign key column pair does not match the catalog format.
+    InvalidForeignKeyColumn,
+    /// The reserved foreign key catalog ID has an unexpected table entry.
+    InvalidForeignKeyCatalog,
 }
 
 impl fmt::Display for CatalogError {
@@ -198,6 +202,8 @@ impl fmt::Display for CatalogError {
             Self::UnknownObjectKind { actual } => {
                 write!(f, "invalid catalog object kind {actual}")
             }
+            Self::InvalidForeignKeyColumn => write!(f, "invalid foreign key column pair"),
+            Self::InvalidForeignKeyCatalog => write!(f, "invalid foreign key catalog entry"),
         }
     }
 }

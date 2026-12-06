@@ -9,8 +9,8 @@ use crate::plan::{
     Access, Assignment, Join, JoinAccess, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
 };
 use crate::relational::{
-    ColumnSchema, DataType, Database, InvalidArgumentError, RelationalError, TableSchema,
-    TupleSchema, Value,
+    ColumnSchema, DataType, Database, ForeignKeyDefinition, InvalidArgumentError, RelationalError,
+    TableSchema, TupleSchema, Value,
 };
 use crate::sql_parser::NumberKind;
 use crate::sql_parser::parser::expr::{ColumnReference, Expression, Literal};
@@ -45,6 +45,20 @@ pub fn compile(
                 .primary_key
                 .as_ref()
                 .map(|key| key.0.iter().map(|&name| name.to_owned()).collect()),
+            foreign_keys: query
+                .foreign_keys
+                .iter()
+                .map(|key| ForeignKeyDefinition {
+                    columns: key.columns.0.iter().map(|&name| name.to_owned()).collect(),
+                    parent_table: key.parent_table.to_owned(),
+                    parent_columns: key
+                        .parent_columns
+                        .0
+                        .iter()
+                        .map(|&name| name.to_owned())
+                        .collect(),
+                })
+                .collect(),
             schema: TupleSchema {
                 columns: query
                     .columns

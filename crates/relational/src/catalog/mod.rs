@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 
+mod foreign_keys;
 mod format;
 
+pub use foreign_keys::{ForeignKey, ForeignKeyDefinition};
 use format::{
     CatalogError, CatalogObjectKind, ColumnCatalogRow, IndexCatalogRow, SYS_COLUMNS_ROOT_PAGE_ID,
     SYS_INDEXES_ROOT_PAGE_ID, SYS_TABLES_ROOT_PAGE_ID, system_table_schemas,
 };
-pub use format::{SYS_TABLES_TABLE_ID, TableCatalogRow, is_system_table};
+pub use format::{SYS_TABLES_TABLE_ID, TableCatalogRow};
 
 use crate::cursor::{decode_table_key, encode_table_key};
 use crate::keys::TABLE_METADATA_KEY;
@@ -40,6 +42,10 @@ pub struct TableMeta {
 pub struct IndexMeta {
     pub schema: IndexSchema,
     pub root: TreeId,
+}
+
+pub fn is_system_table(table_id: CatalogId) -> bool {
+    table_id == foreign_keys::TABLE_ID || format::is_system_table(table_id)
 }
 
 impl<'db> Catalog<'db> {
@@ -156,7 +162,37 @@ impl<'db> Catalog<'db> {
     }
 
     pub fn table(&self, name: &str) -> RelationalResult<TableMeta> {
-        let table = find_table(self.tables()?, name)?;
+        self.resolve_table(find_table(self.tables()?, name)?)
+    }
+
+    pub fn table_by_id(&self, id: CatalogId) -> RelationalResult<TableMeta> {
+        let table = self.table_entry_by_id(id)?.ok_or_else(|| {
+            invalid_row(
+                foreign_keys::TABLE_NAME,
+                std::io::Error::other(format!("missing table ID {id}")),
+            )
+        })?;
+        self.resolve_table(table)
+    }
+
+    fn table_entry_by_id(&self, id: CatalogId) -> RelationalResult<Option<TableCatalogRow>> {
+        let Some(record) =
+            self.read_tree(SYS_TABLES_ROOT_PAGE_ID.try_into()?)?.get(&encode_table_key(id))?
+        else {
+            return Ok(None);
+        };
+        let values = decode_refs(record.value()).map_err(|e| invalid_row("sys_tables", e))?;
+        let table = TableCatalogRow::decode(&values).map_err(|e| invalid_row("sys_tables", e))?;
+        if table.table_id != id {
+            return Err(invalid_row(
+                "sys_tables",
+                std::io::Error::other("table ID does not match key"),
+            ));
+        }
+        Ok(Some(table))
+    }
+
+    fn resolve_table(&self, table: TableCatalogRow) -> RelationalResult<TableMeta> {
         let mut columns: Vec<_> = self
             .columns()?
             .into_iter()
@@ -241,7 +277,13 @@ impl<'db> Catalog<'db> {
         name: &str,
         mut row: TupleSchema,
         key_columns: Option<&[&str]>,
+        foreign_keys: &[ForeignKeyDefinition],
     ) -> RelationalResult<TableSchema> {
+        if name == foreign_keys::TABLE_NAME {
+            return Err(RelationalError::InvalidArgument(
+                InvalidArgumentError::ReservedTableName { name: name.into() },
+            ));
+        }
         if row.columns.is_empty() {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::EmptyTableColumns));
         }
@@ -296,23 +338,51 @@ impl<'db> Catalog<'db> {
             }));
         }
         let table_id = next_object_id(&tables, &self.indexes()?)?;
+        let schema = TableSchema { table_id, name: name.into(), row, primary_key };
+        if !foreign_keys.is_empty() {
+            let keys = foreign_keys
+                .iter()
+                .map(|key| self.resolve_foreign_key(&schema, key))
+                .collect::<RelationalResult<Vec<_>>>()?;
+            let root = match self.foreign_key_root()? {
+                Some(root) => root,
+                None if tables.iter().any(|row| row.name == foreign_keys::TABLE_NAME) => {
+                    return Err(RelationalError::InvalidArgument(
+                        InvalidArgumentError::ReservedTableName {
+                            name: foreign_keys::TABLE_NAME.into(),
+                        },
+                    ));
+                }
+                None => self.create_foreign_key_catalog()?.root,
+            };
+            self.insert_foreign_keys(root, keys)?;
+        }
+        Ok(self.insert_table(schema)?.schema)
+    }
+
+    fn insert_table(&self, schema: TableSchema) -> RelationalResult<TableMeta> {
+        let table_id = schema.table_id;
         let columns = self
             .new_columns()?
-            .zip(row.columns.iter().enumerate())
+            .zip(schema.row.columns.iter().enumerate())
             .map(|(column_id, (ordinal, column))| {
                 column_row(column_id, CatalogObjectKind::Table, table_id, ordinal, column, None)
             })
             .collect::<RelationalResult<Vec<_>>>()?;
         let transaction = self.transaction()?;
         let root = transaction.create_tree()?;
-        if primary_key.is_empty() {
+        if schema.primary_key.is_empty() {
             transaction.insert(root, TABLE_METADATA_KEY, &0_u64.to_be_bytes())?;
         }
         let entry = TableCatalogRow {
             table_id,
-            name: name.into(),
+            name: schema.name.clone(),
             root_page_id: root.into(),
-            primary_key_order: if primary_key.len() > 1 { primary_key.clone() } else { Vec::new() },
+            primary_key_order: if schema.primary_key.len() > 1 {
+                schema.primary_key.clone()
+            } else {
+                Vec::new()
+            },
         };
         transaction.insert(
             SYS_TABLES_ROOT_PAGE_ID.try_into()?,
@@ -320,7 +390,7 @@ impl<'db> Catalog<'db> {
             &entry.to_bytes()?,
         )?;
         self.insert_columns(columns)?;
-        Ok(TableSchema { table_id, name: name.into(), row, primary_key })
+        Ok(TableMeta { schema, root })
     }
 
     pub fn create_index(
@@ -414,6 +484,18 @@ impl<'db> Catalog<'db> {
                 name: name.into(),
             }));
         }
+        if let Some(key) = self
+            .foreign_keys()?
+            .into_iter()
+            .find(|key| key.parent == table.table_id && key.child != table.table_id)
+        {
+            let child = self.table_by_id(key.child)?.schema.name;
+            return Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced {
+                child,
+                parent: name.into(),
+            }));
+        }
+        self.delete_foreign_keys(table.table_id)?;
         let indexes: Vec<_> =
             self.indexes()?.into_iter().filter(|row| row.table_id == table.table_id).collect();
         let index_ids: std::collections::HashSet<_> =

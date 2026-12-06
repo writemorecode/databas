@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::rc::Rc;
 
-use crate::catalog::{Catalog, IndexMeta, TableMeta, is_system_table};
+use crate::catalog::{Catalog, ForeignKey, IndexMeta, TableMeta, is_system_table};
 use crate::cursor::{encode_table_key, storage_direction};
 use crate::keys::{KeyRange, declared_key, is_row_key};
 use crate::records::{
@@ -15,11 +15,13 @@ use crate::records::{
 };
 use crate::storage::{KeyBounds, Transaction};
 use crate::{
-    CorruptionComponent, CorruptionError, CorruptionKind, IndexSchema, IndexTupleRange,
-    IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError, RelationalResult,
-    Row, RowLocator, ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema,
-    TupleSchema, Value,
+    CorruptionComponent, CorruptionError, CorruptionKind, ForeignKeyDefinition, IndexSchema,
+    IndexTupleRange, IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError,
+    RelationalResult, Row, RowLocator, ScanDirection, TableId, TableKey, TableKeyBound,
+    TableKeyRange, TableSchema, TupleSchema, Value,
 };
+
+mod foreign_keys;
 
 struct ResolvedTable {
     table: TableMeta,
@@ -34,6 +36,7 @@ pub struct Statement<'db> {
     catalog: Catalog<'db>,
     ddl: bool,
     access: BTreeMap<TableId, LockMode>,
+    foreign_keys: OnceCell<Vec<ForeignKey>>,
     tables: RefCell<HashMap<TableId, Rc<ResolvedTable>>>,
 }
 
@@ -42,11 +45,13 @@ impl<'db> Statement<'db> {
         transaction: &'db Transaction,
         ddl: bool,
         access: BTreeMap<TableId, LockMode>,
+        foreign_keys: Vec<ForeignKey>,
     ) -> Self {
         Self {
             catalog: Catalog::in_transaction(transaction),
             ddl,
             access,
+            foreign_keys: if ddl { OnceCell::new() } else { OnceCell::from(foreign_keys) },
             tables: RefCell::default(),
         }
     }
@@ -73,8 +78,17 @@ impl<'db> Statement<'db> {
     /// Creates a table, taking any flagged primary-key columns in row order.
     /// With no declared key, the engine allocates a hidden row ID per insert.
     pub fn create_table(&mut self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
-        self.require_ddl()?;
-        self.catalog.create_table(name, row, None)
+        self.create_table_with_keys(name, row, None, &[])
+    }
+
+    /// Creates a table with immediate foreign keys and no explicit key order.
+    pub fn create_table_with_foreign_keys(
+        &mut self,
+        name: &str,
+        row: TupleSchema,
+        foreign_keys: &[ForeignKeyDefinition],
+    ) -> RelationalResult<TableSchema> {
+        self.create_table_with_keys(name, row, None, foreign_keys)
     }
 
     /// Creates a table with an explicit, ordered primary key. The row schema
@@ -85,8 +99,21 @@ impl<'db> Statement<'db> {
         row: TupleSchema,
         key_columns: &[&str],
     ) -> RelationalResult<TableSchema> {
+        self.create_table_with_keys(name, row, Some(key_columns), &[])
+    }
+
+    /// Creates a table with an optional explicit primary key order and immediate
+    /// foreign keys. With no explicit order, takes flagged columns in row order.
+    /// References are resolved under the DDL gate, including self-references.
+    pub fn create_table_with_keys(
+        &mut self,
+        name: &str,
+        row: TupleSchema,
+        key_columns: Option<&[&str]>,
+        foreign_keys: &[ForeignKeyDefinition],
+    ) -> RelationalResult<TableSchema> {
         self.require_ddl()?;
-        self.catalog.create_table(name, row, Some(key_columns))
+        self.catalog.create_table(name, row, key_columns, foreign_keys)
     }
 
     /// Creates a non-unique secondary index and backfills existing rows.
@@ -282,13 +309,12 @@ impl<'db> Statement<'db> {
         let table = self.authorize(table, LockMode::Exclusive)?;
         let schema = &table.table.schema;
         let values = prepare_row(schema, values)?;
-        let indexes = self.indexes(&table)?;
         let key = if schema.primary_key.is_empty() {
             allocate_row_id(self.catalog, &table.table)?.to_vec()
         } else {
             declared_key(schema, &values)?
         };
-        change_row(self.catalog, &table.table, indexes, &key, RowChange::Insert(&values))
+        self.change_row(&table, &key, RowChange::Insert(&values))
     }
 
     /// Replaces a row in a table with a single INT primary key.
@@ -338,20 +364,24 @@ impl<'db> Statement<'db> {
                 column: schema.row.columns[slot].name.clone(),
             }));
         }
-        change_row(
-            self.catalog,
-            &table.table,
-            self.indexes(&table)?,
-            key,
-            RowChange::Update(&values),
-        )
+        self.change_row(&table, key, RowChange::Update(&values))
     }
 
     /// Deletes a row found by a scan.
     pub fn delete_row(&self, table: &TableSchema, locator: &RowLocator) -> RelationalResult<()> {
         let table = self.authorize(table, LockMode::Exclusive)?;
         let key = locator_key(&table.table.schema, locator)?;
-        change_row(self.catalog, &table.table, self.indexes(&table)?, key, RowChange::Delete)
+        self.change_row(&table, key, RowChange::Delete)
+    }
+
+    fn change_row(
+        &self,
+        table: &ResolvedTable,
+        key: &[u8],
+        change: RowChange<'_>,
+    ) -> RelationalResult<()> {
+        self.check_foreign_keys(&table.table, key, change)?;
+        change_row(self.catalog, &table.table, self.indexes(table)?, key, change)
     }
 
     fn require_ddl(&mut self) -> RelationalResult<()> {
@@ -360,6 +390,7 @@ impl<'db> Statement<'db> {
         }
         // DDL can replace a catalog object, including one whose ID was reused.
         self.tables.get_mut().clear();
+        self.foreign_keys.take();
         Ok(())
     }
 

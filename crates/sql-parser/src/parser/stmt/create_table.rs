@@ -1,12 +1,14 @@
 use std::fmt::Display;
 
+use super::lists::IdentifierList;
+
 use crate::{
     error::{SQLError, SQLErrorKind},
     lexer::{
         token::Token,
         token_kind::{Keyword, NumberKind, TokenKind},
     },
-    parser::{Parser, stmt::lists::IdentifierList},
+    parser::Parser,
 };
 
 #[derive(Debug, PartialEq)]
@@ -68,11 +70,29 @@ impl Display for Column<'_> {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct ForeignKey<'a> {
+    pub columns: IdentifierList<'a>,
+    pub parent_table: &'a str,
+    pub parent_columns: IdentifierList<'a>,
+}
+
+impl Display for ForeignKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "FOREIGN KEY ({}) REFERENCES {} ({})",
+            self.columns, self.parent_table, self.parent_columns
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub struct CreateTableQuery<'a> {
     pub table_name: &'a str,
     pub columns: Vec<Column<'a>>,
     /// A table-level declaration, in key order. Inline keys stay on columns.
     pub primary_key: Option<IdentifierList<'a>>,
+    pub foreign_keys: Vec<ForeignKey<'a>>,
 }
 
 impl Display for CreateTableQuery<'_> {
@@ -90,8 +110,17 @@ impl Display for CreateTableQuery<'_> {
         if let Some(key) = &self.primary_key {
             write!(f, ", PRIMARY KEY ({key})")?;
         }
+        for foreign_key in &self.foreign_keys {
+            write!(f, ", {foreign_key}")?;
+        }
         write!(f, ");")
     }
+}
+
+enum TableElement<'a> {
+    Column(Column<'a>),
+    PrimaryKey(IdentifierList<'a>),
+    ForeignKey(ForeignKey<'a>),
 }
 
 impl<'a> Parser<'a> {
@@ -102,40 +131,57 @@ impl<'a> Parser<'a> {
 
         self.lexer.expect_token(TokenKind::LeftParen)?;
 
+        let mut columns = Vec::new();
         let mut primary_key = None;
-        let columns: Vec<_> = self
-            .parse_comma_separated_list(|parser| {
-                if !matches!(
-                    parser.lexer.peek(),
-                    Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Primary), .. }))
-                ) {
-                    return parser.parse_column_definition().map(Some);
+        let mut foreign_keys = Vec::new();
+        for element in self.parse_comma_separated_list(Self::parse_table_element)? {
+            match element {
+                TableElement::Column(column) => columns.push(column),
+                TableElement::PrimaryKey(key) => {
+                    if primary_key.replace(key).is_some() {
+                        return Err(invalid_key(
+                            "multiple primary key declarations",
+                            self.lexer.position,
+                        ));
+                    }
                 }
-                if primary_key.is_some() {
-                    return Err(invalid_key(
-                        "multiple primary key declarations",
-                        parser.lexer.position,
-                    ));
-                }
-                parser.lexer.next();
-                parser.lexer.expect_token(TokenKind::Keyword(Keyword::Key))?;
-                parser.lexer.expect_token(TokenKind::LeftParen)?;
-                primary_key = Some(parser.parse_identifier_list()?);
-                parser.lexer.expect_token(TokenKind::RightParen)?;
-                Ok(None)
-            })?
-            .into_iter()
-            .flatten()
-            .collect();
+                TableElement::ForeignKey(key) => foreign_keys.push(key),
+            }
+        }
         if columns.is_empty() {
-            return Err(invalid_key("primary key requires table columns", self.lexer.position));
+            return Err(invalid_key("expected table columns", self.lexer.position));
         }
         validate_primary_key(&columns, primary_key.is_some(), self.lexer.position)?;
 
         self.lexer.expect_token(TokenKind::RightParen)?;
         self.lexer.expect_token(TokenKind::Semicolon)?;
 
-        Ok(CreateTableQuery { table_name, columns, primary_key })
+        Ok(CreateTableQuery { table_name, columns, primary_key, foreign_keys })
+    }
+
+    fn parse_table_element(&mut self) -> Result<TableElement<'a>, SQLError<'a>> {
+        let primary = match self.lexer.peek() {
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Primary), .. })) => true,
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Foreign), .. })) => false,
+            _ => return self.parse_column_definition().map(TableElement::Column),
+        };
+        self.lexer.next();
+        self.lexer.expect_token(TokenKind::Keyword(Keyword::Key))?;
+        let columns = self.parse_key_columns()?;
+        if primary {
+            return Ok(TableElement::PrimaryKey(columns));
+        }
+        self.lexer.expect_token(TokenKind::Keyword(Keyword::References))?;
+        let parent_table = self.parse_identifier()?;
+        let parent_columns = self.parse_key_columns()?;
+        Ok(TableElement::ForeignKey(ForeignKey { columns, parent_table, parent_columns }))
+    }
+
+    fn parse_key_columns(&mut self) -> Result<IdentifierList<'a>, SQLError<'a>> {
+        self.lexer.expect_token(TokenKind::LeftParen)?;
+        let columns = self.parse_identifier_list()?;
+        self.lexer.expect_token(TokenKind::RightParen)?;
+        Ok(columns)
     }
 
     fn parse_column_definition(&mut self) -> Result<Column<'a>, SQLError<'a>> {
@@ -251,6 +297,7 @@ mod tests {
         let expected_query = CreateTableQuery {
             table_name: "users",
             primary_key: None,
+            foreign_keys: vec![],
             columns: vec![
                 Column {
                     name: "id",
@@ -274,6 +321,7 @@ mod tests {
         let expected_query = CreateTableQuery {
             table_name: "products",
             primary_key: None,
+            foreign_keys: vec![],
             columns: vec![
                 Column {
                     name: "id",
@@ -297,6 +345,7 @@ mod tests {
         let expected_query = CreateTableQuery {
             table_name: "single_column",
             primary_key: None,
+            foreign_keys: vec![],
             columns: vec![Column {
                 name: "id",
                 column_type: ColumnType::Int,
@@ -350,6 +399,7 @@ mod tests {
                 },
                 Column { name: "name", column_type: ColumnType::Text, constraints: Vec::new() },
             ],
+            foreign_keys: vec![],
         };
 
         let expected = CreateTable(expected_query);
@@ -376,6 +426,7 @@ mod tests {
                     constraints: Vec::from_iter(vec![ColumnConstraint::Nullable]),
                 },
             ],
+            foreign_keys: vec![],
         };
 
         let expected = CreateTable(expected_query);
@@ -390,6 +441,7 @@ mod tests {
         let expected_query = CreateTableQuery {
             table_name: "test",
             primary_key: None,
+            foreign_keys: vec![],
             columns: vec![Column {
                 name: "a",
                 column_type: ColumnType::Int,
