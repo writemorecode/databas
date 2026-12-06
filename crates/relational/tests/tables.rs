@@ -59,6 +59,69 @@ fn rows_keep_their_types_and_contents_after_reopen() -> RelationalResult<()> {
 }
 
 #[test]
+fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+    let columns = vec![
+        column("id", Type::Integer, false, true),
+        column("money", Type::Decimal { precision: 12, scale: 2 }, false, false),
+        column("code", Type::Char(3), false, false),
+        column("placed_at", Type::Timestamp, false, false),
+    ];
+    let table = db.transact(Mode::Ddl, &[], |s| {
+        s.create_table("sales", TupleSchema { columns: columns.clone() })
+    })?;
+    let amount = |value: &str| Value::Decimal(value.parse().unwrap());
+    let at = |value: &str| Value::Timestamp(value.parse().unwrap());
+    db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
+        s.insert(
+            &table,
+            &[Value::Integer(1), amount("2.005"), text("é"), at("2100-12-31 23:59:59")],
+        )?;
+        s.insert(
+            &table,
+            &[Value::Integer(2), amount("-9999999999.99"), text("áb"), text("1900-01-01 00:00:00")],
+        )
+    })?;
+    let indexes = db.transact(Mode::Ddl, &[], |s| {
+        ["money", "code", "placed_at"]
+            .into_iter()
+            .map(|name| s.create_index(name, "sales", &[name]))
+            .collect::<RelationalResult<Vec<_>>>()
+    })?;
+    let fixture = fixture.reopen()?;
+    assert_eq!(fixture.db.table_schema_by_name("sales")?.row.columns, columns);
+    assert_eq!(fixture.db.index_schemas_for_table(&table)?, indexes);
+    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
+        for index in &indexes {
+            let rows = s
+                .index_scan(&table, index, &IndexValueRange::default(), Forward)?
+                .collect::<RelationalResult<Vec<_>>>()?;
+            assert_eq!(rows.iter().map(|row| row.key).collect::<Vec<_>>(), [2, 1]);
+            assert_eq!(
+                rows[1].values,
+                [
+                    Value::Integer(1),
+                    amount("2.01"),
+                    Value::Char("é  ".to_owned()),
+                    at("2100-12-31 23:59:59")
+                ]
+            );
+            assert!(matches!(rows[1].values[1], Value::Decimal(value) if value.scale() == 2));
+        }
+        let exact_bound = amount("2.005");
+        let range =
+            IndexValueRange { lower: Some(IndexBound::Exclusive(exact_bound)), upper: None };
+        let keys = s
+            .index_scan(&table, &indexes[0], &range, Forward)?
+            .map(|r| r.map(|r| r.key))
+            .collect::<RelationalResult<Vec<_>>>()?;
+        assert_eq!(keys, [1]);
+        Ok(())
+    })
+}
+
+#[test]
 fn invalid_schemas_and_rows_do_not_change_existing_data() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let db = &fixture.db;

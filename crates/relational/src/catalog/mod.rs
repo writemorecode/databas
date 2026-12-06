@@ -224,6 +224,23 @@ impl<'db> Catalog<'db> {
 
     pub fn create_table(&self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
         validate_primary_key(name, &row)?;
+        for column in &row.columns {
+            let valid = match column.data_type {
+                crate::DataType::Decimal { precision, scale } => {
+                    crate::Decimal::valid_type(precision, scale)
+                }
+                crate::DataType::Char(width) => width != 0,
+                _ => true,
+            };
+            if !valid {
+                return Err(RelationalError::InvalidArgument(
+                    InvalidArgumentError::InvalidColumnType {
+                        column: column.name.clone(),
+                        data_type: column.data_type,
+                    },
+                ));
+            }
+        }
         let tables = self.tables()?;
         if tables.iter().any(|row| row.name == name) {
             return Err(RelationalError::Constraint(ConstraintError::DuplicateTableName {

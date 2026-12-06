@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::relational::{RelationalError, Value};
+use crate::relational::{DecimalError, RelationalError, Value};
 use crate::sql_parser::parser::op::Op;
 
 /// The phase in which a statement failed before returning output.
@@ -86,4 +86,10 @@ pub enum ExecutorError {
     IntegerOverflow { op: Op },
     #[error("division by zero")]
     DivisionByZero,
+    #[error("{source} while evaluating operator {op}")]
+    DecimalArithmetic {
+        op: Op,
+        #[source]
+        source: DecimalError,
+    },
 }

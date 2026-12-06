@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 
 use thiserror::Error;
 
-use crate::relational::Value;
+use crate::relational::{Decimal, Timestamp, Value};
 
 const MAGIC: [u8; 4] = *b"DBAS";
 const VERSION: u16 = 1;
@@ -294,12 +294,12 @@ pub(crate) fn encode_row(values: &[Value]) -> Result<Vec<u8>, ProtocolError> {
     for value in values {
         match value {
             Value::Null => payload.push(0x00),
-            Value::String(value) => {
-                payload.push(0x01);
-                let length = u32::try_from(value.len())
+            Value::String(text) | Value::Char(text) => {
+                payload.push(if matches!(value, Value::Char(_)) { 0x08 } else { 0x01 });
+                let length = u32::try_from(text.len())
                     .map_err(|_out_of_range| ProtocolError::Malformed("text value is too large"))?;
                 payload.extend_from_slice(&length.to_be_bytes());
-                payload.extend_from_slice(value.as_bytes());
+                payload.extend_from_slice(text.as_bytes());
             }
             Value::Boolean(value) => {
                 payload.push(0x02);
@@ -320,6 +320,15 @@ pub(crate) fn encode_row(values: &[Value]) -> Result<Vec<u8>, ProtocolError> {
                 payload.push(0x05);
                 payload.extend_from_slice(&value.to_be_bytes());
             }
+            Value::Decimal(value) => {
+                payload.push(0x06);
+                payload.push(value.scale());
+                payload.extend_from_slice(&value.coefficient().to_be_bytes());
+            }
+            Value::Timestamp(value) => {
+                payload.push(0x07);
+                payload.extend_from_slice(&value.unix_seconds().to_be_bytes());
+            }
         }
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(ProtocolError::FrameTooLarge { length: payload.len() });
@@ -339,15 +348,20 @@ pub(crate) fn decode_row(payload: &[u8]) -> Result<Vec<Value>, ProtocolError> {
         .try_reserve_exact(count)
         .map_err(|source| ProtocolError::RowAllocationFailed { value_count: count, source })?;
     for _ in 0..count {
-        values.push(match decoder.u8()? {
+        let tag = decoder.u8()?;
+        values.push(match tag {
             0x00 => Value::Null,
-            0x01 => {
+            0x01 | 0x08 => {
                 let length = decoder.u32()? as usize;
                 let bytes = decoder.bytes(length)?;
                 let value = std::str::from_utf8(bytes).map_err(|source| {
                     ProtocolError::InvalidUtf8 { context: "text value is not UTF-8", source }
                 })?;
-                Value::String(value.to_owned())
+                if tag == 0x08 {
+                    Value::Char(value.to_owned())
+                } else {
+                    Value::String(value.to_owned())
+                }
             }
             0x02 => match decoder.u8()? {
                 0 => Value::Boolean(false),
@@ -363,6 +377,18 @@ pub(crate) fn decode_row(payload: &[u8]) -> Result<Vec<Value>, ProtocolError> {
                 Value::Float(value)
             }
             0x05 => Value::UnsignedInteger(u64::from_be_bytes(decoder.array()?)),
+            0x06 => {
+                let scale = decoder.u8()?;
+                let coefficient = i64::from_be_bytes(decoder.array()?);
+                Value::Decimal(
+                    Decimal::new(coefficient, scale)
+                        .map_err(|_overflow| ProtocolError::Malformed("decimal out of range"))?,
+                )
+            }
+            0x07 => Value::Timestamp(
+                Timestamp::from_unix_seconds(i64::from_be_bytes(decoder.array()?))
+                    .map_err(|_out_of_range| ProtocolError::Malformed("timestamp out of range"))?,
+            ),
             _ => return Err(ProtocolError::Malformed("unknown row value tag")),
         });
     }
@@ -469,11 +495,33 @@ mod tests {
             Value::Integer(-42),
             Value::Float(1.5),
             Value::UnsignedInteger(u64::MAX),
+            Value::Decimal("-9999999999.90".parse().unwrap()),
+            Value::Timestamp("1900-12-31 23:59:59".parse().unwrap()),
+            Value::Char("é ".to_owned()),
         ];
 
         let encoded = encode_row(&values).unwrap();
 
-        assert_eq!(decode_row(&encoded).unwrap(), values);
+        let decoded = decode_row(&encoded).unwrap();
+        assert_eq!(decoded, values);
+        assert!(matches!(decoded[6], Value::Decimal(decimal) if decimal.scale() == 2));
+    }
+
+    #[test]
+    fn row_rejects_malformed_decimal_and_timestamp_payloads() {
+        let mut decimal = vec![0, 0, 0, 1, 0x06, 19];
+        decimal.extend_from_slice(&0_i64.to_be_bytes());
+        assert!(matches!(
+            decode_row(&decimal),
+            Err(ProtocolError::Malformed("decimal out of range"))
+        ));
+        let mut timestamp = vec![0, 0, 0, 1, 0x07];
+        timestamp.extend_from_slice(&i64::MAX.to_be_bytes());
+        assert!(matches!(
+            decode_row(&timestamp),
+            Err(ProtocolError::Malformed("timestamp out of range"))
+        ));
+        assert!(decode_row(&timestamp[..9]).is_err());
     }
 
     #[test]

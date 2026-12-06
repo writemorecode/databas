@@ -2,7 +2,7 @@
 //! and its right cursor; LIMIT can stop without opening the remaining scans.
 
 use super::{Result, filter, scan};
-use crate::expression::value_type;
+use crate::expression::index_key;
 use crate::plan::{Join, JoinAccess, Probe};
 use crate::relational::{ScanDirection, Statement, TableKeyRange, Value};
 
@@ -82,13 +82,5 @@ fn open_inner<'stmt, 'db>(
 fn probe_key<'a>(probe: &'a Probe, left: &'a [Value]) -> Option<std::borrow::Cow<'a, Value>> {
     // If a probe key cannot be read or encoded, let the original ON expression
     // handle it in evaluation order (and only if there are candidate pairs).
-    match probe.key.eval(left) {
-        Ok(value)
-            if value_type(&value) == Some(probe.column.data_type)
-                && !matches!(value.as_ref(), Value::Float(value) if value.is_nan()) =>
-        {
-            Some(value)
-        }
-        _ => None,
-    }
+    index_key(probe.column.data_type, probe.key.eval(left).ok()?)
 }

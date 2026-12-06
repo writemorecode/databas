@@ -47,6 +47,20 @@ pub enum ConstraintError {
     NullValue { column: String },
     #[error("column {column} expects {expected:?}, got {actual}")]
     ColumnTypeMismatch { column: String, expected: crate::DataType, actual: &'static str },
+    #[error("column {column}: {source}")]
+    DecimalAssignment {
+        column: String,
+        #[source]
+        source: crate::DecimalError,
+    },
+    #[error("column {column}: {source}")]
+    TimestampAssignment {
+        column: String,
+        #[source]
+        source: crate::TimestampError,
+    },
+    #[error("column {column} accepts at most {width} characters, got {length}")]
+    CharLength { column: String, width: u16, length: usize },
 }
 
 /// Invalid argument supplied to a storage or relational operation.
@@ -78,6 +92,8 @@ pub enum InvalidArgumentError {
     BoundedCompositeIndexScan { name: String },
     #[error("table {table} row has {values} values for {columns} columns")]
     TableRowValueCount { table: String, columns: usize, values: usize },
+    #[error("invalid type {data_type:?} for column {column}")]
+    InvalidColumnType { column: String, data_type: crate::DataType },
     #[error("invalid primary key for table {table}: {reason}")]
     InvalidPrimaryKey { table: String, reason: String },
     #[error("cannot update primary key column {column} on table {table}")]

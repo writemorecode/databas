@@ -59,5 +59,5 @@ pub use statement::Statement;
 pub use storage::{CheckpointOutcome, PageId, TxnId};
 pub use timestamp::{Timestamp, TimestampError};
 pub use transaction::ActiveTransaction;
-pub use tuple::Value;
+pub use tuple::{Value, char_comparison_text};
 pub use types::{CatalogId, ScanDirection, TableKey, TableKeyBound, TableKeyRange};

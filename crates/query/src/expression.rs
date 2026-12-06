@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::ExecutorError;
-use crate::relational::{DataType, Value};
+use crate::relational::{
+    DataType, Decimal, DecimalError, MAX_DECIMAL_PRECISION, Value, char_comparison_text,
+};
 use crate::sql_parser::parser::op::Op;
 
 #[derive(Clone)]
@@ -175,6 +177,7 @@ fn unary(op: Op, value: &Value) -> Result<Value, ExecutorError> {
             value.checked_neg().map(Value::Integer).ok_or(ExecutorError::IntegerOverflow { op })
         }
         (Op::Sub, Value::Float(value)) => Ok(Value::Float(-value)),
+        (Op::Sub, Value::Decimal(value)) => Ok(Value::Decimal(-*value)),
         _ => Err(ExecutorError::UnsupportedUnary { op, value: value.clone() }),
     }
 }
@@ -207,33 +210,35 @@ fn binary<'a>(
         return Ok(Value::Null);
     }
     match op {
-        Op::EqualsEquals | Op::NotEquals if value_type(left) == value_type(&right) => {
-            Ok(Value::Boolean((op == Op::EqualsEquals) == (left == right.as_ref())))
-        }
-        Op::LessThan | Op::GreaterThan | Op::LessThanOrEqual | Op::GreaterThanOrEqual
-            if value_type(left) == value_type(&right) =>
-        {
-            let order = compare_non_null(left, &right);
-            let matches = match op {
-                Op::LessThan => order == Some(Ordering::Less),
-                Op::GreaterThan => order == Some(Ordering::Greater),
-                Op::LessThanOrEqual => matches!(order, Some(Ordering::Less | Ordering::Equal)),
-                _ => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
-            };
-            Ok(Value::Boolean(matches))
-        }
         Op::EqualsEquals
         | Op::NotEquals
         | Op::LessThan
         | Op::GreaterThan
         | Op::LessThanOrEqual
-        | Op::GreaterThanOrEqual => Err(ExecutorError::ComparisonTypeMismatch {
-            expected: type_name(left),
-            actual: type_name(&right),
-            left: left.clone(),
-            op,
-            right: right.into_owned(),
-        }),
+        | Op::GreaterThanOrEqual => {
+            let order = compare_non_null(left, &right);
+            // An unordered FLOAT comparison (NaN result of arithmetic) is
+            // valid, unlike a comparison between unrelated types.
+            if order.is_none()
+                && !matches!((left, right.as_ref()), (Value::Float(_), Value::Float(_)))
+            {
+                return Err(ExecutorError::ComparisonTypeMismatch {
+                    expected: left.type_name(),
+                    actual: right.type_name(),
+                    left: left.clone(),
+                    op,
+                    right: right.into_owned(),
+                });
+            }
+            Ok(Value::Boolean(match op {
+                Op::EqualsEquals => order == Some(Ordering::Equal),
+                Op::NotEquals => order != Some(Ordering::Equal),
+                Op::LessThan => order == Some(Ordering::Less),
+                Op::GreaterThan => order == Some(Ordering::Greater),
+                Op::LessThanOrEqual => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+                _ => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+            }))
+        }
         _ => arithmetic(left, op, &right),
     }
 }
@@ -259,7 +264,32 @@ fn arithmetic(left: &Value, op: Op, right: &Value) -> Result<Value, ExecutorErro
                 _ => a / b,
             }))
         }
+        (
+            Value::Decimal(_) | Value::Integer(_),
+            Op::Add | Op::Sub | Op::Mul | Op::Div,
+            Value::Decimal(_) | Value::Integer(_),
+        ) if let Some((a, b)) = exact_pair(left, right) => {
+            let result = match op {
+                Op::Add => a.checked_add(b),
+                Op::Sub => a.checked_sub(b),
+                Op::Mul => a.checked_mul(b),
+                _ => a.checked_div(b),
+            };
+            result.map(Value::Decimal).map_err(|source| match source {
+                DecimalError::DivisionByZero => ExecutorError::DivisionByZero,
+                source => ExecutorError::DecimalArithmetic { op, source },
+            })
+        }
         _ => Err(ExecutorError::UnsupportedBinary { left: left.clone(), op, right: right.clone() }),
+    }
+}
+
+fn exact_pair(left: &Value, right: &Value) -> Option<(Decimal, Decimal)> {
+    match (left, right) {
+        (Value::Decimal(a), Value::Decimal(b)) => Some((*a, *b)),
+        (Value::Decimal(a), Value::Integer(b)) => Some((*a, (*b).into())),
+        (Value::Integer(a), Value::Decimal(b)) => Some(((*a).into(), *b)),
+        _ => None,
     }
 }
 
@@ -270,7 +300,12 @@ fn compare_non_null(left: &Value, right: &Value) -> Option<Ordering> {
         (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
         (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
         (Value::UnsignedInteger(a), Value::UnsignedInteger(b)) => Some(a.cmp(b)),
-        _ => None,
+        (Value::Timestamp(a), Value::Timestamp(b)) => Some(a.cmp(b)),
+        (Value::Char(a), Value::Char(b) | Value::String(b))
+        | (Value::String(a), Value::Char(b)) => {
+            Some(char_comparison_text(a).cmp(char_comparison_text(b)))
+        }
+        _ => exact_pair(left, right).map(|(a, b)| a.cmp(&b)),
     }
 }
 
@@ -281,7 +316,10 @@ pub fn sort_compare(left: &Value, right: &Value) -> Ordering {
         (_, Value::Null) => Ordering::Greater,
         // Tuple decoding rejects NaN. Partial comparison keeps -0.0 and
         // 0.0 equal. Keep a total order even for mixed types in damaged data.
-        _ => compare_non_null(left, right).unwrap_or_else(|| type_name(left).cmp(type_name(right))),
+        _ => left
+            .type_name()
+            .cmp(right.type_name())
+            .then_with(|| compare_non_null(left, right).unwrap_or(Ordering::Equal)),
     }
 }
 
@@ -293,16 +331,37 @@ pub fn value_type(value: &Value) -> Option<DataType> {
         Value::String(_) => Some(DataType::Text),
         Value::Boolean(_) => Some(DataType::Boolean),
         Value::UnsignedInteger(_) => Some(DataType::UnsignedInteger),
+        Value::Decimal(value) => {
+            Some(DataType::Decimal { precision: MAX_DECIMAL_PRECISION, scale: value.scale() })
+        }
+        Value::Timestamp(_) => Some(DataType::Timestamp),
+        Value::Char(text) => {
+            Some(DataType::Char(u16::try_from(text.chars().count()).unwrap_or(u16::MAX)))
+        }
     }
 }
 
-fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "NULL",
-        Value::String(_) => "text",
-        Value::Boolean(_) => "boolean",
-        Value::Integer(_) => "integer",
-        Value::Float(_) => "float",
-        Value::UnsignedInteger(_) => "unsigned integer",
+/// Whether a probe can order this operand in the indexed column's key space
+/// without rounding or changing comparison semantics.
+pub fn index_accepts_type(column: DataType, operand: DataType) -> bool {
+    column == operand
+        || matches!(
+            (column, operand),
+            (DataType::Decimal { .. }, DataType::Decimal { .. } | DataType::Integer)
+                | (DataType::Char(_), DataType::Char(_) | DataType::Text)
+        )
+}
+
+pub fn index_key(column: DataType, value: Cow<'_, Value>) -> Option<Cow<'_, Value>> {
+    if !value_type(&value).is_some_and(|operand| index_accepts_type(column, operand)) {
+        return None;
+    }
+    match (column, value.as_ref()) {
+        (DataType::Decimal { .. }, Value::Integer(value)) => {
+            Some(Cow::Owned(Value::Decimal((*value).into())))
+        }
+        (DataType::Char(_), Value::String(text)) => Some(Cow::Owned(Value::Char(text.clone()))),
+        (_, Value::Float(value)) if value.is_nan() => None,
+        _ => Some(value),
     }
 }

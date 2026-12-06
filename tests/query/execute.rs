@@ -122,6 +122,9 @@ fn render_value(value: &Value) -> String {
         Value::Integer(value) => value.to_string(),
         Value::Float(value) => format!("{value:?}"),
         Value::UnsignedInteger(value) => format!("{value}u"),
+        Value::Decimal(value) => format!("{value}d"),
+        Value::Timestamp(value) => format!("TIMESTAMP '{value}'"),
+        Value::Char(value) => format!("CHAR {value:?}"),
     }
 }
 

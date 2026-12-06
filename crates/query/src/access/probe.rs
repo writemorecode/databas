@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::{has_primary_key, indexes_column, key_comparison, visit_conjuncts};
 use crate::PlannerError;
-use crate::expression::{Column, Expr, value_type};
+use crate::expression::{Column, Expr, index_accepts_type, value_type};
 use crate::plan::{JoinAccess, KeyComparison, Probe};
 use crate::relational::{DataType, Database, TableSchema, Value};
 use crate::sql_parser::parser::op::Op;
@@ -64,15 +64,20 @@ fn collect_guard<'a>(expr: &'a Expr, inner: &Range<usize>, out: &mut Vec<Guard<'
     let Expr::Binary { left, op, right } = expr else { return false };
     let Some((left, left_type)) = Operand::bind(left) else { return false };
     let Some((right, right_type)) = Operand::bind(right) else { return false };
-    if left_type != right_type || (key_comparison(*op, false).is_none() && *op != Op::NotEquals) {
+    if !(index_accepts_type(left_type, right_type) || index_accepts_type(right_type, left_type))
+        || (key_comparison(*op, false).is_none() && *op != Op::NotEquals)
+    {
         return false;
     }
-    let (column, key, reversed) = match (left.inner_column(inner), right.inner_column(inner)) {
-        (Some(column), None) => (column, right, false),
-        (None, Some(column)) => (column, left, true),
-        _ => return true,
-    };
-    if let Some(kind) = key_comparison(*op, reversed) {
+    let (column, key, key_type, reversed) =
+        match (left.inner_column(inner), right.inner_column(inner)) {
+            (Some(column), None) => (column, right, right_type, false),
+            (None, Some(column)) => (column, left, left_type, true),
+            _ => return true,
+        };
+    if let Some(kind) = key_comparison(*op, reversed)
+        && index_accepts_type(column.data_type, key_type)
+    {
         out.push(Guard { column, key, kind });
     }
     true
