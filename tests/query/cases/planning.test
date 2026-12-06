@@ -20,7 +20,7 @@ sql
 expect plan
   Project expressions=[items.id]
   `- Filter predicate=((items.score == 7) AND (items.label >= a))
-     `- SecondaryIndexScan table=items index=items_label column=items.label range=[lower=a inclusive] direction=DESC
+     `- SecondaryIndexScan table=items index=items_label columns=[label] prefix=[] next=[lower=a inclusive] direction=DESC
 
 sql
   EXPLAIN SELECT id FROM items WHERE score >= 7 ORDER BY label DESC;
@@ -28,13 +28,13 @@ expect plan
   Project expressions=[items.id]
   `- Sort terms=[items.label DESC]
      `- Filter predicate=(items.score >= 7)
-        `- SecondaryIndexScan table=items index=items_score column=items.score range=[lower=7 inclusive] direction=ASC
+        `- SecondaryIndexScan table=items index=items_score columns=[score] prefix=[] next=[lower=7 inclusive] direction=ASC
 
 sql
   EXPLAIN SELECT id FROM items ORDER BY label DESC;
 expect plan
   Project expressions=[items.id]
-  `- SecondaryIndexScan table=items index=items_label column=items.label range=[unbounded] direction=DESC
+  `- SecondaryIndexScan table=items index=items_label columns=[label] prefix=[] next=[unbounded] direction=DESC
 
 sql
   EXPLAIN SELECT id FROM items ORDER BY note;
@@ -62,7 +62,7 @@ sql
 expect plan
   Update table=items assignments=[items.score = (items.score + 1)]
   `- Filter predicate=(items.label == a)
-     `- FullTableScan table=items
+     `- SecondaryIndexLookup table=items index=items_label columns=[label] prefix=[a] next=[unbounded] direction=ASC
 
 sql
   EXPLAIN DELETE FROM items WHERE id == 1;

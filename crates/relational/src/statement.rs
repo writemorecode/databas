@@ -15,10 +15,10 @@ use crate::records::{
 };
 use crate::storage::{KeyBounds, Transaction};
 use crate::{
-    CorruptionComponent, CorruptionError, CorruptionKind, IndexSchema, IndexValueRange,
-    InvalidArgumentError, LockError, LockMode, RelationalError, RelationalResult, Row, RowLocator,
-    ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema, TupleSchema,
-    Value,
+    CorruptionComponent, CorruptionError, CorruptionKind, IndexSchema, IndexTupleRange,
+    IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError, RelationalResult,
+    Row, RowLocator, ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema,
+    TupleSchema, Value,
 };
 
 struct ResolvedTable {
@@ -158,15 +158,35 @@ impl<'db> Statement<'db> {
         }))
     }
 
-    /// Streams rows in secondary-index order, with the row locator as the tiebreaker.
-    /// Bounded scans require a single-column index and bounds of the indexed
-    /// value family (`Value::Char` for CHAR, `Value::Decimal` for DECIMAL).
-    /// Decimal bounds are compared at their exact value, not rounded to fit the column.
+    /// Streams rows in secondary-index order, optionally bounding its first column.
+    /// See [`Self::index_tuple_scan`] for bound types and tie ordering.
     pub fn index_scan<'stmt>(
         &'stmt self,
         table: &TableSchema,
         index: &IndexSchema,
         range: &IndexValueRange,
+        direction: ScanDirection,
+    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
+        self.index_tuple_scan(
+            table,
+            index,
+            &IndexTupleRange { equality: Vec::new(), next: range.clone() },
+            direction,
+        )
+    }
+
+    /// Streams rows in index tuple order, with the row locator as the tiebreaker.
+    /// Bounds use the indexed value family (`Value::Char` for CHAR,
+    /// `Value::Decimal` for DECIMAL). Decimal bounds are compared at their
+    /// exact value, not rounded to fit the column. Bounds are independent of
+    /// direction; reverse scans also reverse ties.
+    /// A live scan can see changes to the index. Collect mutation targets
+    /// before writing if those writes could move entries within the scan.
+    pub fn index_tuple_scan<'stmt>(
+        &'stmt self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        range: &IndexTupleRange,
         direction: ScanDirection,
     ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
         let table = self.authorize(table, LockMode::Shared)?;
@@ -175,18 +195,26 @@ impl<'db> Statement<'db> {
             .iter()
             .find(|candidate| candidate.schema == *index)
             .ok_or_else(|| schema_mismatch(&index.name))?;
-        if index.schema.columns.len() != 1 && (range.lower.is_some() || range.upper.is_some()) {
-            return Err(RelationalError::InvalidArgument(
-                InvalidArgumentError::BoundedCompositeIndexScan { name: index.schema.name.clone() },
-            ));
+        let arity = index.schema.columns.len();
+        let has_next = range.next.lower.is_some() || range.next.upper.is_some();
+        if range.equality.len() + usize::from(has_next) > arity {
+            return Err(RelationalError::InvalidArgument(InvalidArgumentError::IndexRangeArity {
+                name: index.schema.name.clone(),
+                arity,
+            }));
         }
-        let (lower, upper) = range.encode()?;
-        let mut scan = self
-            .catalog
-            .read_tree(index.root)?
-            .scan(KeyBounds::new(lower, upper), storage_direction(direction));
-        let tree = self.catalog.read_tree(table.table.root)?;
+        let mut trees = range
+            .encode(arity)?
+            .map(|(lower, upper)| -> RelationalResult<_> {
+                let scan = self
+                    .catalog
+                    .read_tree(index.root)?
+                    .scan(KeyBounds::new(lower, upper), storage_direction(direction));
+                Ok((scan, self.catalog.read_tree(table.table.root)?))
+            })
+            .transpose()?;
         Ok(scan_rows(move || {
+            let Some((scan, tree)) = &mut trees else { return Ok(None) };
             let Some(entry) = scan.next_record()? else { return Ok(None) };
             let key = entry.value();
             if !is_row_key(&table.table.schema, key) {

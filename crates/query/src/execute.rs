@@ -3,8 +3,8 @@
 use std::cmp::Ordering as Cmp;
 
 use crate::expression::{Expr, sort_compare};
-use crate::plan::{Mutation, Plan, SchemaChange, Select, SortTerm, Source, TableFilter};
-use crate::relational::{Row, ScanDirection, Statement, TableSchema, Value};
+use crate::plan::{Access, Mutation, MutationInput, Plan, SchemaChange, Select, SortTerm, Source};
+use crate::relational::{Row, Statement, TableSchema, Value};
 use crate::sql_parser::parser::stmt::select::Ordering;
 use crate::{ExecutorError, QueryOutput};
 
@@ -62,7 +62,7 @@ fn select(query: Select, statement: &Statement<'_>) -> Result<QueryOutput> {
         Source::Empty => Vec::new(),
         Source::OneRow => select_rows(std::iter::once(Ok(Vec::new())), &query)?,
         Source::From { table, access, joins } => {
-            let rows = scan::open_access(statement, table, access)?;
+            let rows = scan::open_access(statement, table, access)?.map(|row| Ok(row?.values));
             if joins.is_empty() {
                 select_rows(rows, &query)?
             } else {
@@ -164,18 +164,32 @@ fn filter<'a, T: 'a>(
 
 fn mutate(
     table: &TableSchema,
-    input: Option<&TableFilter>,
+    input: Option<&MutationInput>,
     mutation: Mutation,
     statement: &Statement<'_>,
 ) -> Result<QueryOutput> {
     let Some(input) = input else { return Ok(QueryOutput::RowsAffected(0)) };
-    let rows = statement.table_scan(table, input.range, ScanDirection::Forward)?;
-    let rows =
-        filter(rows.map(|row| row.map_err(ExecutorError::from)), input.predicate.as_ref(), |row| {
-            &row.values
+    let mut scan = scan::open_access(statement, table, &input.access)?;
+    let mut ordered = matches!(input.access, Access::Secondary { .. }).then(|| {
+        let mut candidates = scan.by_ref().collect::<Vec<_>>();
+        // Evaluate mutations in the same row order as the table scan, even
+        // if the lookup index sorts them differently. A cursor failure has
+        // no row key and remains last (the cursor is exhausted after it).
+        candidates.sort_unstable_by(|a, b| match (a, b) {
+            (Ok(a), Ok(b)) => a.locator.cmp(&b.locator),
+            (Ok(_), Err(_)) => Cmp::Less,
+            (Err(_), Ok(_)) => Cmp::Greater,
+            (Err(_), Err(_)) => Cmp::Equal,
         });
-    // Release the scan before writing. Retain row errors in scan order so a
-    // later predicate failure does not mask an earlier mutation error.
+        candidates.into_iter()
+    });
+    let rows = std::iter::from_fn(move || match &mut ordered {
+        Some(rows) => rows.next(),
+        None => scan.next(),
+    });
+    let rows = filter(rows, input.predicate.as_ref(), |row| &row.values);
+    // Release the scan before writing. Retain row errors in primary-key order
+    // so a later predicate failure does not mask an earlier mutation error.
     let count = match mutation {
         Mutation::Delete => {
             let locators = rows.map(|row| row.map(|row| row.locator)).collect::<Vec<_>>();

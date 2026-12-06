@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::PlannerError;
-use crate::access::{ScanChoice, join_access, select_access, table_filter};
+use crate::access::{ScanChoice, join_access, mutation_input, select_access};
 use crate::expression::{Column, Expr, value_type};
 use crate::plan::{
     Access, Assignment, Join, JoinAccess, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
@@ -143,14 +143,14 @@ pub fn compile(
                 })
                 .collect::<Result<_, _>>()?;
             let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
-            let input = table_filter(&table, predicate);
+            let input = mutation_input(database, &table, predicate)?;
             Ok(Plan::Mutate { table, input, mutation: Mutation::Update(assignments) })
         }
         Statement::Delete(query) => {
             let table = lookup_table(database, query.table)?;
             let scope = [Relation::base(&table, &table.name)];
             let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
-            let input = table_filter(&table, predicate);
+            let input = mutation_input(database, &table, predicate)?;
             Ok(Plan::Mutate { table, input, mutation: Mutation::Delete })
         }
     }
@@ -234,12 +234,8 @@ fn select(
             }
             (Source::From { table, access: Access::Full, joins }, predicate, false)
         } else {
-            let order = match sort.as_slice() {
-                [term] => Some(term),
-                _ => None,
-            };
             let Some(ScanChoice { access, predicate, ordered }) =
-                select_access(database, &table, predicate, order)?
+                select_access(database, &table, predicate, &sort)?
             else {
                 return Ok(Select::empty(columns));
             };

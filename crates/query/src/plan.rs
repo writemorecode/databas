@@ -2,8 +2,9 @@
 
 use crate::expression::{Column, Expr};
 use crate::relational::{
-    IndexSchema, IndexValueBound, IndexValueRange, LockMode, StatementTransactionMode, TableId,
-    TableKey, TableKeyBound, TableKeyRange, TableSchema, TupleSchema, Value,
+    IndexSchema, IndexTupleRange, IndexValueRange, LockMode, RelationalResult,
+    StatementTransactionMode, TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema,
+    TupleSchema, Value,
 };
 use crate::sql_parser::parser::stmt::select::Ordering;
 
@@ -14,7 +15,7 @@ use crate::sql_parser::parser::stmt::select::Ordering;
 pub enum Plan {
     Select(Select),
     Insert { table: TableSchema, columns: Vec<usize>, rows: Vec<Vec<Value>> },
-    Mutate { table: TableSchema, input: Option<TableFilter>, mutation: Mutation },
+    Mutate { table: TableSchema, input: Option<MutationInput>, mutation: Mutation },
     Schema(SchemaChange),
     Explain(String),
 }
@@ -74,7 +75,14 @@ pub struct Join {
 pub enum JoinAccess {
     Full,
     Primary(Probe),
-    Secondary { index: IndexSchema, probe: Probe },
+    Secondary { index: IndexSchema, probe: IndexProbe },
+}
+
+/// The equality prefix and bounds on the following key column, evaluated
+/// anew against each outer row.
+pub struct IndexProbe {
+    pub equality: Vec<Probe>,
+    pub next: Vec<Probe>,
 }
 
 /// Restrict the inner scan by comparing its column to a value known before
@@ -105,15 +113,15 @@ impl KeyComparison {
         TableKeyRange { lower, upper }
     }
 
-    pub fn index_range(self, value: &Value) -> IndexValueRange {
-        let (lower, upper) = self.bounds(|inclusive| {
-            if inclusive {
-                IndexValueBound::Inclusive(value.clone())
-            } else {
-                IndexValueBound::Exclusive(value.clone())
+    pub fn constrain_next(self, range: &mut IndexValueRange, value: Value) -> RelationalResult<()> {
+        match self {
+            Self::Equal => {
+                range.intersect_lower(value.clone(), true)?;
+                range.intersect_upper(value, true)
             }
-        });
-        IndexValueRange { lower, upper }
+            Self::Lower(inclusive) => range.intersect_lower(value, inclusive),
+            Self::Upper(inclusive) => range.intersect_upper(value, inclusive),
+        }
     }
 
     fn bounds<B>(self, bound: impl Fn(bool) -> B) -> (Option<B>, Option<B>) {
@@ -128,13 +136,12 @@ impl KeyComparison {
 pub enum Access {
     Full,
     Primary { range: TableKeyRange, direction: Ordering },
-    Secondary { index: IndexSchema, column: String, range: IndexValueRange, direction: Ordering },
+    Secondary { index: IndexSchema, range: IndexTupleRange, direction: Ordering },
 }
 
-/// Mutation targets can only come from the table's own key order, never
-/// from a secondary index that the mutation could change.
-pub struct TableFilter {
-    pub range: TableKeyRange,
+/// The executor snapshots the matches before modifying any row or index.
+pub struct MutationInput {
+    pub access: Access,
     pub predicate: Option<Expr>,
 }
 

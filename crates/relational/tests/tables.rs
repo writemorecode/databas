@@ -2,8 +2,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use databas_relational::{
-    ConstraintError, DataType as Type, IndexValueBound as IndexBound, IndexValueRange,
-    InvalidArgumentError, LockMode, RelationalError, RelationalResult,
+    ConstraintError, DataType as Type, IndexTupleRange, IndexValueBound as IndexBound,
+    IndexValueRange, InvalidArgumentError, LockMode, RelationalError, RelationalResult,
     ScanDirection::{Forward, Reverse},
     StatementTransactionMode as Mode, TableKey, TableKeyBound, TableKeyRange, TupleSchema, Value,
 };
@@ -277,12 +277,18 @@ fn ranges_apply_both_bounds_in_either_direction_and_include_extreme_duplicate_ke
                 .collect::<RelationalResult<Vec<_>>>()?;
             assert_eq!(keys, [0]);
         }
-        assert!(matches!(
-            s.index_scan(&table, &composite, &index_range, Forward),
-            Err(RelationalError::InvalidArgument(
-                InvalidArgumentError::BoundedCompositeIndexScan { .. }
-            ))
-        ));
+        let composite_range = IndexTupleRange {
+            equality: vec![text(&long)],
+            next: IndexValueRange {
+                lower: Some(IndexBound::Exclusive(Value::Integer(3))),
+                upper: Some(IndexBound::Inclusive(Value::Integer(6))),
+            },
+        };
+        let keys = s
+            .index_tuple_scan(&table, &composite, &composite_range, Reverse)?
+            .map(|r| r.map(|r| integer_id(&r)))
+            .collect::<RelationalResult<Vec<_>>>()?;
+        assert_eq!(keys, [6, 5, 4]);
         let mut expected = vec![0];
         expected.extend([TableKey::MIN].into_iter().chain(1..=64).chain([TableKey::MAX, 65]));
         let keys = s

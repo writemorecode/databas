@@ -4,9 +4,10 @@ use std::borrow::Cow;
 
 use crate::PlannerError;
 use crate::expression::{Column, Expr, index_key};
-use crate::plan::{Access, KeyComparison, SortTerm, TableFilter};
+use crate::plan::{Access, KeyComparison, MutationInput, SortTerm};
 use crate::relational::{
-    Database, IndexSchema, IndexValueRange, TableKeyBound, TableKeyRange, TableSchema, Value,
+    Database, IndexSchema, IndexTupleRange, IndexValueRange, TableKeyBound, TableKeyRange,
+    TableSchema, Value,
 };
 use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::select::Ordering;
@@ -25,108 +26,124 @@ pub fn select_access(
     database: &Database,
     table: &TableSchema,
     predicate: Option<Expr>,
-    order: Option<&SortTerm>,
+    order: &[SortTerm],
 ) -> Result<Option<ScanChoice>, PlannerError> {
-    let Some(TableFilter { range, predicate }) = table_filter(table, predicate) else {
+    let Some((range, predicate)) = primary_filter(table, predicate) else {
         return Ok(None);
     };
-    let primary_order = order.filter(|term| term.column.slot == 0 && has_primary_key(table));
+    let primary_order = order
+        .first()
+        .filter(|_| has_primary_key(table) && order.iter().all(|term| term.column.slot == 0));
     if range.lower.is_some() || range.upper.is_some() {
         let singleton = matches!((range.lower, range.upper),
             (Some(TableKeyBound::Inclusive(a)), Some(TableKeyBound::Inclusive(b))) if a == b);
         let direction = primary_order.map_or(Ordering::Ascending, |term| term.direction.clone());
-        let ordered = primary_order.is_some() || (order.is_some() && singleton);
+        let ordered = primary_order.is_some() || (!order.is_empty() && singleton);
         let access = Access::Primary { range, direction };
         return Ok(Some(ScanChoice { access, predicate, ordered }));
     }
 
-    let indexes = if predicate.is_some() || (order.is_some() && primary_order.is_none()) {
-        database.index_schemas_for_table(table)?
-    } else {
-        Vec::new()
-    };
-    let ordered_index = order.and_then(|term| {
-        (!term.column.nullable)
-            .then(|| indexes.iter().find(|index| indexes_column(index, table, term.column.slot)))
-            .flatten()
-            .map(|index| (index, term))
-    });
-    if let Some(filter) = &predicate
-        && !indexes.is_empty()
-    {
-        let mut prefix = Vec::new();
+    let mut guards = Vec::new();
+    let infallible = predicate.as_ref().is_none_or(|filter| {
         visit_conjuncts(filter, &mut |expr| {
-            if let Some(comparison) = comparison(expr)
-                && !comparison.column.nullable
-            {
-                prefix.push(comparison);
-                true
-            } else {
-                false
+            // A nullable comparison can be UNKNOWN, which does not short-circuit AND.
+            let Some(guard) = comparison(expr).filter(|guard| !guard.column.nullable) else {
+                return false;
+            };
+            guards.push(guard);
+            true
+        })
+    });
+    // Keep an explicit sort if a residual can fail. The sort consumes all
+    // predicate results, including errors in rows beyond the output LIMIT.
+    let index_order = if infallible { order } else { &[] };
+    let mut best = None;
+    if !guards.is_empty() || (!index_order.is_empty() && primary_order.is_none()) {
+        for index in database.index_schemas_for_table(table)? {
+            let prefix = index_prefix(index_ordinals(&index), 0, &guards);
+            let bounded = !prefix.equality.is_empty() || !prefix.next.is_empty();
+            let direction =
+                index_direction(index_ordinals(&index), prefix.equality.len(), index_order);
+            if !bounded && (direction.is_none() || primary_order.is_some()) {
+                continue;
             }
-        });
-        let bounded_ordered = ordered_index.and_then(|(index, term)| {
-            index_range(&prefix, &term.column).map(|range| (index, &term.column, range))
-        });
-        let bounded = bounded_ordered.or_else(|| {
-            let (index, column) = prefix.iter().find_map(|comparison| {
-                let column = comparison.column;
-                indexes
-                    .iter()
-                    .find(|index| indexes_column(index, table, column.slot))
-                    .map(|index| (index, column))
-            })?;
-            Some((index, column, index_range(&prefix, column)?))
-        });
-        if let Some((index, column, range)) = bounded {
-            let order = order.filter(|term| term.column.slot == column.slot);
-            let direction = order.map_or(Ordering::Ascending, |term| term.direction.clone());
-            let access = secondary(index, column, range, direction);
-            return Ok(Some(ScanChoice { access, predicate, ordered: order.is_some() }));
+            // Prefer a bounded path over an unbounded ordered scan, then
+            // use sort coverage and the usable prefix as tie breakers.
+            let score = (bounded, direction.is_some(), prefix.score());
+            if best.as_ref().is_none_or(|(current, _, _)| score > *current)
+                && let Some(range) = literal_range(prefix)
+            {
+                let ordered = direction.is_some();
+                let direction = direction.unwrap_or(Ordering::Ascending);
+                best = Some((score, Access::Secondary { index, range, direction }, ordered));
+            }
         }
     }
-
-    // Do not discard a bounded path just to avoid a sort. Use an unbounded
-    // ordered scan only after looking for predicate bounds.
-    let (access, ordered) = if let Some(term) = primary_order {
+    let (access, ordered) = if let Some((_, access, ordered)) = best {
+        (access, ordered)
+    } else if let Some(term) = primary_order {
         (Access::Primary { range, direction: term.direction.clone() }, true)
-    } else if let Some((index, term)) = ordered_index {
-        (secondary(index, &term.column, IndexValueRange::default(), term.direction.clone()), true)
     } else {
         (Access::Full, false)
     };
     Ok(Some(ScanChoice { access, predicate, ordered }))
 }
 
-fn secondary(
-    index: &IndexSchema,
-    column: &Column,
-    range: IndexValueRange,
-    direction: Ordering,
-) -> Access {
-    Access::Secondary { index: index.clone(), column: column.to_string(), range, direction }
+fn index_ordinals(index: &IndexSchema) -> impl Iterator<Item = usize> + Clone {
+    index.columns.iter().map(|key| key.source_column_ordinal)
 }
 
-fn indexes_column(index: &IndexSchema, table: &TableSchema, slot: usize) -> bool {
-    matches!(index.columns.as_slice(), [key] if key.source_column_ordinal == slot)
-        && index.table_id == table.table_id
+fn index_direction(
+    keys: impl Iterator<Item = usize> + Clone,
+    fixed: usize,
+    order: &[SortTerm],
+) -> Option<Ordering> {
+    let prefix = keys.clone().take(fixed);
+    let mut terms =
+        order.iter().filter(|term| !prefix.clone().any(|slot| slot == term.column.slot));
+    let Some(first) = terms.next() else {
+        // If every ORDER BY column is fixed, all rows tie.
+        return order.first().map(|term| term.direction.clone());
+    };
+    let mut suffix = keys.skip(fixed);
+    std::iter::once(first)
+        .chain(terms)
+        .all(|term| {
+            // Nullable index keys do not use SQL's NULLS-first ascending order.
+            term.direction == first.direction
+                && !term.column.nullable
+                && suffix.next() == Some(term.column.slot)
+        })
+        .then(|| first.direction.clone())
 }
 
 fn has_primary_key(table: &TableSchema) -> bool {
     table.integer_primary_key() == Some(0)
 }
 
-pub fn table_filter(table: &TableSchema, predicate: Option<Expr>) -> Option<TableFilter> {
+pub fn mutation_input(
+    database: &Database,
+    table: &TableSchema,
+    predicate: Option<Expr>,
+) -> Result<Option<MutationInput>, PlannerError> {
+    Ok(select_access(database, table, predicate, &[])?
+        .map(|ScanChoice { access, predicate, .. }| MutationInput { access, predicate }))
+}
+
+fn primary_filter(
+    table: &TableSchema,
+    predicate: Option<Expr>,
+) -> Option<(TableKeyRange, Option<Expr>)> {
     match predicate {
         Some(Expr::Literal(Value::Boolean(false))) => None,
         None | Some(Expr::Literal(Value::Boolean(true))) => {
-            Some(TableFilter { range: TableKeyRange::unbounded(), predicate: None })
+            Some((TableKeyRange::unbounded(), None))
         }
         Some(predicate) if has_primary_key(table) => {
             let (range, predicate) = primary_prefix(predicate);
-            (!range.is_empty()).then_some(TableFilter { range, predicate })
+            (!range.is_empty()).then_some((range, predicate))
         }
-        predicate => Some(TableFilter { range: TableKeyRange::unbounded(), predicate }),
+        predicate => Some((TableKeyRange::unbounded(), predicate)),
     }
 }
 
@@ -174,30 +191,51 @@ fn visit_conjuncts<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr) -> bool)
     }
 }
 
-fn index_range(prefix: &[Comparison<'_>], column: &Column) -> Option<IndexValueRange> {
-    let mut range = None;
-    for comparison in prefix.iter().filter(|part| part.column.slot == column.slot) {
-        let range = range.get_or_insert_with(IndexValueRange::default);
-        let value = comparison.value.as_ref();
-        match comparison.kind {
-            KeyComparison::Equal => {
-                range.intersect_lower(value.clone(), true).ok()?;
-                range.intersect_upper(value.clone(), true).ok()?;
-            }
-            KeyComparison::Lower(inclusive) => {
-                range.intersect_lower(value.clone(), inclusive).ok()?
-            }
-            KeyComparison::Upper(inclusive) => {
-                range.intersect_upper(value.clone(), inclusive).ok()?
-            }
-        }
-    }
-    range
+struct IndexPrefix<T> {
+    equality: Vec<T>,
+    next: Vec<T>,
 }
 
-struct Comparison<'a> {
+impl<T> IndexPrefix<T> {
+    fn score(&self) -> (usize, bool) {
+        (self.equality.len(), !self.next.is_empty())
+    }
+}
+
+// Only consecutive leading key columns can constrain the scan. Use one
+// equality per column; unconsumed terms (including contradictory terms) are
+// still checked by the original predicate in its original evaluation order.
+fn index_prefix<'g, 'a, K>(
+    ordinals: impl IntoIterator<Item = usize>,
+    start: usize,
+    guards: &'g [Comparison<'a, K>],
+) -> IndexPrefix<&'g Comparison<'a, K>> {
+    let mut prefix = IndexPrefix { equality: Vec::new(), next: Vec::new() };
+    for ordinal in ordinals {
+        let slot = start + ordinal;
+        let mut terms = guards.iter().filter(|part| part.column.slot == slot);
+        if let Some(equal) = terms.clone().find(|part| part.kind.is_equality()) {
+            prefix.equality.push(equal);
+        } else {
+            prefix.next.extend(&mut terms);
+            break;
+        }
+    }
+    prefix
+}
+
+fn literal_range(prefix: IndexPrefix<&Comparison<'_>>) -> Option<IndexTupleRange> {
+    let mut next = IndexValueRange::default();
+    for part in prefix.next {
+        part.kind.constrain_next(&mut next, part.value.as_ref().clone()).ok()?;
+    }
+    let equality = prefix.equality.into_iter().map(|part| part.value.as_ref().clone()).collect();
+    Some(IndexTupleRange { equality, next })
+}
+
+struct Comparison<'a, K = Cow<'a, Value>> {
     column: &'a Column,
-    value: Cow<'a, Value>,
+    value: K,
     kind: KeyComparison,
 }
 

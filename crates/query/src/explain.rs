@@ -5,7 +5,7 @@ use std::fmt::{self, Display};
 use crate::plan::{
     Access, Assignment, Join, JoinAccess, KeyComparison, Mutation, Plan, Probe, SortTerm, Source,
 };
-use crate::relational::TableKeyRange;
+use crate::relational::{IndexSchema, IndexTupleRange, TableKeyRange};
 use crate::sql_parser::parser::stmt::select::Ordering;
 
 pub fn describe(plan: &Plan) -> String {
@@ -48,20 +48,7 @@ impl Display for Pipeline<'_> {
                         for join in joins.iter().rev() {
                             line(format_args!("{}", NestedLoop(join)))?;
                         }
-                        match access {
-                            Access::Full => {
-                                line(format_args!("FullTableScan table={}", table.name))
-                            }
-                            Access::Primary { range, direction } => {
-                                line(format_args!("{}", Primary(&table.name, range, direction)))
-                            }
-                            Access::Secondary { index, column, range, direction } => {
-                                line(format_args!(
-                                    "SecondaryIndexScan table={} index={} column={column} range=[{range}] direction={direction}",
-                                    table.name, index.name,
-                                ))
-                            }
-                        }
+                        line(format_args!("{}", Scan(&table.name, access)))
                     }
                 }
             }
@@ -78,11 +65,7 @@ impl Display for Pipeline<'_> {
                 if let Some(predicate) = &input.predicate {
                     line(format_args!("Filter predicate={predicate}"))?;
                 }
-                if input.range == TableKeyRange::unbounded() {
-                    line(format_args!("FullTableScan table={name}"))
-                } else {
-                    line(format_args!("{}", Primary(name, &input.range, &Ordering::Ascending)))
-                }
+                line(format_args!("{}", Scan(name, &input.access)))
             }
             // Binding only calls describe for SELECT, UPDATE and DELETE.
             _ => Err(fmt::Error),
@@ -111,12 +94,18 @@ impl Display for NestedLoop<'_> {
                 write!(f, " inner={name} probe=[{probe}]")?;
             }
             JoinAccess::Secondary { index, probe } => {
-                let name = if probe.kind.is_equality() {
+                let name = if probe.equality.len() == index.columns.len() {
                     "SecondaryIndexLookup"
                 } else {
                     "SecondaryIndexScan"
                 };
-                write!(f, " inner={name} index={} probe=[{probe}]", index.name)?;
+                write!(
+                    f,
+                    " inner={name} index={} prefix=[{}] next=[{}]",
+                    index.name,
+                    List(&probe.equality),
+                    List(&probe.next)
+                )?;
             }
         }
         if let Some(predicate) = &join.predicate {
@@ -139,12 +128,53 @@ impl Display for Probe {
     }
 }
 
+struct Scan<'a>(&'a str, &'a Access);
+
+impl Display for Scan<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(table, access) = self;
+        match access {
+            Access::Full => write!(f, "FullTableScan table={table}"),
+            Access::Primary { range, direction } => Primary(table, range, direction).fmt(f),
+            Access::Secondary { index, range, direction } => {
+                Secondary(table, index, range, direction).fmt(f)
+            }
+        }
+    }
+}
+
 struct Primary<'a>(&'a str, &'a TableKeyRange, &'a Ordering);
 
 impl Display for Primary<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(table, range, direction) = self;
         write!(f, "PrimaryKeyRangeScan table={table} range=[{range}] direction={direction}")
+    }
+}
+
+struct Secondary<'a>(&'a str, &'a IndexSchema, &'a IndexTupleRange, &'a Ordering);
+
+impl Display for Secondary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(table, index, range, direction) = self;
+        let name = if range.equality.len() == index.columns.len() {
+            "SecondaryIndexLookup"
+        } else {
+            "SecondaryIndexScan"
+        };
+        write!(f, "{name} table={table} index={} columns=[", index.name)?;
+        for (i, key) in index.columns.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(&key.column.name)?;
+        }
+        write!(
+            f,
+            "] prefix=[{}] next=[{}] direction={direction}",
+            List(&range.equality),
+            range.next
+        )
     }
 }
 
