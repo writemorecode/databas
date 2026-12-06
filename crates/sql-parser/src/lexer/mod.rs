@@ -132,6 +132,18 @@ impl<'a> Iterator for Lexer<'a> {
             ',' => return tok(TokenKind::Comma),
             '.' => return tok(TokenKind::Dot),
             ';' => return tok(TokenKind::Semicolon),
+            '?' => return tok(TokenKind::AnonymousParameter),
+            '$' => {
+                let digits = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                let length = self.rest.len() - digits.len();
+                let index = self.rest[..length].parse();
+                self.position += length;
+                self.rest = digits;
+                return match index {
+                    Ok(index) => tok(TokenKind::NumberedParameter(index)),
+                    Err(_) => Some(Err(SQLError::new(SQLErrorKind::InvalidParameterIndex, c_at))),
+                };
+            }
 
             c => {
                 return Some(Err(SQLError::new(

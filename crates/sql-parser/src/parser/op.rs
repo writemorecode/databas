@@ -16,7 +16,7 @@ impl<'a> TryFrom<Token<'a>> for Op {
             TokenKind::Minus => Op::Sub,
             TokenKind::Asterisk => Op::Mul,
             TokenKind::Slash => Op::Div,
-            TokenKind::EqualsEquals => Op::EqualsEquals,
+            TokenKind::Equals | TokenKind::EqualsEquals => Op::EqualsEquals,
             TokenKind::NotEquals => Op::NotEquals,
             TokenKind::LessThan => Op::LessThan,
             TokenKind::GreaterThan => Op::GreaterThan,

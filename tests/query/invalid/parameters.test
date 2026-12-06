@@ -1,0 +1,7 @@
+case rejects_invalid_unicode_parameter
+sql
+  SELECT ?, ?;
+params
+  1
+  "\u{D800}"
+expect ok

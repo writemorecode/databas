@@ -1,0 +1,143 @@
+case binds_typed_values_in_dml_and_reads
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT NULLABLE);
+expect schema
+
+sql
+  INSERT INTO items (id, label) VALUES ($2, $1), (?, $1);
+params
+  "can't'; DELETE FROM items; -- \0é"
+  1
+  2
+expect affected 2
+
+sql
+  SELECT a.label, $1 + $1 FROM items AS a JOIN items AS b ON b.id = $1 WHERE a.id = b.id;
+params
+  1
+expect rows
+  ["label", "($1 + $1)"]
+  ["can't'; DELETE FROM items; -- \0é", 2]
+
+sql
+  UPDATE items SET label = $2 WHERE id = $1;
+params
+  1
+  null
+expect affected 1
+
+sql
+  SELECT label FROM items WHERE id == ?;
+params
+  1
+expect rows
+  ["label"]
+  [null]
+
+sql
+  INSERT INTO items (id, label) VALUES ($1, $2);
+params
+  "3"
+  "can't'; DELETE FROM items; -- \0é"
+expect execution error
+  storage error: constraint violation: column id expects Integer, got text
+
+sql
+  DELETE FROM items WHERE id = ?;
+params
+  1
+expect affected 1
+
+sql
+  SELECT label FROM items;
+params
+expect rows
+  ["label"]
+  ["can't'; DELETE FROM items; -- \0é"]
+
+case validates_request_parameter_shape_before_any_statement_or_command_runs
+sql
+  CREATE TABLE items (id INT PRIMARY KEY);
+expect schema
+
+sql
+  INSERT INTO items (id) VALUES (10); BEGIN; SELECT $1, $2;
+params
+  1
+expect parameter error
+  expected 2 parameter values, got 1
+
+sql
+  COMMIT;
+expect session error
+  no active transaction
+
+sql
+  SELECT id FROM items;
+expect rows
+  ["id"]
+
+sql
+  BEGIN; INSERT INTO items (id) VALUES (20);
+expect affected 1
+
+sql
+  COMMIT; SELECT $2;
+params
+  null
+  null
+expect parameter error
+  parameter positions must be contiguous: $1 is not referenced
+
+sql
+  COMMIT; SELECT '$1', '?'; /* $9 */
+params
+  null
+expect parameter error
+  expected 0 parameter values, got 1
+
+sql
+  COMMIT; SELECT $0;
+expect parse error
+  Error at position 15: Parameter index must be a positive integer in range.
+
+sql
+  COMMIT; SELECT ?;
+expect parameter error
+  expected 1 parameter values, got 0
+
+sql
+  ROLLBACK;
+expect command
+
+sql
+  SELECT id FROM items;
+expect rows
+  ["id"]
+
+sql
+  BEGIN; INSERT INTO items (id) VALUES (?); COMMIT; SELECT id FROM items WHERE id = ?;
+params
+  4
+  4
+expect rows
+  ["id"]
+  [4]
+
+case binds_fixture_scalar_types_in_named_session_and_saves_result
+sql reader
+  SELECT ?, ?, ?, ?, ?, ?, ?;
+params
+  true
+  false
+  -2147483648
+  -2.5
+  1E2
+  18446744073709551615u
+  "quote: \"\' slash: \\ tab: \t return: \r newline: \n nul: \0 ascii: \x41 unicode: \u{1F_980}"
+save scalars
+
+check scalars
+expect rows
+  ["$1", "$2", "$3", "$4", "$5", "$6", "$7"]
+  [true, false, -2147483648, -2.5, 100.0, 18446744073709551615u, "quote: \"' slash: \\ tab: \t return: \r newline: \n nul: \0 ascii: A unicode: 🦀"]

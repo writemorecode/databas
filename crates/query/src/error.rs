@@ -43,6 +43,8 @@ pub enum PlannerError {
     OrderByTermCount { terms: usize },
     #[error("unsupported statement: {statement}")]
     UnsupportedStatement { statement: String },
+    #[error("no value supplied for parameter ${index}")]
+    UnboundParameter { index: usize },
     #[error("unsupported expression: {expression}")]
     UnsupportedExpression { expression: String },
     #[error("unsupported aggregate function: {function}")]

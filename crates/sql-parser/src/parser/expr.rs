@@ -35,6 +35,8 @@ pub struct ColumnReference<'a> {
 #[derive(Debug, PartialEq)]
 pub enum Expression<'a> {
     Literal(Literal<'a>),
+    /// A one-based position in the parameter list for the SQL request.
+    Parameter(std::num::NonZeroUsize),
     ColumnReference(ColumnReference<'a>),
     UnaryOp((Op, Box<Expression<'a>>)),
     BinaryOp((Box<Expression<'a>>, Op, Box<Expression<'a>>)),
@@ -106,6 +108,7 @@ impl Expression<'_> {
 
         match self {
             Expression::Literal(literal) => write!(f, "{}", literal),
+            Expression::Parameter(index) => write!(f, "${index}"),
             Expression::ColumnReference(reference) => match reference.table {
                 Some(table) => write!(f, "{}.{}", table, reference.column),
                 None => write!(f, "{}", reference.column),

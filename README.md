@@ -66,7 +66,7 @@ chained joins and self-joins with `AS` aliases. For example:
 
 ```sql
 SELECT o.id, c.name
-FROM orders AS o JOIN customers AS c ON o.customer_id == c.id
+FROM orders AS o JOIN customers AS c ON o.customer_id = c.id
 ORDER BY o.id;
 ```
 
@@ -75,6 +75,36 @@ secondary index for a safe equality or range comparison in `ON`; otherwise it
 scans the table. The first pair can swap scan order to use an index on the
 first table without changing the column order. `EXPLAIN` shows the chosen access
 path. Use `ORDER BY` when result order matters.
+
+### Typed SQL parameters
+
+Use `databas::session::Session::execute_sql_with_params(sql, params)` for an
+embedded session, or `databas::client::Client::execute_with_params(sql, params)`
+over TCP. Both take `&[databas::relational::Value]`; values are bound as data,
+not interpolated into SQL. For example, with either API:
+
+```rust,ignore
+use databas::relational::Value;
+
+let sql = "UPDATE items SET label = $2 WHERE id = $1;";
+let params = [Value::Integer(42), Value::Null];
+session.execute_sql_with_params(sql, &params)?;
+// Or, over TCP: client.execute_with_params(sql, &params)?;
+```
+
+Parameter positions are one-based and shared across the whole SQL request.
+`$1` can be reused; `?` takes the next position after the highest one seen so
+far. Numbered positions can appear out of order, but cannot leave gaps.
+Placeholders work in SELECT expressions, JOIN and WHERE predicates, INSERT
+values, and UPDATE assignments, not in identifiers or LIMIT/OFFSET. `Value::Null`
+uses the engine's existing NULL and column constraint behavior. Both `=` and
+`==` are accepted in equality predicates.
+
+The session checks the entire request's parameter count and positions before
+executing any item, including transaction commands. Other errors still follow
+the ordinary statement transaction policy. The native protocol adds a separate
+parameterized request frame; startup, plain queries, and result frames are
+unchanged. Only requests with nonempty parameter lists require an updated server.
 
 ### Query execution tests
 
@@ -125,13 +155,44 @@ statement error ends the block. The available expectations are:
   A row error appears as `error: MESSAGE` in place of its row.
 - `expect plan` compares the plan returned by `EXPLAIN`.
 - `expect parse error`, `expect planning error`, `expect execution error`,
-  `expect transaction error`, `expect session error`, and `expect io error`
-  compare the error message in an indented block.
+  `expect transaction error`, `expect session error`, `expect parameter error`,
+  and `expect io error` compare the error message in an indented block.
 
 Use `sql SESSION` to run a block in another session on the same database.
 The `stop` directive stops new lock requests for the case. A SQL block can
 end with `save NAME` to hold its successful output for a later `check NAME`
 followed by an `expect` block.
+
+To bind typed SQL parameters, put `params` after the indented `sql` or
+`sql SESSION` block and before `expect` or `save`. Indent each supplied value
+by two spaces on its own line, in parameter position order. Values are passed
+as data, not interpolated into SQL. An empty `params` block supplies no values.
+The session, not the fixture parser, checks the count and positions, so
+fixtures can assert `expect parameter error` for a malformed request.
+
+```text
+case parameter_values
+sql
+  SELECT $2, $1, ?;
+params
+  "hello\0\u{1F980}"
+  -2.5e1
+  42u
+expect rows
+  ["$2", "$1", "$3"]
+  [-25.0, "hello\0🦀", 42u]
+```
+
+Parameter values are lowercase `null`, `true`, or `false`; decimal `i32`
+(e.g. `-12`); finite `f32` with a decimal point or exponent (e.g. `2.0`, `1e3`);
+decimal `u64` with a lowercase `u` suffix; or double-quoted TEXT. Strings
+support literal Unicode and Rust-style escapes: `\0`, `\n`, `\r`, `\t`, `\\`,
+`\"`, `\'`, `\xNN` (ASCII), and `\u{...}` (Unicode scalar value).
+
+Invalid fixture values are runner errors, not SQL errors. To reproduce one,
+run `cargo test --test query -- --file tests/query/invalid/parameters.test`.
+It must fail at `tests/query/invalid/parameters.test:6` because the Unicode
+escape is not a scalar value.
 
 ### Database file format
 

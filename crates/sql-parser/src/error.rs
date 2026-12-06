@@ -25,6 +25,7 @@ pub enum SQLErrorKind<'a> {
     ExpectedOther { expected: TokenKind<'a> },
     InvalidCharacter { c: char },
     InvalidNumber,
+    InvalidParameterIndex,
     InvalidOperator { op: TokenKind<'a> },
     InvalidPrefixOperator { op: TokenKind<'a> },
     InvalidDataType { got: TokenKind<'a> },
@@ -49,6 +50,9 @@ impl Display for SQLErrorKind<'_> {
             }
             SQLErrorKind::InvalidNumber => {
                 write!(f, "Invalid numeric literal")
+            }
+            SQLErrorKind::InvalidParameterIndex => {
+                write!(f, "Parameter index must be a positive integer in range")
             }
             SQLErrorKind::UnexpectedEnd => {
                 write!(f, "Unexpected end of input")
