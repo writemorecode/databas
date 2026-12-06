@@ -77,6 +77,7 @@ pub fn compile(
                 name: query.index_name.to_owned(),
                 table: table.name,
                 columns,
+                unique: query.unique,
             }))
         }
         // DROP target resolution is performed under the DDL gate.

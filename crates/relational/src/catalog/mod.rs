@@ -328,6 +328,7 @@ impl<'db> Catalog<'db> {
         name: &str,
         table: &TableSchema,
         columns: &[&str],
+        unique: bool,
     ) -> RelationalResult<IndexMeta> {
         if columns.is_empty() {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::EmptyIndexColumns));
@@ -386,7 +387,7 @@ impl<'db> Catalog<'db> {
             name: name.into(),
             table_id: table.table_id,
             root_page_id: root.into(),
-            unique: false,
+            unique,
         };
         transaction.insert(
             SYS_INDEXES_ROOT_PAGE_ID.try_into()?,
@@ -399,7 +400,7 @@ impl<'db> Catalog<'db> {
                 index_id,
                 name: name.into(),
                 table_id: table.table_id,
-                unique: false,
+                unique,
                 columns,
             },
             root,

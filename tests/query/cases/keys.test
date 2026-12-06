@@ -86,3 +86,69 @@ sql
   UPDATE shipments SET depot = 'other';
 expect planning error
   cannot update primary key column: depot
+
+case unique_secondary_indexes_backfill_and_maintain_opaque_row_locators
+sql
+  CREATE TABLE events (code TEXT, label TEXT);
+  INSERT INTO events (code, label) VALUES ('a', 'first'), ('a', 'second'), ('ab', 'third');
+expect ok
+
+sql
+  CREATE UNIQUE INDEX events_code ON events (code);
+expect execution error
+  storage error: constraint violation: duplicate key
+
+sql
+  DELETE FROM events WHERE label == 'second';
+  CREATE UNIQUE INDEX events_code ON events (code);
+expect schema
+
+sql
+  SELECT unique FROM sys_indexes WHERE name == 'events_code';
+expect rows
+  ["unique"]
+  [true]
+
+sql
+  SELECT label FROM events WHERE code == 'a';
+expect rows
+  ["label"]
+  ["first"]
+
+sql
+  INSERT INTO events (code, label) VALUES ('new', 'rolled back'), ('ab', 'duplicate');
+expect execution error
+  storage error: constraint violation: duplicate key
+
+sql
+  UPDATE events SET code = 'ab' WHERE code == 'a';
+expect execution error
+  storage error: constraint violation: duplicate key
+
+sql
+  SELECT * FROM events WHERE code >= 'a' AND code < 'new' ORDER BY code DESC;
+expect rows
+  ["code", "label"]
+  ["ab", "third"]
+  ["a", "first"]
+
+sql
+  SELECT * FROM events WHERE code == 'new';
+expect rows
+  ["code", "label"]
+
+sql
+  UPDATE events SET code = 'new' WHERE code == 'a';
+expect affected 1
+
+sql
+  DELETE FROM events WHERE code == 'ab';
+  INSERT INTO events (code, label) VALUES ('ab', 'reused');
+expect affected 1
+
+sql
+  SELECT * FROM events WHERE code > 'a' ORDER BY code;
+expect rows
+  ["code", "label"]
+  ["ab", "reused"]
+  ["new", "first"]

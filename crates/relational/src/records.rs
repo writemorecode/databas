@@ -173,20 +173,27 @@ fn entry_key<'a>(
     len: usize,
     value: impl Fn(usize) -> Option<ValueRef<'a>>,
 ) -> RelationalResult<Vec<u8>> {
+    let mut has_null = false;
     let mut encoded = encode_index(
         index.columns.len(),
         index.columns.iter().map(|column| {
             let ordinal = column.source_column_ordinal;
-            value(ordinal).ok_or_else(|| {
+            let value = value(ordinal).ok_or_else(|| {
                 std::io::Error::other(format!(
                     "index {} references source column ordinal {ordinal}, but row has {len} values",
                     index.name,
                 ))
-            })
+            })?;
+            has_null |= matches!(value, ValueRef::Null);
+            Ok(value)
         }),
     )
     .map_err(|e| invalid_record(table, key, e.to_string()))?;
-    encoded.extend_from_slice(key);
+    // Non-NULL unique tuples use the tuple alone, letting the byte tree
+    // reject a second entry atomically. The locator is always in the value.
+    if !index.unique || has_null {
+        encoded.extend_from_slice(key);
+    }
     Ok(encoded)
 }
 

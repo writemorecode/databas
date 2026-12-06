@@ -41,9 +41,13 @@ pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
                         statement.create_table(&name, schema)?;
                     }
                 }
-                SchemaChange::CreateIndex { name, table, columns } => {
+                SchemaChange::CreateIndex { name, table, columns, unique } => {
                     let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
-                    statement.create_index(&name, &table, &columns)?;
+                    if unique {
+                        statement.create_unique_index(&name, &table, &columns)?;
+                    } else {
+                        statement.create_index(&name, &table, &columns)?;
+                    }
                 }
                 SchemaChange::DropTable(name) => statement.drop_table(&name)?,
                 SchemaChange::DropIndex(name) => statement.drop_index(&name)?,

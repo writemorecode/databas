@@ -93,7 +93,7 @@ pub struct IndexSchema {
     pub name: String,
     /// Table object id that this index belongs to.
     pub table_id: CatalogId,
-    /// Whether duplicate key tuples are rejected.
+    /// Whether duplicate key tuples without NULL components are rejected.
     pub unique: bool,
     /// Ordered key columns stored in the index.
     pub columns: Vec<IndexColumnSchema>,

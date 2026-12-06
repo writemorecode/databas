@@ -96,9 +96,30 @@ impl<'db> Statement<'db> {
         table_name: &str,
         columns: &[&str],
     ) -> RelationalResult<IndexSchema> {
+        self.create_secondary_index(name, table_name, columns, false)
+    }
+
+    /// Creates a unique secondary index and backfills existing rows. Tuples
+    /// containing any NULL are distinct for uniqueness purposes.
+    pub fn create_unique_index(
+        &mut self,
+        name: &str,
+        table_name: &str,
+        columns: &[&str],
+    ) -> RelationalResult<IndexSchema> {
+        self.create_secondary_index(name, table_name, columns, true)
+    }
+
+    fn create_secondary_index(
+        &mut self,
+        name: &str,
+        table_name: &str,
+        columns: &[&str],
+        unique: bool,
+    ) -> RelationalResult<IndexSchema> {
         self.require_ddl()?;
         let table = self.catalog.table(table_name)?;
-        let index = self.catalog.create_index(name, &table.schema, columns)?;
+        let index = self.catalog.create_index(name, &table.schema, columns, unique)?;
         backfill(self.catalog, &table, &index)?;
         Ok(index.schema)
     }

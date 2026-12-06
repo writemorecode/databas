@@ -265,7 +265,12 @@ impl<'a> Parser<'a> {
                 Ok(Statement::CreateTable(self.parse_create_table_query()?))
             }
             TokenKind::Keyword(Keyword::Index) => {
-                Ok(Statement::CreateIndex(self.parse_create_index_query()?))
+                Ok(Statement::CreateIndex(self.parse_create_index_query(false)?))
+            }
+            // Contextual so the existing sys_indexes.unique column is still an identifier.
+            TokenKind::Identifier(word) if word.eq_ignore_ascii_case("UNIQUE") => {
+                self.lexer.expect_token(TokenKind::Keyword(Keyword::Index))?;
+                Ok(Statement::CreateIndex(self.parse_create_index_query(true)?))
             }
             other => Err(SQLError::new(SQLErrorKind::Other(other), token.offset)),
         }

@@ -187,3 +187,72 @@ fn composite_primary_keys_remain_ordered_and_clustered_across_reopen() -> Relati
         Ok(())
     })
 }
+
+#[test]
+fn unique_composite_index_keeps_null_tuples_distinct_and_rolls_back_conflicts()
+-> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.db.transact(Mode::Ddl, &[], |s| {
+        s.create_table(
+            "items",
+            TupleSchema {
+                columns: vec![
+                    column("id", Type::Integer, false, true),
+                    column("warehouse", Type::Text, false, false),
+                    column("code", Type::Integer, true, false),
+                ],
+            },
+        )
+    })?;
+    let item = |n, warehouse, code| [Value::Integer(n), text(warehouse), code];
+    let original = [
+        item(1, "north", Value::Null),
+        item(2, "north", Value::Null),
+        item(3, "north", Value::Integer(3)),
+        item(4, "south", Value::Integer(3)),
+    ];
+    let write = locks(&table, LockMode::Exclusive);
+    fixture.db.transact(Mode::Ordinary, &write, |s| {
+        for row in &original {
+            s.insert(&table, row)?;
+        }
+        Ok::<_, RelationalError>(())
+    })?;
+    let index = fixture.db.transact(Mode::Ddl, &[], |s| {
+        s.create_unique_index("warehouse_code", "items", &["warehouse", "code"])
+    })?;
+    let mut tx = fixture.db.begin(Mode::Ordinary)?;
+    tx.statement(Mode::Ordinary, &write, |s| s.update(&table, 3, &original[2]))?;
+    assert!(matches!(
+        tx.statement(Mode::Ordinary, &write, |s| {
+            s.insert(&table, &item(5, "east", Value::Integer(3)))?;
+            s.update(&table, 4, &item(4, "north", Value::Integer(3)))
+        }),
+        Err(RelationalError::Constraint(ConstraintError::DuplicateKey))
+    ));
+    tx.statement(Mode::Ordinary, &write, |s| {
+        let rows = s
+            .table_scan(&table, Default::default(), Forward)?
+            .map(|r| r.map(|r| r.values))
+            .collect::<RelationalResult<Vec<_>>>()?;
+        assert_eq!(rows, original);
+        s.delete(&table, 3)?;
+        s.update(&table, 4, &item(4, "north", Value::Integer(3)))
+    })?;
+    tx.rollback()?;
+    drop(tx);
+    let fixture = fixture.reopen()?;
+    assert_eq!(fixture.db.index_schemas_for_table(&table)?, std::slice::from_ref(&index));
+    assert!(index.unique);
+    fixture.db.transact(Mode::Ordinary, &write, |s| {
+        let rows = s
+            .index_scan(&table, &index, &Default::default(), Forward)?
+            .map(|r| r.map(|r| r.values))
+            .collect::<RelationalResult<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [original[2].clone(), original[0].clone(), original[1].clone(), original[3].clone()]
+        );
+        Ok(())
+    })
+}
