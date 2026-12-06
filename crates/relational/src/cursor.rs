@@ -1,18 +1,24 @@
 //! Key encoding and ordered traversal over storage trees.
 
-use std::ops::Bound;
-
-use crate::storage::{Direction, Record};
+use crate::storage::Direction;
 use crate::{
-    CorruptionComponent, CorruptionError, CorruptionKind, RelationalError, RelationalResult,
-    ScanDirection, TableKey, Value,
+    CatalogId, CorruptionComponent, CorruptionError, CorruptionKind, RelationalError,
+    RelationalResult, ScanDirection, TableKey, Value,
 };
 
 /// A row owns its decoded values and does not hold a storage page pin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
-    pub key: TableKey,
+    pub locator: RowLocator,
     pub values: Vec<Value>,
+}
+
+/// Opaque identity of a stored row, valid only for the table incarnation it
+/// came from. Locators for rolled-back inserts must not be used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RowLocator {
+    pub(crate) table_id: CatalogId,
+    pub(crate) key: Vec<u8>,
 }
 
 pub type EncodedTableKey = [u8; size_of::<TableKey>()];
@@ -24,12 +30,6 @@ pub fn encode_table_key(key: TableKey) -> EncodedTableKey {
 pub fn decode_table_key(key: &[u8]) -> RelationalResult<TableKey> {
     decode_key(key, CorruptionComponent::TableRecord, |actual| {
         CorruptionKind::InvalidTableKeyLength { actual }
-    })
-}
-
-pub fn index_target(entry: &Record) -> RelationalResult<TableKey> {
-    decode_key(entry.value(), CorruptionComponent::IndexEntry, |actual| {
-        CorruptionKind::InvalidIndexTableKeyValueLength { actual }
     })
 }
 
@@ -47,13 +47,6 @@ fn decode_key(
     })?;
     Ok(TableKey::from_be_bytes(key) ^ TableKey::MIN)
 }
-
-pub fn append_table_key(mut index_key: Vec<u8>, key: TableKey) -> Vec<u8> {
-    index_key.extend_from_slice(&encode_table_key(key));
-    index_key
-}
-
-pub type KeyRange<K> = (Bound<K>, Bound<K>);
 
 pub fn storage_direction(direction: ScanDirection) -> Direction {
     match direction {

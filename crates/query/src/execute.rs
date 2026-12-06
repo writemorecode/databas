@@ -33,8 +33,13 @@ pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
         }
         Plan::Schema(change) => {
             match change {
-                SchemaChange::CreateTable { name, schema } => {
-                    statement.create_table(&name, schema)?;
+                SchemaChange::CreateTable { name, schema, primary_key } => {
+                    if let Some(columns) = primary_key {
+                        let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
+                        statement.create_table_with_primary_key(&name, schema, &columns)?;
+                    } else {
+                        statement.create_table(&name, schema)?;
+                    }
                 }
                 SchemaChange::CreateIndex { name, table, columns } => {
                     let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
@@ -169,10 +174,10 @@ fn mutate(
     // later predicate failure does not mask an earlier mutation error.
     let count = match mutation {
         Mutation::Delete => {
-            let keys = rows.map(|row| row.map(|row| row.key)).collect::<Vec<_>>();
-            let count = keys.len();
-            for key in keys {
-                statement.delete(table, key?)?;
+            let locators = rows.map(|row| row.map(|row| row.locator)).collect::<Vec<_>>();
+            let count = locators.len();
+            for locator in locators {
+                statement.delete_row(table, &locator?)?;
             }
             count
         }
@@ -181,7 +186,7 @@ fn mutate(
             let count = rows.len();
             let mut replacements = Vec::with_capacity(assignments.len());
             for row in rows {
-                let Row { key, mut values } = row?;
+                let Row { locator, mut values } = row?;
                 // Every assignment reads the original row, not the result of
                 // an earlier assignment in this SET list.
                 for assignment in &assignments {
@@ -199,7 +204,7 @@ fn mutate(
                 for (assignment, value) in assignments.iter().zip(replacements.drain(..)) {
                     values[assignment.column.slot] = value;
                 }
-                statement.update(table, key, &values)?;
+                statement.update_row(table, &locator, &values)?;
             }
             count
         }

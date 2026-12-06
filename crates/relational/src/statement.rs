@@ -7,13 +7,18 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::catalog::{Catalog, IndexMeta, TableMeta, is_system_table};
-use crate::cursor::{decode_table_key, encode_table_key, index_target, storage_direction};
-use crate::records::{RowChange, backfill, change_row, decode_record, invalid_record, prepare_row};
+use crate::cursor::{encode_table_key, storage_direction};
+use crate::keys::{declared_key, is_row_key};
+use crate::records::{
+    RowChange, allocate_row_id, backfill, change_row, decode_record, invalid_record, prepare_row,
+    row_bounds,
+};
 use crate::storage::{KeyBounds, Transaction};
 use crate::{
-    IndexSchema, IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError,
-    RelationalResult, Row, ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange,
-    TableSchema, TupleSchema, Value,
+    CorruptionComponent, CorruptionError, CorruptionKind, IndexSchema, IndexValueRange,
+    InvalidArgumentError, LockError, LockMode, RelationalError, RelationalResult, Row, RowLocator,
+    ScanDirection, TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema, TupleSchema,
+    Value,
 };
 
 struct ResolvedTable {
@@ -65,9 +70,23 @@ impl<'db> Statement<'db> {
         Ok(self.indexes(&table)?.iter().map(|index| index.schema.clone()).collect())
     }
 
+    /// Creates a table, taking any flagged primary-key columns in row order.
+    /// With no declared key, the engine allocates a hidden row ID per insert.
     pub fn create_table(&mut self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
         self.require_ddl()?;
-        self.catalog.create_table(name, row)
+        self.catalog.create_table(name, row, None)
+    }
+
+    /// Creates a table with an explicit, ordered primary key. The row schema
+    /// must not also mark any columns as primary keys.
+    pub fn create_table_with_primary_key(
+        &mut self,
+        name: &str,
+        row: TupleSchema,
+        key_columns: &[&str],
+    ) -> RelationalResult<TableSchema> {
+        self.require_ddl()?;
+        self.catalog.create_table(name, row, Some(key_columns))
     }
 
     /// Creates a non-unique secondary index and backfills existing rows.
@@ -95,7 +114,8 @@ impl<'db> Statement<'db> {
         self.catalog.drop_index(name)
     }
 
-    /// Streams rows in primary-key order. After a write to the scanned tree,
+    /// Streams rows in primary-key (or hidden row ID) order. Nonempty bounds
+    /// require a single INT primary key. After a write to the scanned tree,
     /// traversal resumes strictly beyond the last emitted key.
     pub fn table_scan<'stmt>(
         &'stmt self,
@@ -104,16 +124,20 @@ impl<'db> Statement<'db> {
         direction: ScanDirection,
     ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
         let table = self.authorize(table, LockMode::Shared)?;
-        let bounds = KeyBounds::new(table_bound(range.lower), table_bound(range.upper));
+        if range.lower.is_some() || range.upper.is_some() {
+            require_integer_key(&table.table.schema)?;
+        }
+        let bounds =
+            row_bounds(&table.table.schema, table_bound(range.lower), table_bound(range.upper));
         let mut scan =
             self.catalog.read_tree(table.table.root)?.scan(bounds, storage_direction(direction));
         Ok(scan_rows(move || {
             let Some(record) = scan.next_record()? else { return Ok(None) };
-            decode_record(&table.table.schema, decode_table_key(record.key())?, &record).map(Some)
+            decode_record(&table.table.schema, &record).map(Some)
         }))
     }
 
-    /// Streams rows in secondary-index order, with primary key as the tiebreaker.
+    /// Streams rows in secondary-index order, with the row locator as the tiebreaker.
     /// Bounded scans require a single-column index and bounds of the indexed
     /// value family (`Value::Char` for CHAR, `Value::Decimal` for DECIMAL).
     /// Decimal bounds are compared at their exact value, not rounded to fit the column.
@@ -143,41 +167,80 @@ impl<'db> Statement<'db> {
         let tree = self.catalog.read_tree(table.table.root)?;
         Ok(scan_rows(move || {
             let Some(entry) = scan.next_record()? else { return Ok(None) };
-            let key = index_target(&entry)?;
-            let record = tree.get(&encode_table_key(key))?.ok_or_else(|| {
+            let key = entry.value();
+            if !is_row_key(&table.table.schema, key) {
+                return Err(RelationalError::Corruption(CorruptionError {
+                    component: CorruptionComponent::IndexEntry,
+                    page_id: None,
+                    kind: CorruptionKind::InvalidIndexRowLocator,
+                }));
+            }
+            let record = tree.get(key)?.ok_or_else(|| {
                 invalid_record(&table.table.schema, key, "index entry references missing table row")
             })?;
-            decode_record(&table.table.schema, key, &record).map(Some)
+            decode_record(&table.table.schema, &record).map(Some)
         }))
     }
 
-    /// Inserts a row. The first value is its explicit integer primary key.
+    /// Inserts a row using its declared primary key or a new transactional row ID.
     pub fn insert(&self, table: &TableSchema, values: &[Value]) -> RelationalResult<()> {
         let table = self.authorize(table, LockMode::Exclusive)?;
-        let (key, values) = prepare_row(&table.table.schema, values)?;
-        change_row(
-            self.catalog,
-            &table.table,
-            self.indexes(&table)?,
-            key,
-            RowChange::Insert(&values),
-        )
+        let schema = &table.table.schema;
+        let values = prepare_row(schema, values)?;
+        let indexes = self.indexes(&table)?;
+        let key = if schema.primary_key.is_empty() {
+            allocate_row_id(self.catalog, &table.table)?.to_vec()
+        } else {
+            declared_key(schema, &values)?
+        };
+        change_row(self.catalog, &table.table, indexes, &key, RowChange::Insert(&values))
     }
 
-    /// Replaces the row with `key`. Its primary key cannot change.
+    /// Replaces a row in a table with a single INT primary key.
     pub fn update(
         &self,
         table: &TableSchema,
         key: TableKey,
         values: &[Value],
     ) -> RelationalResult<()> {
+        self.update_row(table, &integer_locator(table, key)?, values)
+    }
+
+    /// Deletes a row from a table with a single INT primary key.
+    pub fn delete(&self, table: &TableSchema, key: TableKey) -> RelationalResult<()> {
+        self.delete_row(table, &integer_locator(table, key)?)
+    }
+
+    /// Replaces a row found by a scan. Its row ID or declared key cannot change.
+    pub fn update_row(
+        &self,
+        table: &TableSchema,
+        locator: &RowLocator,
+        values: &[Value],
+    ) -> RelationalResult<()> {
         let table = self.authorize(table, LockMode::Exclusive)?;
         let schema = &table.table.schema;
-        let (prepared_key, values) = prepare_row(schema, values)?;
-        if prepared_key != key {
+        let key = locator_key(schema, locator)?;
+        let values = prepare_row(schema, values)?;
+        if !schema.primary_key.is_empty() && declared_key(schema, &values)? != key {
+            let slot = if let [slot] = schema.primary_key.as_slice() {
+                *slot
+            } else {
+                let record =
+                    self.catalog.read_tree(table.table.root)?.get(key)?.ok_or(
+                        RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound),
+                    )?;
+                let old = decode_record(schema, &record)?;
+                schema
+                    .primary_key
+                    .iter()
+                    .copied()
+                    .find(|&slot| old.values.get(slot) != values.get(slot))
+                    .unwrap_or(schema.primary_key[0])
+            };
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::PrimaryKeyUpdate {
                 table: schema.name.clone(),
-                column: schema.row.columns[0].name.clone(),
+                column: schema.row.columns[slot].name.clone(),
             }));
         }
         change_row(
@@ -189,8 +252,10 @@ impl<'db> Statement<'db> {
         )
     }
 
-    pub fn delete(&self, table: &TableSchema, key: TableKey) -> RelationalResult<()> {
+    /// Deletes a row found by a scan.
+    pub fn delete_row(&self, table: &TableSchema, locator: &RowLocator) -> RelationalResult<()> {
         let table = self.authorize(table, LockMode::Exclusive)?;
+        let key = locator_key(&table.table.schema, locator)?;
         change_row(self.catalog, &table.table, self.indexes(&table)?, key, RowChange::Delete)
     }
 
@@ -252,6 +317,29 @@ impl<'db> Statement<'db> {
             move || indexes
         }))
     }
+}
+
+fn require_integer_key(table: &TableSchema) -> RelationalResult<()> {
+    if table.integer_primary_key().is_none() {
+        return Err(RelationalError::InvalidArgument(
+            InvalidArgumentError::IntegerPrimaryKeyRequired { table: table.name.clone() },
+        ));
+    }
+    Ok(())
+}
+
+fn integer_locator(table: &TableSchema, key: TableKey) -> RelationalResult<RowLocator> {
+    require_integer_key(table)?;
+    Ok(RowLocator { table_id: table.table_id, key: encode_table_key(key).to_vec() })
+}
+
+fn locator_key<'a>(table: &TableSchema, locator: &'a RowLocator) -> RelationalResult<&'a [u8]> {
+    if locator.table_id != table.table_id || !is_row_key(table, &locator.key) {
+        return Err(RelationalError::InvalidArgument(InvalidArgumentError::RowLocatorMismatch {
+            table: table.name.clone(),
+        }));
+    }
+    Ok(&locator.key)
 }
 
 fn table_bound(bound: Option<TableKeyBound>) -> Bound<Vec<u8>> {

@@ -1,0 +1,88 @@
+case tables_without_primary_keys_keep_identical_rows_and_hide_their_ids
+sql
+  CREATE TABLE events (message TEXT);
+  INSERT INTO events (message) VALUES ('same'), ('same'), ('other');
+  CREATE INDEX events_message ON events (message);
+expect ok
+
+sql
+  SELECT * FROM events WHERE message == 'same';
+expect rows
+  ["message"]
+  ["same"]
+  ["same"]
+
+sql
+  UPDATE events SET message = 'changed' WHERE message == 'same';
+expect affected 2
+
+sql
+  SELECT * FROM events WHERE message == 'changed';
+expect rows
+  ["message"]
+  ["changed"]
+  ["changed"]
+
+sql
+  DELETE FROM events WHERE message == 'changed';
+expect affected 2
+
+sql
+  SELECT * FROM events;
+expect rows
+  ["message"]
+  ["other"]
+
+case composite_primary_keys_use_declaration_order_not_column_order
+sql
+  CREATE TABLE shipments (item INT, depot TEXT, label TEXT, PRIMARY KEY (depot, item));
+  INSERT INTO shipments (item, depot, label) VALUES (9, 'a', 'first'), (1, 'ab', 'third'), (-2, 'ab', 'second'), (9, 'b', 'last');
+  CREATE INDEX shipments_label ON shipments (label);
+expect ok
+
+sql
+  SELECT * FROM shipments;
+expect rows
+  ["item", "depot", "label"]
+  [9, "a", "first"]
+  [-2, "ab", "second"]
+  [1, "ab", "third"]
+  [9, "b", "last"]
+
+sql
+  SELECT name FROM sys_tables WHERE name == 'shipments';
+expect rows
+  ["name"]
+  ["shipments"]
+
+sql
+  SELECT label FROM shipments WHERE item == 9 ORDER BY depot;
+expect rows
+  ["label"]
+  ["first"]
+  ["last"]
+
+sql
+  INSERT INTO shipments (item, depot, label) VALUES (9, 'a', 'duplicate');
+expect execution error
+  storage error: constraint violation: duplicate key
+
+sql
+  INSERT INTO shipments (item, label) VALUES (5, 'missing');
+expect execution error
+  storage error: constraint violation: column depot does not accept NULL values
+
+sql
+  UPDATE shipments SET label = 'moved' WHERE item == -2 AND depot == 'ab';
+expect affected 1
+
+sql
+  SELECT * FROM shipments WHERE label == 'moved';
+expect rows
+  ["item", "depot", "label"]
+  [-2, "ab", "moved"]
+
+sql
+  UPDATE shipments SET depot = 'other';
+expect planning error
+  cannot update primary key column: depot

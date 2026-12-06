@@ -2,7 +2,7 @@ use std::fmt;
 
 use thiserror::Error;
 
-use crate::{PageId, TableKey};
+use crate::PageId;
 
 /// Corruption detected in an encoded database component.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -30,16 +30,18 @@ pub enum CorruptionComponent {
 pub enum CorruptionKind {
     #[error("table key has invalid length {actual}")]
     InvalidTableKeyLength { actual: usize },
-    #[error("index table-key value has invalid length {actual}")]
-    InvalidIndexTableKeyValueLength { actual: usize },
+    #[error("invalid row locator in index entry")]
+    InvalidIndexRowLocator,
+    #[error("invalid key metadata for table {table}")]
+    InvalidTableKeyMetadata { table: String },
     #[error("missing system catalog root page {page_id}")]
     MissingSystemCatalogRoot { page_id: PageId },
     #[error("unexpected system catalog root page: expected {expected}, got {actual}")]
     UnexpectedSystemCatalogRoot { expected: PageId, actual: PageId },
     #[error("invalid catalog row in {table}: {reason}")]
     InvalidCatalogRow { table: &'static str, reason: String },
-    #[error("invalid table record in {table} key {table_key}: {reason}")]
-    InvalidTableRecord { table: String, table_key: TableKey, reason: String },
+    #[error("invalid table record in {table} at key {table_key:02x?}: {reason}")]
+    InvalidTableRecord { table: String, table_key: Vec<u8>, reason: String },
 }
 
 impl fmt::Display for CorruptionComponent {

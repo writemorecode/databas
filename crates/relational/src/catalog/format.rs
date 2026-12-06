@@ -107,6 +107,8 @@ pub struct TableCatalogRow {
     pub name: String,
     /// Root page id of the table B+-tree.
     pub root_page_id: PageId,
+    /// Private trailing fields for composite-key order. Legacy tuples omit them.
+    pub primary_key_order: Vec<usize>,
 }
 
 /// Decoded row from `sys_indexes`.
@@ -203,6 +205,9 @@ impl fmt::Display for CatalogError {
 impl std::error::Error for CatalogError {}
 
 impl TableCatalogRow {
+    /// Number of fields visible to queries against `sys_tables`.
+    pub const VISIBLE_FIELDS: usize = 3;
+
     /// Serializes this catalog row without cloning its name.
     pub fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
         let values = [
@@ -210,16 +215,29 @@ impl TableCatalogRow {
             ValueRef::String(&self.name),
             ValueRef::UnsignedInteger(self.root_page_id),
         ];
+        if self.primary_key_order.is_empty() {
+            return encode_refs(&values);
+        }
+        let mut values = values.to_vec();
+        values.extend(
+            self.primary_key_order.iter().map(|&slot| ValueRef::UnsignedInteger(slot as u64)),
+        );
         encode_refs(&values)
     }
 
-    /// Decodes a `sys_tables` storage tuple.
+    /// Decodes a `sys_tables` storage tuple with optional private fields.
     pub fn decode(tuple: &[ValueRef<'_>]) -> Result<Self, CatalogError> {
-        expect_field_count(tuple, 3)?;
         Ok(Self {
             table_id: expect_integer(tuple, 0)?,
             name: expect_string(tuple, 1)?.to_owned(),
             root_page_id: expect_unsigned(tuple, 2)?,
+            primary_key_order: (Self::VISIBLE_FIELDS..tuple.len())
+                .map(|index| {
+                    usize::try_from(expect_unsigned(tuple, index)?).map_err(|_out_of_range| {
+                        CatalogError::InvalidFieldType { index, expected: "column ordinal" }
+                    })
+                })
+                .collect::<Result<_, _>>()?,
         })
     }
 }

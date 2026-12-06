@@ -5,13 +5,14 @@ use std::collections::HashMap;
 
 mod format;
 
-pub use format::is_system_table;
 use format::{
     CatalogError, CatalogObjectKind, ColumnCatalogRow, IndexCatalogRow, SYS_COLUMNS_ROOT_PAGE_ID,
-    SYS_INDEXES_ROOT_PAGE_ID, SYS_TABLES_ROOT_PAGE_ID, TableCatalogRow, system_table_schemas,
+    SYS_INDEXES_ROOT_PAGE_ID, SYS_TABLES_ROOT_PAGE_ID, system_table_schemas,
 };
+pub use format::{SYS_TABLES_TABLE_ID, TableCatalogRow, is_system_table};
 
 use crate::cursor::{decode_table_key, encode_table_key};
+use crate::keys::TABLE_METADATA_KEY;
 use crate::storage::{Direction, KeyBounds, Storage, Transaction, Tree, TreeId};
 use crate::tuple::{ValueRef, decode_refs};
 use crate::{
@@ -113,6 +114,7 @@ impl<'db> Catalog<'db> {
                 table_id: table.table_id,
                 name: table.name.into(),
                 root_page_id: table.root_page_id,
+                primary_key_order: Vec::new(),
             };
             transaction.insert(tables, &encode_table_key(row.table_id), &row.to_bytes()?)?;
             for (ordinal, column) in table.columns.iter().enumerate() {
@@ -163,13 +165,25 @@ impl<'db> Catalog<'db> {
             })
             .collect();
         columns.sort_by_key(|row| row.ordinal);
+        let row = TupleSchema { columns: columns.into_iter().map(column_schema).collect() };
+        let root = table.root_page_id.try_into()?;
+        let flagged = primary_key_columns(&row);
+        let primary_key = if flagged.len() <= 1 && table.primary_key_order.is_empty() {
+            flagged
+        } else {
+            let mut sorted = table.primary_key_order.clone();
+            sorted.sort_unstable();
+            if flagged.len() <= 1 || sorted != flagged {
+                return Err(corruption(
+                    None,
+                    CorruptionKind::InvalidTableKeyMetadata { table: table.name },
+                ));
+            }
+            table.primary_key_order
+        };
         Ok(TableMeta {
-            schema: TableSchema {
-                table_id: table.table_id,
-                name: table.name,
-                row: TupleSchema { columns: columns.into_iter().map(column_schema).collect() },
-            },
-            root: table.root_page_id.try_into()?,
+            schema: TableSchema { table_id: table.table_id, name: table.name, row, primary_key },
+            root,
         })
     }
 
@@ -222,8 +236,15 @@ impl<'db> Catalog<'db> {
             .collect()
     }
 
-    pub fn create_table(&self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
-        validate_primary_key(name, &row)?;
+    pub fn create_table(
+        &self,
+        name: &str,
+        mut row: TupleSchema,
+        key_columns: Option<&[&str]>,
+    ) -> RelationalResult<TableSchema> {
+        if row.columns.is_empty() {
+            return Err(RelationalError::InvalidArgument(InvalidArgumentError::EmptyTableColumns));
+        }
         for column in &row.columns {
             let valid = match column.data_type {
                 crate::DataType::Decimal { precision, scale } => {
@@ -241,6 +262,33 @@ impl<'db> Catalog<'db> {
                 ));
             }
         }
+        let primary_key = match key_columns {
+            None => primary_key_columns(&row),
+            Some(columns) => {
+                if columns.is_empty() || row.columns.iter().any(|column| column.primary_key) {
+                    return Err(invalid_primary_key(name, "expected one nonempty key declaration"));
+                }
+                let mut slots = Vec::with_capacity(columns.len());
+                for &column in columns {
+                    let slot =
+                        row.columns.iter().position(|c| c.name == column).ok_or_else(|| {
+                            RelationalError::InvalidArgument(InvalidArgumentError::ColumnNotFound {
+                                table: name.into(),
+                                column: column.into(),
+                            })
+                        })?;
+                    if row.columns[slot].primary_key {
+                        return Err(invalid_primary_key(name, "duplicate key column"));
+                    }
+                    row.columns[slot].primary_key = true;
+                    slots.push(slot);
+                }
+                slots
+            }
+        };
+        if primary_key.iter().any(|&slot| row.columns[slot].nullable) {
+            return Err(invalid_primary_key(name, "primary key cannot be nullable"));
+        }
         let tables = self.tables()?;
         if tables.iter().any(|row| row.name == name) {
             return Err(RelationalError::Constraint(ConstraintError::DuplicateTableName {
@@ -256,15 +304,23 @@ impl<'db> Catalog<'db> {
             })
             .collect::<RelationalResult<Vec<_>>>()?;
         let transaction = self.transaction()?;
-        let root_page_id = transaction.create_tree()?.into();
-        let entry = TableCatalogRow { table_id, name: name.into(), root_page_id };
+        let root = transaction.create_tree()?;
+        if primary_key.is_empty() {
+            transaction.insert(root, TABLE_METADATA_KEY, &0_u64.to_be_bytes())?;
+        }
+        let entry = TableCatalogRow {
+            table_id,
+            name: name.into(),
+            root_page_id: root.into(),
+            primary_key_order: if primary_key.len() > 1 { primary_key.clone() } else { Vec::new() },
+        };
         transaction.insert(
             SYS_TABLES_ROOT_PAGE_ID.try_into()?,
             &encode_table_key(table_id),
             &entry.to_bytes()?,
         )?;
         self.insert_columns(columns)?;
-        Ok(TableSchema { table_id, name: name.into(), row })
+        Ok(TableSchema { table_id, name: name.into(), row, primary_key })
     }
 
     pub fn create_index(
@@ -504,28 +560,19 @@ fn column_row(
     })
 }
 
-fn validate_primary_key(name: &str, row: &TupleSchema) -> RelationalResult<()> {
-    let invalid = |reason: &str| {
-        RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey {
-            table: name.into(),
-            reason: reason.into(),
-        })
-    };
-    if row.columns.iter().filter(|column| column.primary_key).count() != 1 {
-        return Err(invalid("tables must declare exactly one primary key"));
-    }
-    let primary = row
-        .columns
-        .first()
-        .filter(|column| column.primary_key)
-        .ok_or_else(|| invalid("primary key must be the first column"))?;
-    if primary.data_type != crate::DataType::Integer {
-        return Err(invalid("primary key must use INT type"));
-    }
-    if primary.nullable {
-        return Err(invalid("primary key cannot be nullable"));
-    }
-    Ok(())
+fn primary_key_columns(row: &TupleSchema) -> Vec<usize> {
+    row.columns
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, col)| col.primary_key.then_some(slot))
+        .collect()
+}
+
+fn invalid_primary_key(table: &str, reason: &str) -> RelationalError {
+    RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey {
+        table: table.into(),
+        reason: reason.into(),
+    })
 }
 
 fn corruption(page_id: Option<PageId>, kind: CorruptionKind) -> RelationalError {

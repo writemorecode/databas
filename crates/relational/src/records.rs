@@ -1,23 +1,64 @@
 //! Table rows and the secondary-index entries maintained with them.
 
 use std::borrow::Cow;
+use std::ops::Bound;
 
-use crate::catalog::{Catalog, IndexMeta, TableMeta};
-use crate::cursor::{append_table_key, decode_table_key, encode_table_key};
+use crate::catalog::{Catalog, IndexMeta, SYS_TABLES_TABLE_ID, TableCatalogRow, TableMeta};
+use crate::keys::{TABLE_METADATA_KEY, is_row_key};
 use crate::storage::{Direction, KeyBounds, Record};
 use crate::tuple::{
     ValueRef, char_comparison_text, decode_refs, decode_row, encode_index, encode_row,
 };
 use crate::{
     ColumnSchema, ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, DataType,
-    IndexSchema, InvalidArgumentError, RelationalError, RelationalResult, Row, TableKey,
+    IndexSchema, InvalidArgumentError, RelationalError, RelationalResult, Row, RowLocator,
     TableSchema, Value,
 };
 
-pub fn decode_record(table: &TableSchema, key: TableKey, record: &Record) -> RelationalResult<Row> {
-    let values =
+pub fn decode_record(table: &TableSchema, record: &Record) -> RelationalResult<Row> {
+    let key = record.key();
+    if !is_row_key(table, key) {
+        return Err(invalid_record(table, key, "invalid row key"));
+    }
+    let mut values =
         decode_row(record.value()).map_err(|e| invalid_record(table, key, e.to_string()))?;
-    Ok(Row { key, values })
+    if table.table_id == SYS_TABLES_TABLE_ID {
+        values.truncate(TableCatalogRow::VISIBLE_FIELDS);
+    }
+    Ok(Row { locator: RowLocator { table_id: table.table_id, key: key.to_vec() }, values })
+}
+
+pub fn allocate_row_id(catalog: Catalog<'_>, table: &TableMeta) -> RelationalResult<[u8; 8]> {
+    let transaction = catalog.transaction()?;
+    let invalid = || {
+        RelationalError::Corruption(CorruptionError {
+            component: CorruptionComponent::TableRecord,
+            page_id: Some(table.root.into()),
+            kind: CorruptionKind::InvalidTableKeyMetadata { table: table.schema.name.clone() },
+        })
+    };
+    let counter = transaction.tree(table.root)?.get(TABLE_METADATA_KEY)?.ok_or_else(invalid)?;
+    let last = u64::from_be_bytes(counter.value().try_into().map_err(|_wrong_length| invalid())?);
+    let next = last
+        .checked_add(1)
+        .ok_or_else(|| {
+            RelationalError::InvalidArgument(InvalidArgumentError::RowIdsExhausted {
+                table: table.schema.name.clone(),
+            })
+        })?
+        .to_be_bytes();
+    drop(counter);
+    transaction.update(table.root, TABLE_METADATA_KEY, &next)?;
+    Ok(next)
+}
+
+pub fn row_bounds(table: &TableSchema, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> KeyBounds {
+    let lower = if table.primary_key.is_empty() && matches!(lower, Bound::Unbounded) {
+        Bound::Excluded(TABLE_METADATA_KEY.to_vec())
+    } else {
+        lower
+    };
+    KeyBounds::new(lower, upper)
 }
 
 #[derive(Clone, Copy)]
@@ -31,18 +72,17 @@ pub fn change_row(
     catalog: Catalog<'_>,
     table: &TableMeta,
     indexes: &[IndexMeta],
-    key: TableKey,
+    key: &[u8],
     change: RowChange<'_>,
 ) -> RelationalResult<()> {
     let transaction = catalog.transaction()?;
-    let encoded_key = encode_table_key(key);
     let values = match change {
         RowChange::Insert(values) | RowChange::Update(values) => Some(values),
         RowChange::Delete => None,
     };
     let updated = match change {
         RowChange::Insert(values) => {
-            transaction.insert(table.root, &encoded_key, &encode_row(values)?)?;
+            transaction.insert(table.root, key, &encode_row(values)?)?;
             None
         }
         RowChange::Update(values) => Some(encode_row(values)?),
@@ -53,7 +93,7 @@ pub fn change_row(
     let old_keys = if !indexes.is_empty() && !matches!(change, RowChange::Insert(_)) {
         let old = transaction
             .tree(table.root)?
-            .get(&encoded_key)?
+            .get(key)?
             .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
         let refs = record_refs(&table.schema, key, old.value())?;
         indexes
@@ -86,13 +126,13 @@ pub fn change_row(
             transaction.delete(index.root, old)?;
         }
         if let Some(new) = new {
-            transaction.insert(index.root, &new, &encoded_key)?;
+            transaction.insert(index.root, &new, key)?;
         }
     }
     if let Some(bytes) = updated {
-        transaction.update(table.root, &encoded_key, &bytes)?;
+        transaction.update(table.root, key, &bytes)?;
     } else if matches!(change, RowChange::Delete) {
-        transaction.delete(table.root, &encoded_key)?;
+        transaction.delete(table.root, key)?;
     }
     Ok(())
 }
@@ -102,34 +142,38 @@ pub fn backfill(
     table: &TableMeta,
     index: &IndexMeta,
 ) -> RelationalResult<()> {
-    let mut rows = catalog.read_tree(table.root)?.scan(KeyBounds::all(), Direction::Forward);
+    let bounds = row_bounds(&table.schema, Bound::Unbounded, Bound::Unbounded);
+    let mut rows = catalog.read_tree(table.root)?.scan(bounds, Direction::Forward);
     let transaction = catalog.transaction()?;
     while let Some(record) = rows.next_record()? {
-        let key = decode_table_key(record.key())?;
+        let key = record.key();
         let refs = record_refs(&table.schema, key, record.value())?;
         let entry =
             entry_key(&table.schema, &index.schema, key, refs.len(), |i| refs.get(i).copied())?;
-        transaction.insert(index.root, &entry, &encode_table_key(key))?;
+        transaction.insert(index.root, &entry, key)?;
     }
     Ok(())
 }
 
 fn record_refs<'a>(
     table: &TableSchema,
-    key: TableKey,
+    key: &[u8],
     bytes: &'a [u8],
 ) -> RelationalResult<Vec<ValueRef<'a>>> {
+    if !is_row_key(table, key) {
+        return Err(invalid_record(table, key, "invalid row key"));
+    }
     decode_refs(bytes).map_err(|e| invalid_record(table, key, e.to_string()))
 }
 
 fn entry_key<'a>(
     table: &TableSchema,
     index: &IndexSchema,
-    key: TableKey,
+    key: &[u8],
     len: usize,
     value: impl Fn(usize) -> Option<ValueRef<'a>>,
 ) -> RelationalResult<Vec<u8>> {
-    let encoded = encode_index(
+    let mut encoded = encode_index(
         index.columns.len(),
         index.columns.iter().map(|column| {
             let ordinal = column.source_column_ordinal;
@@ -142,14 +186,15 @@ fn entry_key<'a>(
         }),
     )
     .map_err(|e| invalid_record(table, key, e.to_string()))?;
-    Ok(append_table_key(encoded, key))
+    encoded.extend_from_slice(key);
+    Ok(encoded)
 }
 
-/// Validate and coerce assignments before writing the row and its index keys.
+/// Validate and coerce assignments before deriving keys or writing the row.
 pub fn prepare_row<'a>(
     table: &TableSchema,
     values: &'a [Value],
-) -> RelationalResult<(TableKey, Cow<'a, [Value]>)> {
+) -> RelationalResult<Cow<'a, [Value]>> {
     let bad_count = || {
         RelationalError::InvalidArgument(InvalidArgumentError::TableRowValueCount {
             table: table.name.clone(),
@@ -166,14 +211,7 @@ pub fn prepare_row<'a>(
             prepared.to_mut()[i] = replacement;
         }
     }
-    match prepared.first() {
-        Some(Value::Integer(key)) => Ok((*key, prepared)),
-        Some(_) => Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey {
-            table: table.name.clone(),
-            reason: "primary key must use INT type".into(),
-        })),
-        None => Err(bad_count()),
-    }
+    Ok(prepared)
 }
 
 fn assignment(column: &ColumnSchema, value: &Value) -> Result<Option<Value>, ConstraintError> {
@@ -236,7 +274,7 @@ fn type_mismatch(column: &ColumnSchema, value: &Value) -> ConstraintError {
 
 pub fn invalid_record(
     table: &TableSchema,
-    table_key: TableKey,
+    table_key: &[u8],
     reason: impl Into<String>,
 ) -> RelationalError {
     RelationalError::Corruption(CorruptionError {
@@ -244,7 +282,7 @@ pub fn invalid_record(
         page_id: None,
         kind: CorruptionKind::InvalidTableRecord {
             table: table.name.clone(),
-            table_key,
+            table_key: table_key.to_vec(),
             reason: reason.into(),
         },
     })
