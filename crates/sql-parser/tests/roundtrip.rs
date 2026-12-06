@@ -56,6 +56,19 @@ fn insert_query() -> BoxedStrategy<String> {
         .boxed()
 }
 
+#[test]
+fn aggregation_queries_round_trip_through_display() {
+    for sql in [
+        "SELECT COUNT(*), SUM(alpha), AVG(alpha), MIN(alpha), MAX(alpha), STDDEV(alpha) FROM beta;",
+        "SELECT DISTINCT alpha, COUNT(DISTINCT beta + 1) FROM gamma WHERE beta > 0 GROUP BY alpha, delta + 1 ORDER BY alpha DESC LIMIT 2 OFFSET 1;",
+        "SELECT DISTINCT COUNT(DISTINCT alpha) FROM beta GROUP BY gamma;",
+        "SELECT COUNT(*) WHERE FALSE;",
+        "SELECT alpha + 1 FROM beta GROUP BY alpha + 1;",
+    ] {
+        assert_round_trips(sql);
+    }
+}
+
 fn select_query() -> BoxedStrategy<String> {
     (
         prop::collection::vec(expression(true), 1..=4),

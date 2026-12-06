@@ -19,6 +19,8 @@ use crate::sql_parser::parser::stmt::Statement;
 use crate::sql_parser::parser::stmt::create_table::{ColumnConstraint, ColumnType};
 use crate::sql_parser::parser::stmt::select::{Ordering, SelectQuery};
 
+mod aggregate;
+
 const MAX_JOINS: usize = 10;
 
 pub fn compile(
@@ -196,12 +198,31 @@ fn select(
     let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
     empty |= predicate.as_ref().is_some_and(is_false);
     let mut sort = bind_order(query, &scope)?;
-    let projection = bind_projection(&query.columns.0, &scope, params)?;
-    let columns = projection.iter().map(Expr::label).collect();
-    if empty {
+    let grouped = !query.group_by.is_empty() || query.columns.0.iter().any(aggregate::contains);
+    let (aggregation, projection, columns) = if grouped {
+        let (aggregation, projection, columns) = aggregate::bind(query, &scope, params, &mut sort)?;
+        (Some(aggregation), projection, columns)
+    } else {
+        let projection = bind_projection(&query.columns.0, &scope, params)?;
+        let columns = projection.iter().map(Expr::label).collect();
+        (None, projection, columns)
+    };
+    if query.distinct {
+        for term in &sort {
+            if !projection
+                .iter()
+                .any(|expr| matches!(expr, Expr::Column(column) if column.slot == term.column.slot))
+            {
+                return Err(PlannerError::DistinctOrder { column: term.column.to_string() });
+            }
+        }
+    }
+    if query.limit == Some(0) || (empty && !grouped) {
         return Ok(Select::empty(columns));
     }
-    let (source, predicate, ordered) = if let Some(mut table) = base {
+    let (source, predicate, ordered) = if empty {
+        (Source::Empty, None, false)
+    } else if let Some(mut table) = base {
         let mut joins = joined
             .into_iter()
             .zip(query.joins.iter().zip(conditions))
@@ -234,12 +255,14 @@ fn select(
             }
             (Source::From { table, access: Access::Full, joins }, predicate, false)
         } else {
-            let Some(ScanChoice { access, predicate, ordered }) =
-                select_access(database, &table, predicate, &sort)?
-            else {
-                return Ok(Select::empty(columns));
-            };
-            (Source::From { table, access, joins }, predicate, ordered)
+            let order = if grouped { &[][..] } else { sort.as_slice() };
+            match select_access(database, &table, predicate, order)? {
+                Some(ScanChoice { access, predicate, ordered }) => {
+                    (Source::From { table, access, joins }, predicate, ordered)
+                }
+                None if !grouped => return Ok(Select::empty(columns)),
+                None => (Source::Empty, None, false),
+            }
         }
     } else {
         (Source::OneRow, predicate, false)
@@ -247,7 +270,8 @@ fn select(
     if ordered {
         sort.clear();
     }
-    let identity = projection.len() == width
+    let identity = !grouped
+        && projection.len() == width
         && projection
             .iter()
             .enumerate()
@@ -257,6 +281,8 @@ fn select(
         columns,
         source,
         predicate,
+        aggregation,
+        distinct: query.distinct,
         sort,
         projection,
         offset: query.offset.unwrap_or(0),
@@ -270,6 +296,8 @@ impl Select {
             columns,
             source: Source::Empty,
             predicate: None,
+            aggregation: None,
+            distinct: false,
             sort: Vec::new(),
             projection: None,
             offset: 0,
@@ -574,7 +602,7 @@ fn insert_value(
 fn unsupported_expr(expr: &Expression<'_>) -> PlannerError {
     match expr {
         Expression::AggregateFunction(aggregate) => {
-            PlannerError::UnsupportedAggregate { function: aggregate.kind.to_string() }
+            PlannerError::AggregateNotAllowed { function: aggregate.kind.to_string() }
         }
         Expression::Wildcard => PlannerError::UnsupportedWildcardPosition,
         _ => PlannerError::UnsupportedExpression { expression: expr.to_string() },

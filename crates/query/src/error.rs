@@ -61,8 +61,14 @@ pub enum PlannerError {
     },
     #[error("unsupported expression: {expression}")]
     UnsupportedExpression { expression: String },
-    #[error("unsupported aggregate function: {function}")]
-    UnsupportedAggregate { function: String },
+    #[error("aggregate function {function} is not allowed in this expression")]
+    AggregateNotAllowed { function: String },
+    #[error("invalid aggregate: {message}")]
+    InvalidAggregate { message: String },
+    #[error("expression must appear in GROUP BY or be aggregated: {expression}")]
+    UngroupedExpression { expression: String },
+    #[error("ORDER BY column must appear in SELECT DISTINCT projection: {column}")]
+    DistinctOrder { column: String },
     #[error("wildcard is only supported in SELECT projection")]
     UnsupportedWildcardPosition,
     #[error("wildcard projection requires a FROM table")]
@@ -106,4 +112,10 @@ pub enum ExecutorError {
         #[source]
         source: DecimalError,
     },
+    #[error("{function} requires a numeric value, got {value:?}")]
+    AggregateType { function: String, value: Value },
+    #[error("numeric overflow in {function}")]
+    AggregateOverflow { function: String },
+    #[error("{function} cannot combine values of different types")]
+    AggregateMixedTypes { function: String },
 }

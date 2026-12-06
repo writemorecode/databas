@@ -1,0 +1,36 @@
+case aggregate_queries_bind_parameters_in_keys_arguments_and_projection
+sql
+  CREATE TABLE items (id INT PRIMARY KEY);
+  INSERT INTO items (id) VALUES (1), (2);
+expect affected 2
+
+sql
+  SELECT $1, SUM($2), AVG(1 + $2), COUNT(DISTINCT $2), COUNT($3), (SUM($3) IS NULL), $4
+  FROM items WHERE id >= ? GROUP BY $1;
+params
+  "all"
+  0.10d
+  null
+  true
+  1
+expect rows
+  ["$1", "SUM($2)", "AVG((1 + $2))", "COUNT(DISTINCT $2)", "COUNT($3)", "(SUM($3) IS NULL)", "$4"]
+  ["all", 0.20d, 1.100000d, 1, 0, true, true]
+
+case aggregate_queries_preserve_null_parameters_and_three_valued_results
+sql
+  SELECT $1, COUNT(*), COUNT($1), SUM($1), AVG($1), (SUM($1) IS NULL),
+    (SUM($1) = 0), NOT (SUM($1) < 0), (SUM($1) > 0) OR TRUE GROUP BY $1;
+params
+  null
+expect rows
+  ["$1", "COUNT(*)", "COUNT($1)", "SUM($1)", "AVG($1)", "(SUM($1) IS NULL)", "(SUM($1) == 0)", "NOT (SUM($1) < 0)", "((SUM($1) > 0) OR true)"]
+  [null, 1, 0, null, null, true, null, null, true]
+
+sql
+  SELECT COUNT(*), SUM($1) WHERE $1;
+params
+  null
+expect rows
+  ["COUNT(*)", "SUM($1)"]
+  [0, null]

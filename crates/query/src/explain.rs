@@ -32,11 +32,21 @@ impl Display for Pipeline<'_> {
                 if query.offset != 0 {
                     line(format_args!("Offset offset={}", query.offset))?;
                 }
+                if query.distinct {
+                    line(format_args!("Distinct"))?;
+                }
                 if let Some(projection) = &query.projection {
                     line(format_args!("Project expressions=[{}]", List(projection)))?;
                 }
                 if !query.sort.is_empty() {
                     line(format_args!("Sort terms=[{}]", List(&query.sort)))?;
+                }
+                if let Some(aggregation) = &query.aggregation {
+                    line(format_args!(
+                        "Aggregate keys=[{}] functions=[{}]",
+                        List(&aggregation.keys),
+                        List(&aggregation.aggregates)
+                    ))?;
                 }
                 if let Some(predicate) = &query.predicate {
                     line(format_args!("Filter predicate={predicate}"))?;
@@ -224,6 +234,17 @@ fn write_list(
         item.fmt(f)?;
     }
     Ok(())
+}
+
+impl Display for crate::plan::Aggregate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({}", self.kind, if self.distinct { "DISTINCT " } else { "" })?;
+        match &self.argument {
+            Some(argument) => write!(f, "{argument}")?,
+            None => f.write_str("*")?,
+        }
+        f.write_str(")")
+    }
 }
 
 impl Display for Assignment {

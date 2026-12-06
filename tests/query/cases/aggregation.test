@@ -1,0 +1,677 @@
+case global_aggregates_ignore_nulls_and_count_rows_or_non_null_values
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT NULLABLE, amount INT NULLABLE, label TEXT NULLABLE);
+  INSERT INTO items (id, category, amount, label) VALUES (1, 1, 2, 'b'), (2, 1, 2, 'a'), (3, 2, 5, 'b');
+  INSERT INTO items (id, category) VALUES (4, 2);
+  INSERT INTO items (id) VALUES (5);
+expect ok
+
+sql
+  SELECT COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount), STDDEV(amount) FROM items;
+expect rows
+  ["COUNT(*)", "COUNT(items.amount)", "COUNT(DISTINCT items.amount)", "SUM(items.amount)", "AVG(items.amount)", "MIN(items.amount)", "MAX(items.amount)", "STDDEV(items.amount)"]
+  [5, 3, 2, 9, 3.0, 2, 5, 1.7320508]
+
+sql
+  SELECT COUNT(1), COUNT(DISTINCT 1), COUNT(label), COUNT(DISTINCT label), MIN(label), MAX(label), SUM(amount * 2), COUNT(*) + 1 FROM items WHERE id < 4;
+expect rows
+  ["COUNT(1)", "COUNT(DISTINCT 1)", "COUNT(items.label)", "COUNT(DISTINCT items.label)", "MIN(items.label)", "MAX(items.label)", "SUM((items.amount * 2))", "(COUNT(*) + 1)"]
+  [3, 1, 3, 2, "a", "b", 18, 4]
+
+sql
+  SELECT MIN(id > 2), MAX(id > 2), COUNT(DISTINCT id > 2) FROM items;
+expect rows
+  ["MIN((items.id > 2))", "MAX((items.id > 2))", "COUNT(DISTINCT (items.id > 2))"]
+  [false, true, 2]
+
+case empty_and_all_null_inputs_have_sql_aggregate_results
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, amount INT NULLABLE);
+expect ok
+
+sql
+  SELECT COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount), STDDEV(amount) FROM items;
+expect rows
+  ["COUNT(*)", "COUNT(items.amount)", "COUNT(DISTINCT items.amount)", "SUM(items.amount)", "AVG(items.amount)", "MIN(items.amount)", "MAX(items.amount)", "STDDEV(items.amount)"]
+  [0, 0, 0, null, null, null, null, null]
+
+sql
+  SELECT amount, COUNT(*) FROM items GROUP BY amount;
+expect rows
+  ["amount", "COUNT(*)"]
+
+sql
+  INSERT INTO items (id) VALUES (1), (2);
+expect affected 2
+
+sql
+  SELECT COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount), STDDEV(amount) FROM items;
+expect rows
+  ["COUNT(*)", "COUNT(items.amount)", "COUNT(DISTINCT items.amount)", "SUM(items.amount)", "AVG(items.amount)", "MIN(items.amount)", "MAX(items.amount)", "STDDEV(items.amount)"]
+  [2, 0, 0, null, null, null, null, null]
+
+sql
+  SELECT amount, COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount) FROM items GROUP BY amount;
+expect rows
+  ["amount", "COUNT(*)", "COUNT(items.amount)", "COUNT(DISTINCT items.amount)", "SUM(items.amount)"]
+  [null, 2, 0, 0, null]
+
+sql
+  SELECT COUNT(*), SUM(1 / 0) FROM items WHERE FALSE;
+expect rows
+  ["COUNT(*)", "SUM((1 / 0))"]
+  [0, null]
+
+sql
+  SELECT COUNT(*), SUM(id) FROM items WHERE id >= 2 AND id < 2;
+expect rows
+  ["COUNT(*)", "SUM(items.id)"]
+  [0, null]
+
+sql
+  SELECT amount, COUNT(*) FROM items WHERE FALSE GROUP BY amount;
+expect rows
+  ["amount", "COUNT(*)"]
+
+sql
+  SELECT COUNT(*) FROM items LIMIT 0;
+expect rows
+  ["COUNT(*)"]
+
+sql
+  SELECT COUNT(*) FROM items OFFSET 1;
+expect rows
+  ["COUNT(*)"]
+
+sql
+  SELECT COUNT(*), SUM(7), AVG(7), STDDEV(7);
+expect rows
+  ["COUNT(*)", "SUM(7)", "AVG(7)", "STDDEV(7)"]
+  [1, 7, 7.0, null]
+
+sql
+  SELECT COUNT(*), SUM(7) WHERE FALSE;
+expect rows
+  ["COUNT(*)", "SUM(7)"]
+  [0, null]
+
+case group_by_uses_null_equal_keys_and_applies_window_after_aggregation
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT NULLABLE, amount INT NULLABLE, label TEXT NULLABLE);
+  INSERT INTO items (id, category, amount, label) VALUES (1, 1, 2, 'a'), (2, 1, 2, 'b'), (3, 2, 5, 'b');
+  INSERT INTO items (id, category) VALUES (4, 2);
+  INSERT INTO items (id, amount) VALUES (5, 8);
+  INSERT INTO items (id) VALUES (6);
+expect ok
+
+sql
+  SELECT category, COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount), AVG(amount) FROM items GROUP BY category ORDER BY category;
+expect rows
+  ["category", "COUNT(*)", "COUNT(items.amount)", "COUNT(DISTINCT items.amount)", "SUM(items.amount)", "AVG(items.amount)"]
+  [null, 2, 1, 1, 8, 8.0]
+  [1, 2, 2, 1, 4, 2.0]
+  [2, 2, 1, 1, 5, 5.0]
+
+sql
+  SELECT category, SUM(amount) FROM items GROUP BY category ORDER BY category DESC LIMIT 1 OFFSET 1;
+expect rows
+  ["category", "SUM(items.amount)"]
+  [1, 4]
+
+sql
+  SELECT category, label, COUNT(*) FROM items GROUP BY category, label ORDER BY category, label;
+expect rows
+  ["category", "label", "COUNT(*)"]
+  [null, null, 2]
+  [1, "a", 1]
+  [1, "b", 1]
+  [2, null, 1]
+  [2, "b", 1]
+
+sql
+  SELECT category FROM items GROUP BY category ORDER BY category;
+expect rows
+  ["category"]
+  [null]
+  [1]
+  [2]
+
+sql
+  SELECT category, SUM(id) FROM items GROUP BY category ORDER BY category;
+expect rows
+  ["category", "SUM(items.id)"]
+  [null, 11]
+  [1, 3]
+  [2, 7]
+
+sql
+  SELECT COUNT(*) FROM items GROUP BY 1 + 1;
+expect rows
+  ["COUNT(*)"]
+  [6]
+
+case group_expressions_are_bound_by_slots_and_compose_with_aggregates
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT, amount INT);
+  INSERT INTO items (id, category, amount) VALUES (1, 1, 2), (2, 1, 4), (3, 2, 9);
+expect ok
+
+sql
+  SELECT i.category + 10, SUM(i.amount) + i.category, SUM(i.amount) / COUNT(*), COUNT(DISTINCT i.amount - i.category) FROM items AS i GROUP BY category ORDER BY i.category;
+expect rows
+  ["(i.category + 10)", "(SUM(i.amount) + i.category)", "(SUM(i.amount) / COUNT(*))", "COUNT(DISTINCT (i.amount - i.category))"]
+  [11, 7, 3, 2]
+  [12, 11, 9, 1]
+
+sql
+  SELECT category + 10, COUNT(*) FROM items GROUP BY items.category + 10;
+expect rows
+  ["(items.category + 10)", "COUNT(*)"]
+  [11, 2]
+  [12, 1]
+
+sql
+  SELECT *, COUNT(*) FROM items GROUP BY id, category, amount ORDER BY id;
+expect rows
+  ["id", "category", "amount", "COUNT(*)"]
+  [1, 1, 2, 1]
+  [2, 1, 4, 1]
+  [3, 2, 9, 1]
+
+sql
+  SELECT SUM(amount), SUM(amount), -SUM(amount), SUM(amount) > 10 FROM items;
+expect rows
+  ["SUM(items.amount)", "SUM(items.amount)", "-SUM(items.amount)", "(SUM(items.amount) > 10)"]
+  [15, 15, -15, true]
+
+case select_distinct_deduplicates_projected_rows_before_window
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT NULLABLE, label TEXT NULLABLE);
+  INSERT INTO items (id, category, label) VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 1, 'b'), (4, 2, 'b');
+  INSERT INTO items (id) VALUES (5), (6);
+expect ok
+
+sql
+  SELECT DISTINCT category, label FROM items ORDER BY category, label;
+expect rows
+  ["category", "label"]
+  [null, null]
+  [1, "a"]
+  [1, "b"]
+  [2, "b"]
+
+sql
+  SELECT DISTINCT category FROM items ORDER BY category DESC LIMIT 1 OFFSET 1;
+expect rows
+  ["category"]
+  [1]
+
+sql
+  SELECT DISTINCT id - id, label FROM items;
+expect rows
+  ["(items.id - items.id)", "label"]
+  [0, "a"]
+  [0, "b"]
+  [0, null]
+
+sql
+  SELECT DISTINCT COUNT(*) FROM items GROUP BY category;
+expect rows
+  ["COUNT(*)"]
+  [3]
+  [1]
+  [2]
+
+sql
+  SELECT DISTINCT COUNT(DISTINCT category) FROM items GROUP BY category;
+expect rows
+  ["COUNT(DISTINCT items.category)"]
+  [1]
+  [0]
+
+sql
+  SELECT DISTINCT 7;
+expect rows
+  ["7"]
+  [7]
+
+sql
+  SELECT DISTINCT label FROM items WHERE FALSE;
+expect rows
+  ["label"]
+
+sql
+  SELECT DISTINCT * FROM items WHERE id < 3 ORDER BY id;
+expect rows
+  ["id", "category", "label"]
+  [1, 1, "a"]
+  [2, 1, "a"]
+
+case numeric_aggregates_keep_integer_sums_exact_and_use_sample_stddev
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, amount INT, score FLOAT);
+  INSERT INTO items (id, amount, score) VALUES (1, 2000000000, 1.0), (2, 2000000000, 2.0), (3, -2000000000, 3.0);
+expect ok
+
+sql
+  SELECT SUM(amount), AVG(amount), SUM(score), AVG(score), MIN(score), MAX(score), STDDEV(score) FROM items;
+expect rows
+  ["SUM(items.amount)", "AVG(items.amount)", "SUM(items.score)", "AVG(items.score)", "MIN(items.score)", "MAX(items.score)", "STDDEV(items.score)"]
+  [2000000000, 666666700.0, 6.0, 2.0, 1.0, 3.0, 1.0]
+
+sql
+  SELECT SUM(amount) FROM items WHERE id < 3;
+expect execution error
+  numeric overflow in SUM
+
+sql
+  SELECT AVG(amount) FROM items WHERE id < 3;
+expect rows
+  ["AVG(items.amount)"]
+  [2000000000.0]
+
+sql
+  SELECT STDDEV(amount), AVG(score) FROM items WHERE id == 1;
+expect rows
+  ["STDDEV(items.amount)", "AVG(items.score)"]
+  [null, 1.0]
+
+sql
+  SELECT STDDEV(amount) FROM items WHERE id < 3;
+expect rows
+  ["STDDEV(items.amount)"]
+  [0.0]
+
+case distinct_and_group_keys_treat_signed_zero_as_equal
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score FLOAT);
+  INSERT INTO items (id, score) VALUES (1, 0.0), (2, -0.0), (3, 1.0), (4, 1.0);
+expect ok
+
+sql
+  SELECT DISTINCT score FROM items ORDER BY score;
+expect rows
+  ["score"]
+  [0.0]
+  [1.0]
+
+sql
+  SELECT score, COUNT(*), COUNT(DISTINCT score) FROM items GROUP BY score ORDER BY score;
+expect rows
+  ["score", "COUNT(*)", "COUNT(DISTINCT items.score)"]
+  [0.0, 2, 1]
+  [1.0, 2, 1]
+
+case aggregates_use_normal_join_alias_and_index_access_paths
+sql
+  CREATE TABLE categories (id INT PRIMARY KEY, label TEXT);
+  CREATE TABLE items (id INT PRIMARY KEY, category INT, amount INT);
+  INSERT INTO categories (id, label) VALUES (1, 'a'), (2, 'b'), (3, 'empty');
+  INSERT INTO items (id, category, amount) VALUES (1, 1, 2), (2, 1, 3), (3, 2, 7);
+expect ok
+
+sql
+  SELECT c.label, COUNT(*), COUNT(DISTINCT i.category), SUM(i.amount) FROM categories AS c JOIN items AS i ON c.id == i.category WHERE i.amount > 2 GROUP BY c.label ORDER BY c.label;
+save scan
+
+sql
+  CREATE INDEX items_category ON items (category);
+  CREATE INDEX items_amount ON items (amount);
+expect ok
+
+sql
+  SELECT c.label, COUNT(*), COUNT(DISTINCT i.category), SUM(i.amount) FROM categories AS c JOIN items AS i ON c.id == i.category WHERE i.amount > 2 GROUP BY c.label ORDER BY c.label;
+expect rows
+  ["label", "COUNT(*)", "COUNT(DISTINCT i.category)", "SUM(i.amount)"]
+  ["a", 1, 1, 3]
+  ["b", 1, 1, 7]
+
+check scan
+expect rows
+  ["label", "COUNT(*)", "COUNT(DISTINCT i.category)", "SUM(i.amount)"]
+  ["a", 1, 1, 3]
+  ["b", 1, 1, 7]
+
+sql
+  SELECT COUNT(*), SUM(amount), COUNT(DISTINCT category) FROM items WHERE amount >= 3 AND amount < 8;
+expect rows
+  ["COUNT(*)", "SUM(items.amount)", "COUNT(DISTINCT items.category)"]
+  [2, 10, 2]
+
+sql
+  SELECT COUNT(*) FROM categories AS c JOIN items AS i ON FALSE;
+expect rows
+  ["COUNT(*)"]
+  [0]
+
+sql
+  SELECT COUNT(*) FROM categories AS c JOIN items AS i ON c.id == i.category WHERE c.id == 3;
+expect rows
+  ["COUNT(*)"]
+  [0]
+
+sql
+  SELECT c.id, COUNT(*) FROM categories AS c JOIN items AS i ON c.id == i.category GROUP BY c.id ORDER BY c.id;
+expect rows
+  ["id", "COUNT(*)"]
+  [1, 2]
+  [2, 1]
+
+sql
+  SELECT c.id, COUNT(*) FROM categories AS c JOIN items AS i ON c.id == i.category WHERE i.amount == 99 GROUP BY c.id;
+expect rows
+  ["id", "COUNT(*)"]
+
+case invalid_grouping_and_aggregate_positions_are_rejected_even_on_empty_input
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT, label TEXT);
+expect ok
+
+sql
+  SELECT id, COUNT(*) FROM items LIMIT 0;
+expect planning error
+  expression must appear in GROUP BY or be aggregated: items.id
+
+sql
+  SELECT category, id, SUM(id) FROM items WHERE FALSE GROUP BY category;
+expect planning error
+  expression must appear in GROUP BY or be aggregated: items.id
+
+sql
+  SELECT category FROM items GROUP BY category + 1;
+expect planning error
+  expression must appear in GROUP BY or be aggregated: items.category
+
+sql
+  SELECT * FROM items GROUP BY category;
+expect planning error
+  expression must appear in GROUP BY or be aggregated: items.id
+
+sql
+  SELECT COUNT(*) FROM items ORDER BY id;
+expect planning error
+  expression must appear in GROUP BY or be aggregated: items.id
+
+sql
+  SELECT id FROM items GROUP BY COUNT(*);
+expect planning error
+  aggregate function COUNT is not allowed in this expression
+
+sql
+  SELECT SUM(COUNT(*)) FROM items;
+expect planning error
+  invalid aggregate: nested aggregates are not allowed
+
+sql
+  SELECT SUM(id + MAX(id)) FROM items;
+expect planning error
+  invalid aggregate: nested aggregates are not allowed
+
+sql
+  SELECT SUM(*) FROM items;
+expect planning error
+  invalid aggregate: only COUNT(*) accepts a wildcard
+
+sql
+  SELECT COUNT(DISTINCT *) FROM items;
+expect planning error
+  invalid aggregate: only COUNT(*) accepts a wildcard
+
+sql
+  SELECT SUM(DISTINCT id) FROM items;
+expect planning error
+  invalid aggregate: DISTINCT is supported only for COUNT(expr)
+
+sql
+  SELECT id FROM items WHERE COUNT(*) > 0;
+expect planning error
+  aggregate function COUNT is not allowed in this expression
+
+sql
+  SELECT i.id FROM items AS i JOIN items AS j ON SUM(i.id) == j.id;
+expect planning error
+  aggregate function SUM is not allowed in this expression
+
+sql
+  UPDATE items SET category = COUNT(*);
+expect planning error
+  aggregate function COUNT is not allowed in this expression
+
+sql
+  SELECT COUNT(missing) FROM items LIMIT 0;
+expect planning error
+  column missing not found
+
+sql
+  SELECT COUNT(id) FROM items AS i JOIN items AS j ON i.id == j.id;
+expect planning error
+  column id is ambiguous
+
+sql
+  SELECT DISTINCT category FROM items ORDER BY id;
+expect planning error
+  ORDER BY column must appear in SELECT DISTINCT projection: items.id
+
+case aggregate_and_distinct_errors_keep_normal_input_projection_and_window_order
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT, label TEXT);
+  INSERT INTO items (id, category, label) VALUES (1, 1, 'a'), (2, 1, 'a'), (3, 2, 'b');
+  CREATE INDEX items_category ON items (category);
+expect ok
+
+sql
+  SELECT COUNT(*) FROM items WHERE 1 / (id - 2) > 0 LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT SUM(1 / (id - 2)) FROM items LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT SUM(id) / 0 FROM items;
+expect rows
+  ["(SUM(items.id) / 0)"]
+  error: division by zero
+
+sql
+  SELECT SUM(1 / 0) FROM items LIMIT 0;
+expect rows
+  ["SUM((1 / 0))"]
+
+sql
+  SELECT COUNT(DISTINCT 1 / 0) FROM items;
+expect execution error
+  division by zero
+
+sql
+  SELECT SUM(label) FROM items;
+expect execution error
+  SUM requires a numeric value, got String("a")
+
+sql
+  SELECT AVG(label) FROM items;
+expect execution error
+  AVG requires a numeric value, got String("a")
+
+sql
+  SELECT STDDEV(label) FROM items;
+expect execution error
+  STDDEV requires a numeric value, got String("a")
+
+sql
+  SELECT category, SUM(id) FROM items WHERE 1 / (id - 2) > 0 GROUP BY category LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT COUNT(*) FROM items GROUP BY 1 / (id - 2) LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT DISTINCT category FROM items ORDER BY category DESC;
+expect rows
+  ["category"]
+  [2]
+  [1]
+
+sql
+  SELECT DISTINCT 1 / (id - 1) FROM items LIMIT 2 OFFSET 1;
+expect rows
+  ["(1 / (items.id - 1))"]
+  error: division by zero
+  [1]
+
+sql
+  SELECT DISTINCT category FROM items LIMIT 1;
+expect rows
+  ["category"]
+  [1]
+
+sql
+  SELECT DISTINCT 1 / 0 FROM items LIMIT 2;
+expect rows
+  ["(1 / 0)"]
+  error: division by zero
+  error: division by zero
+
+sql
+  SELECT DISTINCT 1 / (id - 2) FROM items LIMIT 1;
+expect rows
+  ["(1 / (items.id - 2))"]
+  [-1]
+
+sql
+  SELECT COUNT(*) FROM items WHERE 1 / 0 > 0 AND id == 99;
+expect execution error
+  division by zero
+
+sql
+  SELECT COUNT(*) FROM items WHERE id == 99 AND 1 / 0 > 0;
+expect rows
+  ["COUNT(*)"]
+  [0]
+
+case aggregation_explain_and_empty_sources_preserve_admission
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, category INT);
+  BEGIN;
+expect command
+
+stop
+
+sql
+  EXPLAIN SELECT category, SUM(id) FROM items GROUP BY category ORDER BY category;
+expect plan
+  Project expressions=[group.category, group.SUM(id)]
+  `- Sort terms=[group.category ASC]
+     `- Aggregate keys=[items.category] functions=[SUM(items.id)]
+        `- FullTableScan table=items
+
+sql
+  SELECT COUNT(*), SUM(id) FROM items WHERE FALSE;
+expect rows
+  ["COUNT(*)", "SUM(items.id)"]
+  [0, null]
+
+sql
+  SELECT COUNT(*) FROM items WHERE id > 3 AND id < 3;
+expect rows
+  ["COUNT(*)"]
+  [0]
+
+sql
+  SELECT DISTINCT category FROM items LIMIT 0;
+expect rows
+  ["category"]
+
+sql
+  SELECT COUNT(*) FROM items;
+expect transaction error
+  lock request was canceled
+
+case aggregates_preserve_join_errors_and_explicit_transaction_recovery
+sql
+  CREATE TABLE lefts (id INT PRIMARY KEY, category INT);
+  CREATE TABLE rights (id INT PRIMARY KEY, category INT);
+  INSERT INTO lefts (id, category) VALUES (1, 1);
+  INSERT INTO rights (id, category) VALUES (1, 1), (2, 1);
+  CREATE INDEX rights_category ON rights (category);
+  BEGIN;
+expect command
+
+sql
+  SELECT COUNT(*) FROM lefts AS l JOIN rights AS r ON l.category == r.category AND 1 / (r.id - 1) > 0 WHERE l.id == 99;
+expect execution error
+  division by zero
+
+sql
+  SELECT COUNT(*) FROM lefts AS l JOIN rights AS r ON l.category == r.category;
+expect rows
+  ["COUNT(*)"]
+  [2]
+
+sql
+  INSERT INTO lefts (id, category) VALUES (2, 1);
+expect affected 1
+
+sql
+  SELECT COUNT(*) FROM lefts AS l JOIN rights AS r ON l.category == r.category;
+expect rows
+  ["COUNT(*)"]
+  [4]
+
+sql
+  ROLLBACK;
+expect command
+
+sql
+  SELECT COUNT(*) FROM lefts;
+expect rows
+  ["COUNT(*)"]
+  [1]
+
+case aggregate_float_metadata_preserves_unordered_scalar_comparisons
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score FLOAT);
+  INSERT INTO items (id, score) VALUES (1, 340000000000000000000000000000000000000.0), (2, 340000000000000000000000000000000000000.0);
+  UPDATE items SET score = score * 2.0;
+expect affected 2
+
+sql
+  SELECT NOT (MIN(score - score) < FLOAT '1.0'), MIN(score - score) >= FLOAT '1.0' FROM items;
+expect rows
+  ["NOT (MIN((items.score - items.score)) < 1)", "(MIN((items.score - items.score)) >= 1)"]
+  [true, false]
+
+sql
+  SELECT COUNT(DISTINCT score - score), STDDEV(score) FROM items;
+expect rows
+  ["COUNT(DISTINCT (items.score - items.score))", "STDDEV(items.score)"]
+  [1, NaN]
+
+sql
+  SELECT COUNT(*) FROM items GROUP BY score - score;
+expect rows
+  ["COUNT(*)"]
+  [2]
+
+case aggregates_support_unsigned_and_boolean_catalog_values
+sql
+  CREATE TABLE items (aggregate_key INT PRIMARY KEY, aggregate_value INT NULLABLE);
+expect schema
+
+sql
+  SELECT COUNT(*), SUM(ordinal), AVG(ordinal), MIN(ordinal), MAX(ordinal), STDDEV(ordinal), COUNT(DISTINCT ordinal), MIN(primary_key), MAX(primary_key) FROM sys_columns WHERE name == 'aggregate_key' OR name == 'aggregate_value';
+expect rows
+  ["COUNT(*)", "SUM(sys_columns.ordinal)", "AVG(sys_columns.ordinal)", "MIN(sys_columns.ordinal)", "MAX(sys_columns.ordinal)", "STDDEV(sys_columns.ordinal)", "COUNT(DISTINCT sys_columns.ordinal)", "MIN(sys_columns.primary_key)", "MAX(sys_columns.primary_key)"]
+  [2, 1u, 0.5, 0u, 1u, 0.70710677, 2, false, true]
+
+sql
+  SELECT ordinal, COUNT(*) FROM sys_columns WHERE name == 'aggregate_key' OR name == 'aggregate_value' GROUP BY ordinal ORDER BY ordinal;
+expect rows
+  ["ordinal", "COUNT(*)"]
+  [0u, 1]
+  [1u, 1]

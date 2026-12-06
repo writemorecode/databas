@@ -141,6 +141,8 @@ impl Display for OrderBy<'_> {
 #[derive(Debug, Default, PartialEq)]
 pub struct SelectQuery<'a> {
     pub columns: ExpressionList<'a>,
+    pub distinct: bool,
+    pub group_by: Vec<Expression<'a>>,
     pub table: Option<TableReference<'a>>,
     pub joins: Vec<Join<'a>>,
     pub where_clause: Option<Expression<'a>>,
@@ -151,7 +153,7 @@ pub struct SelectQuery<'a> {
 
 impl Display for SelectQuery<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SELECT {}", self.columns)?;
+        write!(f, "SELECT {}{}", if self.distinct { "DISTINCT " } else { "" }, self.columns)?;
 
         if let Some(table) = &self.table {
             write!(f, " FROM {}", table)?;
@@ -161,6 +163,14 @@ impl Display for SelectQuery<'_> {
         }
         if let Some(ref where_clause) = self.where_clause {
             write!(f, " WHERE {}", where_clause)?;
+        }
+
+        if !self.group_by.is_empty() {
+            write!(
+                f,
+                " GROUP BY {}",
+                self.group_by.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+            )?;
         }
 
         if let Some(ref order_by_clause) = self.order_by {
@@ -181,6 +191,13 @@ impl Display for SelectQuery<'_> {
 
 impl<'a> Parser<'a> {
     pub(crate) fn parse_select_query(&mut self) -> Result<SelectQuery<'a>, SQLError<'a>> {
+        let distinct = matches!(
+            self.lexer.peek(),
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Distinct), .. }))
+        );
+        if distinct {
+            self.lexer.next();
+        }
         let columns = match self.parse_expression_list() {
             Err(SQLError { kind: SQLErrorKind::UnexpectedEnd, pos }) => {
                 return Err(SQLError { kind: SQLErrorKind::ExpectedExpression, pos });
@@ -210,6 +227,16 @@ impl<'a> Parser<'a> {
                 None
             };
 
+        let group_by = if matches!(
+            self.lexer.peek(),
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Group), .. }))
+        ) {
+            self.lexer.next();
+            self.lexer.expect_token(TokenKind::Keyword(Keyword::By))?;
+            self.parse_expression_list()?.0
+        } else {
+            Vec::new()
+        };
         let order_by = self.parse_order_by()?;
 
         let limit = if let Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Limit), .. })) =
@@ -237,7 +264,17 @@ impl<'a> Parser<'a> {
             err => err,
         })?;
 
-        Ok(SelectQuery { columns, table, joins, where_clause, order_by, limit, offset })
+        Ok(SelectQuery {
+            columns,
+            distinct,
+            group_by,
+            table,
+            joins,
+            where_clause,
+            order_by,
+            limit,
+            offset,
+        })
     }
 
     fn parse_joins(&mut self) -> Result<Vec<Join<'a>>, SQLError<'a>> {
@@ -296,6 +333,8 @@ mod tests {
         let s = "SELECT abc, def, ghi;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![
                 Expression::column("abc"),
                 Expression::column("def"),
@@ -317,6 +356,8 @@ mod tests {
         let s = "SELECT abc, def, ghi FROM big_table;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![
                 Expression::column("abc"),
                 Expression::column("def"),
@@ -339,6 +380,8 @@ mod tests {
             "SELECT c.id, o.total FROM customers AS c JOIN orders AS o ON c.id == o.customer_id;";
         let mut parser = Parser::new(sql);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![
                 Expression::qualified_column("c", "id"),
                 Expression::qualified_column("o", "total"),
@@ -368,6 +411,8 @@ mod tests {
         let s = "SELECT abc, def, ghi FROM some_table WHERE abc < def;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![
                 Expression::column("abc"),
                 Expression::column("def"),
@@ -393,6 +438,8 @@ mod tests {
         let s = "SELECT users.id, orders.total, products.name FROM users JOIN orders ON users.id == orders.user_id INNER JOIN products ON orders.product_id == products.id;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![
                 Expression::qualified_column("users", "id"),
                 Expression::qualified_column("orders", "total"),
@@ -433,6 +480,8 @@ mod tests {
         let s = "SELECT 3 WHERE 1;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::from(3)]),
             table: None,
             joins: vec![],
@@ -468,6 +517,8 @@ mod tests {
         let s = "SELECT foo FROM bar WHERE baz ORDER BY qax, quux DESC;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::column("foo")]),
             table: Some(TableReference { name: "bar", alias: None }),
             joins: vec![],
@@ -493,6 +544,8 @@ mod tests {
         let s = "SELECT foo FROM bar WHERE baz ORDER BY qax ASC;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::column("foo")]),
             table: Some(TableReference { name: "bar", alias: None }),
             joins: vec![],
@@ -522,6 +575,8 @@ mod tests {
         let s = "SELECT foo FROM bar LIMIT 5;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::column("foo")]),
             table: Some(TableReference { name: "bar", alias: None }),
             joins: vec![],
@@ -536,6 +591,8 @@ mod tests {
         let s = "SELECT foo FROM bar WHERE baz ORDER BY qux LIMIT 10;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::column("foo")]),
             table: Some(TableReference { name: "bar", alias: None }),
             joins: vec![],
@@ -563,6 +620,8 @@ mod tests {
         let s = "SELECT foo FROM bar OFFSET 5;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::column("foo")]),
             table: Some(TableReference { name: "bar", alias: None }),
             joins: vec![],
@@ -577,6 +636,8 @@ mod tests {
         let s = "SELECT foo FROM bar LIMIT 10 OFFSET 5;";
         let mut parser = Parser::new(s);
         let expected_query = SelectQuery {
+            distinct: false,
+            group_by: vec![],
             columns: ExpressionList(vec![Expression::column("foo")]),
             table: Some(TableReference { name: "bar", alias: None }),
             joins: vec![],

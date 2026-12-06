@@ -49,10 +49,25 @@ pub struct Select {
     pub columns: Vec<String>,
     pub source: Source,
     pub predicate: Option<Expr>,
+    pub aggregation: Option<Aggregation>,
+    pub distinct: bool,
     pub sort: Vec<SortTerm>,
     pub projection: Option<Vec<Expr>>,
     pub offset: u32,
     pub limit: Option<u32>,
+}
+
+/// Consumes filtered rows and produces key slots followed by aggregate slots.
+pub struct Aggregation {
+    pub keys: Vec<Expr>,
+    pub aggregates: Vec<Aggregate>,
+}
+
+pub struct Aggregate {
+    pub kind: crate::sql_parser::parser::expr::AggregateFunctionKind,
+    /// None denotes COUNT(*), never an unevaluated wildcard.
+    pub argument: Option<Expr>,
+    pub distinct: bool,
 }
 
 #[allow(clippy::large_enum_variant, reason = "keep scan metadata inline in the statement plan")]
