@@ -58,7 +58,8 @@ pub fn join_access(
 
 // A probe skips pairs where its comparison would be false. Earlier AND
 // terms must therefore be boolean and infallible even for skipped pairs.
-// In particular, this engine's mixed NULL comparisons can report errors.
+// A nullable comparison cannot itself be a bound: UNKNOWN must still
+// evaluate subsequent terms, which may fail.
 fn collect_guard<'a>(expr: &'a Expr, inner: &Range<usize>, out: &mut Vec<Guard<'a>>) -> bool {
     let Expr::Binary { left, op, right } = expr else { return false };
     let Some((left, left_type)) = Operand::bind(left) else { return false };

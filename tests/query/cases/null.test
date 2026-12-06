@@ -1,0 +1,84 @@
+case null_predicates_use_three_valued_logic_and_sql_precedence
+sql
+  SELECT NULL, NULL = NULL, NULL != 1, 1 < NULL, NOT NULL, NULL + 1;
+expect rows
+  ["NULL", "(NULL == NULL)", "(NULL != 1)", "(1 < NULL)", "NOT NULL", "(NULL + 1)"]
+  [null, null, null, null, null, null]
+
+sql
+  SELECT NULL AND TRUE, NULL AND FALSE, NULL OR TRUE, NULL OR FALSE, TRUE AND NULL, FALSE OR NULL;
+expect rows
+  ["(NULL AND true)", "(NULL AND false)", "(NULL OR true)", "(NULL OR false)", "(true AND NULL)", "(false OR NULL)"]
+  [null, false, true, null, null, null]
+
+sql
+  SELECT 1 WHERE TRUE OR FALSE AND FALSE;
+expect rows
+  ["1"]
+  [1]
+
+sql
+  SELECT 1 WHERE NOT NULL IS NOT NULL AND 2 + NULL IS NULL AND (NULL = NULL) IS NULL;
+expect rows
+  ["1"]
+  [1]
+
+sql
+  SELECT 1 WHERE NULL;
+expect rows
+  ["1"]
+
+case unknown_does_not_short_circuit_errors
+sql
+  SELECT 1 WHERE NULL AND 1 / 0 = 0;
+expect rows
+  ["1"]
+  error: division by zero
+
+sql
+  SELECT 1 WHERE NULL OR 1 / 0 = 0;
+expect rows
+  ["1"]
+  error: division by zero
+
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, label TEXT NULLABLE);
+  INSERT INTO items (id, label) VALUES (1, NULL), (2, 'a');
+  CREATE INDEX items_label ON items (label);
+expect ok
+
+sql
+  SELECT id FROM items WHERE label = 'a' AND 1 / (id - 1) = 1;
+expect rows
+  ["id"]
+  error: division by zero
+  [2]
+
+case explicit_null_in_mutations_and_join_conditions
+sql
+  CREATE TABLE left_items (id INT PRIMARY KEY, link INT NULLABLE);
+  CREATE TABLE right_items (id INT PRIMARY KEY, link INT NULLABLE);
+  INSERT INTO left_items (id, link) VALUES (1, NULL), (2, 5), (3, 5);
+  INSERT INTO right_items (id, link) VALUES (4, NULL), (5, 5);
+  CREATE INDEX right_link ON right_items (link);
+  UPDATE left_items SET link = NULL WHERE id = 3;
+expect affected 1
+
+sql
+  SELECT l.id, r.id FROM left_items AS l JOIN right_items AS r ON l.link = r.link;
+expect rows
+  ["id", "id"]
+  [2, 5]
+
+sql
+  DELETE FROM left_items WHERE link != 5;
+expect affected 0
+
+sql
+  DELETE FROM left_items WHERE link IS NULL;
+expect affected 2
+
+sql
+  INSERT INTO left_items (id, link) VALUES (NULL, 5);
+expect execution error
+  storage error: constraint violation: column id does not accept NULL values

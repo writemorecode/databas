@@ -145,7 +145,7 @@ fn filter<'a, T: 'a>(
         match predicate.eval(slots(&row)) {
             Ok(value) => match value.as_ref() {
                 Value::Boolean(true) => Some(Ok(row)),
-                Value::Boolean(false) => None,
+                Value::Boolean(false) | Value::Null => None,
                 _ => Some(Err(ExecutorError::NonBooleanPredicate { value: value.into_owned() })),
             },
             Err(error) => Some(Err(error)),

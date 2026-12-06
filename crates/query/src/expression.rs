@@ -55,7 +55,7 @@ impl Expr {
         match self {
             Self::Literal(value) | Self::Parameter { value, .. } => value_type(value),
             Self::Column(column) => Some(column.data_type),
-            Self::Unary { op: Op::Not, .. } => Some(DataType::Boolean),
+            Self::Unary { op: Op::Not | Op::IsNull | Op::IsNotNull, .. } => Some(DataType::Boolean),
             Self::Unary { expr, .. } => expr.data_type(),
             Self::Binary { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Not, left, .. } => {
                 left.data_type()
@@ -142,6 +142,9 @@ impl fmt::Display for Expr {
             Self::Literal(value) => write!(f, "{value}"),
             Self::Parameter { index, .. } => write!(f, "${index}"),
             Self::Column(column) => write!(f, "{column}"),
+            Self::Unary { op: op @ (Op::IsNull | Op::IsNotNull), expr } => {
+                write!(f, "({expr} {op})")
+            }
             Self::Unary { op, expr } => write!(f, "{op}{expr}"),
             Self::Binary { left, op, right } => write!(f, "({left} {op} {right})"),
         }
@@ -164,6 +167,9 @@ fn negated_comparison(op: Op, left: &Expr, right: &Expr) -> Option<Op> {
 
 fn unary(op: Op, value: &Value) -> Result<Value, ExecutorError> {
     match (op, value) {
+        (Op::IsNull, value) => Ok(Value::Boolean(matches!(value, Value::Null))),
+        (Op::IsNotNull, value) => Ok(Value::Boolean(!matches!(value, Value::Null))),
+        (Op::Not | Op::Sub, Value::Null) => Ok(Value::Null),
         (Op::Not, Value::Boolean(value)) => Ok(Value::Boolean(!value)),
         (Op::Sub, Value::Integer(value)) => {
             value.checked_neg().map(Value::Integer).ok_or(ExecutorError::IntegerOverflow { op })
@@ -180,23 +186,32 @@ fn binary<'a>(
 ) -> Result<Value, ExecutorError> {
     if matches!(op, Op::And | Op::Or) {
         let boolean = |value: &Value| match value {
-            Value::Boolean(value) => Ok(*value),
+            Value::Boolean(value) => Ok(Some(*value)),
+            Value::Null => Ok(None),
             value => Err(ExecutorError::NonBooleanLogicalOperand { op, value: value.clone() }),
         };
+        let decisive = op == Op::Or;
         let left = boolean(left)?;
-        return if (op == Op::And && !left) || (op == Op::Or && left) {
-            Ok(Value::Boolean(left))
-        } else {
-            boolean(right()?.as_ref()).map(Value::Boolean)
-        };
+        if left == Some(decisive) {
+            return Ok(Value::Boolean(decisive));
+        }
+        let right = boolean(right()?.as_ref())?;
+        return Ok(match (left, right) {
+            (_, Some(value)) if value == decisive => Value::Boolean(decisive),
+            (Some(_), Some(_)) => Value::Boolean(!decisive),
+            _ => Value::Null,
+        });
     }
     let right = right()?;
+    if matches!(left, Value::Null) || matches!(right.as_ref(), Value::Null) {
+        return Ok(Value::Null);
+    }
     match op {
         Op::EqualsEquals | Op::NotEquals if value_type(left) == value_type(&right) => {
             Ok(Value::Boolean((op == Op::EqualsEquals) == (left == right.as_ref())))
         }
         Op::LessThan | Op::GreaterThan | Op::LessThanOrEqual | Op::GreaterThanOrEqual
-            if !matches!(left, Value::Null) && value_type(left) == value_type(&right) =>
+            if value_type(left) == value_type(&right) =>
         {
             let order = compare_non_null(left, &right);
             let matches = match op {

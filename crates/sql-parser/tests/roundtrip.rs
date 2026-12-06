@@ -401,6 +401,18 @@ fn float_literals_with_zero_fraction_keep_fractional_display() {
 }
 
 #[test]
+fn null_tests_round_trip_with_other_operators() {
+    for sql in [
+        "SELECT NULL, NOT x IS NOT NULL, x + 1 IS NULL, (x = y) IS NULL;",
+        "SELECT (x IS NULL) + 1, (NOT x) IS NULL, NOT x OR y AND z;",
+        "INSERT INTO t (x) VALUES (NULL);",
+        "UPDATE t SET x = NULL WHERE x IS NOT NULL;",
+    ] {
+        assert_round_trips(sql);
+    }
+}
+
+#[test]
 fn string_literals_with_opposite_quote_round_trip() {
     for sql in ["SELECT 'say \"hi\"';", "SELECT \"it's fine\";"] {
         let parsed = parse_statement(sql);

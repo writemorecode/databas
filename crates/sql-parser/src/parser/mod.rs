@@ -312,6 +312,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::True) => Expression::Literal(Literal::Boolean(true)),
             TokenKind::Keyword(Keyword::False) => Expression::Literal(Literal::Boolean(false)),
+            TokenKind::Keyword(Keyword::Null) => Expression::Literal(Literal::Null),
             TokenKind::Identifier(id) => {
                 Expression::ColumnReference(self.parse_column_reference(id)?)
             }
@@ -354,6 +355,23 @@ impl<'a> Parser<'a> {
                 )
             } {
                 break;
+            }
+            if token.kind == TokenKind::Keyword(Keyword::Is) {
+                if Op::NULL_TEST_BINDING_POWER < min_bp {
+                    break;
+                }
+                self.lexer.next();
+                let op = if self.lexer.peek().is_some_and(|token| {
+                    matches!(token, Ok(Token { kind: TokenKind::Keyword(Keyword::Not), .. }))
+                }) {
+                    self.lexer.next();
+                    Op::IsNotNull
+                } else {
+                    Op::IsNull
+                };
+                self.lexer.expect_token(TokenKind::Keyword(Keyword::Null))?;
+                lhs = Expression::UnaryOp((op, Box::new(lhs)));
+                continue;
             }
             let op = Op::try_from(*token)?;
             let (l_bp, r_bp) = op.infix_binding_power().ok_or(SQLError::new(

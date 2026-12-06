@@ -442,6 +442,7 @@ fn literal_value(literal: &Literal<'_>) -> Value {
         Literal::Number(NumberKind::Integer(value)) => Value::Integer(*value),
         Literal::Number(NumberKind::Float(value)) => Value::Float(*value),
         Literal::Boolean(value) => Value::Boolean(*value),
+        Literal::Null => Value::Null,
     }
 }
 
