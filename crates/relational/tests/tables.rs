@@ -97,7 +97,7 @@ fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> Relational
             let rows = s
                 .index_scan(&table, index, &IndexValueRange::default(), Forward)?
                 .collect::<RelationalResult<Vec<_>>>()?;
-            assert_eq!(rows.iter().map(|row| row.key).collect::<Vec<_>>(), [2, 1]);
+            assert_eq!(rows.iter().map(integer_id).collect::<Vec<_>>(), [2, 1]);
             assert_eq!(
                 rows[1].values,
                 [
@@ -114,7 +114,7 @@ fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> Relational
             IndexValueRange { lower: Some(IndexBound::Exclusive(exact_bound)), upper: None };
         let keys = s
             .index_scan(&table, &indexes[0], &range, Forward)?
-            .map(|r| r.map(|r| r.key))
+            .map(|row| row.map(|row| integer_id(&row)))
             .collect::<RelationalResult<Vec<_>>>()?;
         assert_eq!(keys, [1]);
         Ok(())
@@ -130,6 +130,17 @@ fn invalid_schemas_and_rows_do_not_change_existing_data() -> RelationalResult<()
         db.transact(Mode::Ddl, &[], |s| s.create_table("items", TupleSchema { columns })),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey { .. }))
     ));
+    for data_type in [Type::Char(0), Type::Decimal { precision: 2, scale: 3 }] {
+        let columns = vec![column("id", data_type, false, false)];
+        assert!(matches!(
+            db.transact(Mode::Ddl, &[], |s| s.create_table_with_primary_key(
+                "items",
+                TupleSchema { columns },
+                &["id"],
+            )),
+            Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidColumnType { .. }))
+        ));
+    }
     let table = fixture.create_table("items")?;
     assert!(matches!(
         fixture.create_table("items"),

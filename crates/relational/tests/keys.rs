@@ -12,6 +12,61 @@ mod support;
 use support::{Fixture, column, locks, text};
 
 #[test]
+fn composite_primary_keys_compare_coerced_assignments() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.db.transact(Mode::Ddl, &[], |s| {
+        s.create_table_with_primary_key(
+            "prices",
+            TupleSchema {
+                columns: vec![
+                    column("amount", Type::Decimal { precision: 5, scale: 2 }, false, false),
+                    column("code", Type::Char(3), false, false),
+                    column("label", Type::Text, false, false),
+                ],
+            },
+            &["code", "amount"],
+        )
+    })?;
+    let write = locks(&table, LockMode::Exclusive);
+    let amount = |value: &str| Value::Decimal(value.parse().unwrap());
+    fixture.db.transact(Mode::Ordinary, &write, |s| {
+        s.insert(&table, &[amount("2.005"), text("é"), text("original")])
+    })?;
+    assert!(matches!(
+        fixture.db.transact(Mode::Ordinary, &write, |s| {
+            s.insert(&table, &[amount("2.014"), text("é  "), text("duplicate")])
+        }),
+        Err(RelationalError::Constraint(ConstraintError::DuplicateKey))
+    ));
+
+    let index = fixture
+        .db
+        .transact(Mode::Ddl, &[], |s| s.create_index("by_label", "prices", &["label"]))?;
+    let fixture = fixture.reopen()?;
+    let scan = |s: &databas_relational::Statement<'_>| {
+        s.index_scan(&table, &index, &IndexValueRange::default(), Forward)?
+            .collect::<RelationalResult<Vec<_>>>()
+    };
+    fixture.db.transact(Mode::Ordinary, &write, |s| {
+        let rows = scan(s)?;
+        assert_eq!(rows.len(), 1);
+        let locator = &rows[0].locator;
+        s.update_row(&table, locator, &[amount("2.014"), text("é "), text("updated")])?;
+        assert!(matches!(
+            s.update_row(&table, locator, &[amount("2.015"), text("é"), text("invalid")]),
+            Err(RelationalError::InvalidArgument(InvalidArgumentError::PrimaryKeyUpdate {
+                column, ..
+            })) if column == "amount"
+        ));
+        let rows = scan(s)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(&rows[0].locator, locator);
+        assert_eq!(rows[0].values, [amount("2.01"), Value::Char("é  ".into()), text("updated")]);
+        Ok(())
+    })
+}
+
+#[test]
 fn hidden_row_ids_distinguish_duplicates_and_survive_updates_and_reopen() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let table = fixture.db.transact(Mode::Ddl, &[], |s| {
