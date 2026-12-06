@@ -29,12 +29,14 @@
 mod catalog;
 mod cursor;
 mod database;
+mod decimal;
 pub mod error;
 mod index_range;
 mod lock_manager;
 mod records;
 mod schema;
 mod statement;
+mod timestamp;
 mod transaction;
 mod tuple;
 mod types;
@@ -43,6 +45,7 @@ use databas_storage as storage;
 
 pub use cursor::Row;
 pub use database::{Database, StatementTransactionMode};
+pub use decimal::{Decimal, DecimalError, MAX_DECIMAL_PRECISION};
 pub use error::{
     ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, InternalError,
     InvalidArgumentError, LimitExceededError, RelationalError, RelationalResult,
@@ -54,6 +57,7 @@ pub use schema::{
 };
 pub use statement::Statement;
 pub use storage::{CheckpointOutcome, PageId, TxnId};
+pub use timestamp::{Timestamp, TimestampError};
 pub use transaction::ActiveTransaction;
 pub use tuple::Value;
 pub use types::{CatalogId, ScanDirection, TableKey, TableKeyBound, TableKeyRange};
