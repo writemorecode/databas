@@ -11,8 +11,25 @@ pub(super) fn parse(text: &str) -> Result<Value, &'static str> {
             if let Some(text) = text.strip_prefix('"') {
                 return parse_string(text).map(Value::String);
             }
+            if let Some(text) = text.strip_prefix("CHAR ") {
+                return parse_string(text.strip_prefix('"').ok_or("expected double-quoted CHAR")?)
+                    .map(Value::Char);
+            }
+            if let Some(text) = text.strip_prefix("TIMESTAMP ") {
+                let text = text
+                    .strip_prefix('\'')
+                    .and_then(|text| text.strip_suffix('\''))
+                    .ok_or("expected single-quoted TIMESTAMP")?;
+                return text.parse().map(Value::Timestamp).map_err(|_error| "invalid TIMESTAMP");
+            }
             if !text.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.')) {
-                return Err("expected null, true, false, a number, or double-quoted TEXT");
+                return Err("expected null, true, false, a number, TEXT, CHAR, or TIMESTAMP");
+            }
+            if let Some(digits) = text.strip_suffix('d') {
+                return digits
+                    .parse()
+                    .map(Value::Decimal)
+                    .map_err(|_error| "invalid DECIMAL before 'd'");
             }
             if let Some(digits) = text.strip_suffix('u') {
                 return digits

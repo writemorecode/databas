@@ -1,0 +1,163 @@
+case decimal_arithmetic_keeps_base_ten_values_and_checks_results
+sql
+  SELECT 0.1 + 0.20, 2 * 1.125, -1.0 / 128, 2147483648 + 1;
+expect rows
+  ["(0.1 + 0.20)", "(2 * 1.125)", "(-1.0 / 128)", "(2147483648 + 1)"]
+  [0.30d, 2.250d, -0.007813d, 2147483649d]
+
+sql
+  SELECT 1 WHERE .1 + .2 = .3000 AND 1.0000 = 1 AND 9999999999.99 <> 9999999999.98;
+expect rows
+  ["1"]
+  [1]
+
+sql
+  SELECT 999999999999999999. + 1;
+expect rows
+  ["(999999999999999999 + 1)"]
+  error: decimal overflow while evaluating operator +
+
+sql
+  SELECT 1000000000000000000.00;
+expect planning error
+  numeric literal 1000000000000000000.00: decimal overflow
+
+case decimal_assignment_rounds_ties_away_and_rejects_overflow_atomically
+sql
+  CREATE TABLE sales (id INT PRIMARY KEY, amount DECIMAL(12,2), tax DECIMAL(4,4));
+  INSERT INTO sales (id, amount, tax) VALUES (1, 9999999999.99, -0.9999), (2, -9999999999.99, 0.99994), (3, 10, 0), (4, -1.005, 0.00005);
+  CREATE INDEX sales_amount ON sales (amount);
+expect ok
+
+sql
+  UPDATE sales SET amount = amount + tax + 0.001 WHERE id = 4;
+expect affected 1
+
+sql
+  INSERT INTO sales (id, amount, tax) VALUES (5, 0, 0), (6, 0, 0.99995);
+expect execution error
+  storage error: constraint violation: column tax: decimal overflow
+
+sql
+  UPDATE sales SET amount = 9999999999.995 WHERE id = 3;
+expect execution error
+  storage error: constraint violation: column amount: decimal overflow
+
+sql
+  SELECT * FROM sales ORDER BY id;
+expect rows
+  ["id", "amount", "tax"]
+  [1, 9999999999.99d, -0.9999d]
+  [2, -9999999999.99d, 0.9999d]
+  [3, 10.00d, 0.0000d]
+  [4, -1.01d, 0.0001d]
+
+sql
+  SELECT id FROM sales WHERE amount < -1.005 ORDER BY amount;
+expect rows
+  ["id"]
+  [2]
+  [4]
+
+sql
+  SELECT id FROM sales WHERE amount = 10;
+expect rows
+  ["id"]
+  [3]
+
+sql
+  SELECT id FROM sales WHERE amount = 9.9999;
+expect rows
+  ["id"]
+
+case decimal_join_probe_compares_different_declared_scales_exactly
+sql
+  CREATE TABLE t (id INT PRIMARY KEY, amount DECIMAL(12,2));
+  CREATE TABLE u (id INT PRIMARY KEY, amount DECIMAL(4,4));
+  INSERT INTO t (id, amount) VALUES (1, 0.2), (2, 0.21);
+  INSERT INTO u (id, amount) VALUES (1, 0.2000), (2, 0.2001);
+  CREATE INDEX t_amount ON t (amount);
+  CREATE INDEX u_amount ON u (amount);
+expect ok
+
+sql
+  SELECT t.id, u.id FROM t JOIN u ON t.amount = u.amount;
+expect rows
+  ["id", "id"]
+  [1, 1]
+
+case timestamp_is_native_orders_chronologically_and_rejects_invalid_inputs
+sql
+  CREATE TABLE positions (id INT PRIMARY KEY, opened_at TIMESTAMP NULLABLE);
+  INSERT INTO positions (id, opened_at) VALUES (1, TIMESTAMP '2100-12-31 23:59:59'), (2, '1900-01-01 01:02:03'), (3, NULL), (4, TIMESTAMP '2000-02-29 12:34:56');
+  CREATE INDEX positions_opened_at ON positions (opened_at);
+expect ok
+
+sql
+  SELECT id, opened_at FROM positions WHERE opened_at >= '1900-01-01 01:02:03' ORDER BY opened_at;
+expect rows
+  ["id", "opened_at"]
+  [2, TIMESTAMP '1900-01-01 01:02:03']
+  [4, TIMESTAMP '2000-02-29 12:34:56']
+  [1, TIMESTAMP '2100-12-31 23:59:59']
+
+sql
+  UPDATE positions SET opened_at = TIMESTAMP '2000-02-29 12:34:56' WHERE opened_at IS NULL;
+expect affected 1
+
+sql
+  UPDATE positions SET opened_at = '1900-02-29 00:00:00' WHERE id = 1;
+expect execution error
+  storage error: constraint violation: column opened_at: expected timestamp YYYY-MM-DD HH:MM:SS in years 0001 through 9999
+
+sql
+  SELECT TIMESTAMP '2000-02-29 12:34:56.1';
+expect planning error
+  invalid TIMESTAMP literal "2000-02-29 12:34:56.1": expected timestamp YYYY-MM-DD HH:MM:SS in years 0001 through 9999
+
+case char_pads_unicode_and_compares_without_trailing_spaces
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, code CHAR(3), label TEXT);
+  INSERT INTO items (id, code, label) VALUES (1, 'a b', 'a b'), (2, 'a', 'a  '), (3, 'éβ🌱', 'éβ🌱'), (4, '', ' ');
+  CREATE INDEX items_code ON items (code);
+expect ok
+
+sql
+  SELECT id, code FROM items WHERE code = label ORDER BY code;
+expect rows
+  ["id", "code"]
+  [4, CHAR "   "]
+  [2, CHAR "a  "]
+  [1, CHAR "a b"]
+  [3, CHAR "éβ🌱"]
+
+sql
+  SELECT id FROM items WHERE code = 'a     ';
+expect rows
+  ["id"]
+  [2]
+
+sql
+  SELECT id FROM items WHERE label = 'a';
+expect rows
+  ["id"]
+
+sql
+  UPDATE items SET code = label WHERE id = 3;
+expect affected 1
+
+sql
+  UPDATE items SET code = 'éééé' WHERE id = 3;
+expect execution error
+  storage error: constraint violation: column code accepts at most 3 characters, got 4
+
+case parameterized_value_types_require_valid_dimensions
+sql
+  CREATE TABLE invalid (id INT PRIMARY KEY, amount DECIMAL(4,5));
+expect execution error
+  storage error: invalid argument: invalid type Decimal { precision: 4, scale: 5 } for column amount
+
+sql
+  CREATE TABLE invalid (id INT PRIMARY KEY, code CHAR(0));
+expect execution error
+  storage error: invalid argument: invalid type Char(0) for column code

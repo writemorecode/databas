@@ -1,0 +1,43 @@
+case binds_native_values_alongside_contextual_sql_literals
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, amount DECIMAL(6,2), ratio FLOAT, code CHAR(3), recorded TIMESTAMP, note TEXT NULLABLE);
+expect schema
+
+sql
+  INSERT INTO items (id, ratio, amount, code, recorded, note)
+    VALUES (1, -1.25, -$1, $2, $3, $4);
+params
+  12.345d
+  CHAR "é"
+  TIMESTAMP '2000-02-29 12:34:56'
+  null
+expect affected 1
+
+sql
+  UPDATE items SET ratio = $1 + .25 WHERE id = $2;
+params
+  1.0
+  1
+expect affected 1
+
+sql
+  SELECT amount, ratio, code, recorded, note FROM items
+    WHERE $1 = '2000-02-29 12:34:56' AND recorded = $1 AND ratio = 1.25;
+params
+  TIMESTAMP '2000-02-29 12:34:56'
+expect rows
+  ["amount", "ratio", "code", "recorded", "note"]
+  [-12.35d, 1.25, CHAR "é  ", TIMESTAMP '2000-02-29 12:34:56', null]
+
+sql
+  UPDATE items SET ratio = $1;
+params
+  1.25d
+expect execution error
+  storage error: constraint violation: column ratio expects Float, got decimal
+
+sql
+  SELECT amount, ratio, code, recorded, note FROM items;
+expect rows
+  ["amount", "ratio", "code", "recorded", "note"]
+  [-12.35d, 1.25, CHAR "é  ", TIMESTAMP '2000-02-29 12:34:56', null]

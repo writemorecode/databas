@@ -60,6 +60,7 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NumberKind;
     use crate::parser::{
         Parser, SqlItem,
         expr::{Expression, Literal},
@@ -81,12 +82,12 @@ mod tests {
                 ExpressionList(vec![
                     Expression::from(123),
                     Expression::Literal(Literal::String("Cake")),
-                    Expression::from(45.67f32),
+                    Expression::Literal(Literal::Number(NumberKind::Decimal("45.67"))),
                 ]),
                 ExpressionList(vec![
                     Expression::from(789),
                     Expression::Literal(Literal::String("Waffles")),
-                    Expression::from(10.00f32),
+                    Expression::Literal(Literal::Number(NumberKind::Decimal("10.00"))),
                 ]),
             ]),
         };

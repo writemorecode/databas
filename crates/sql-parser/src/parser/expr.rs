@@ -6,7 +6,9 @@ use crate::parser::Op;
 #[derive(Debug, PartialEq)]
 pub enum Literal<'a> {
     String(&'a str),
-    Number(NumberKind),
+    Number(NumberKind<'a>),
+    Float(&'a str),
+    Timestamp(&'a str),
     Boolean(bool),
     Null,
 }
@@ -48,12 +50,6 @@ pub enum Expression<'a> {
 impl From<i32> for Expression<'_> {
     fn from(value: i32) -> Self {
         Expression::Literal(Literal::Number(NumberKind::Integer(value)))
-    }
-}
-
-impl From<f32> for Expression<'_> {
-    fn from(value: f32) -> Self {
-        Expression::Literal(Literal::Number(NumberKind::Float(value)))
     }
 }
 
@@ -179,7 +175,12 @@ impl Display for AggregateFunction<'_> {
 impl Display for Literal<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Literal::String(s) => {
+            Literal::String(s) | Literal::Float(s) | Literal::Timestamp(s) => {
+                match self {
+                    Literal::Float(_) => write!(f, "FLOAT ")?,
+                    Literal::Timestamp(_) => write!(f, "TIMESTAMP ")?,
+                    _ => {}
+                }
                 let quote = if s.contains('"') && !s.contains('\'') { '\'' } else { '"' };
                 write!(f, "{quote}{s}{quote}")
             }

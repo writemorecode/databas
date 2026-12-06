@@ -103,8 +103,58 @@ uses the engine's existing NULL and column constraint behavior. Both `=` and
 The session checks the entire request's parameter count and positions before
 executing any item, including transaction commands. Other errors still follow
 the ordinary statement transaction policy. The native protocol adds a separate
-parameterized request frame; startup, plain queries, and result frames are
-unchanged. Only requests with nonempty parameter lists require an updated server.
+parameterized request frame without changing the startup, plain-query, or
+result frame layouts. A request with a nonempty parameter list requires a
+server that supports that frame.
+
+### SQL values
+
+- **`DECIMAL(p,s)`**: `1 ≤ p ≤ 18` and `0 ≤ s ≤ p`. A value is a signed
+  `coefficient × 10^-s`, where `abs(coefficient) < 10^p`. For example, `DECIMAL(12,2)` runs from
+  −9999999999.99 to 9999999999.99, and `DECIMAL(4,4)` from −0.9999 to 0.9999.
+  Bare fractional literals (such as `.10` or `2.00`) and integer literals outside
+  `INT` default to exact decimals, with no exponent syntax. Assignment from
+  `INT` or `DECIMAL` rounds to the column scale, with ties away from zero, then
+  checks precision. Comparisons with `INT` or `DECIMAL` use the exact values,
+  without rounding. In mixed arithmetic `INT` is promoted exactly. Addition and
+  subtraction use the larger operand scale; multiplication adds the scales;
+  division rounds to `max(6, lhs scale, rhs scale)` digits, ties away from zero.
+  A result with a coefficient of 18 digits or fewer and scale at most 18 is
+  representable; other results and division by zero are errors. There is no
+  implicit conversion between typed `FLOAT` and `DECIMAL` values. Numeric
+  literals that default to `DECIMAL` can still be parsed as `FLOAT` in a `FLOAT`
+  assignment or next to a `FLOAT` operand. Use `FLOAT '1.5'` to explicitly
+  request a float result.
+- **`TIMESTAMP`**: a client-supplied Gregorian date and time, at whole-second
+  precision, without a time zone. Use `TIMESTAMP '2000-02-29 12:34:56'` or a
+  quoted string of the same form in a timestamp assignment or comparison.
+  Years 0001 through 9999 are supported; impossible dates, leap seconds, offsets,
+  and fractional seconds are rejected. There is no clock-generated default.
+- **`CHAR(n)`**: counts Unicode scalar values (not bytes or grapheme clusters),
+  with `1 ≤ n ≤ 65535` subject to ordinary row and index size limits. Text longer
+  than `n` is rejected; shorter text is right-padded with ASCII spaces. Results
+  return the padding. Comparisons involving `CHAR` ignore trailing ASCII spaces
+  in both operands and compare the remaining UTF-8 bytes case-sensitively.
+  `TEXT` compared with `TEXT` retains its existing significant trailing spaces.
+  Assigning a `CHAR` value to a different `CHAR` width removes the old padding
+  before applying the new width; assigning it to `TEXT` retains the padding.
+- **`NULL`**: may be supplied in `INSERT` or `UPDATE` for `NULLABLE` columns.
+  Comparisons and arithmetic with NULL return NULL, and `IS NULL` / `IS NOT NULL`
+  return booleans. `NOT NULL` as an expression is unknown; `AND` and `OR` use
+  three-valued logic. Only true predicates pass `WHERE` or `ON`.
+
+The Rust relational and TCP client APIs return `Value::Decimal(Decimal)`,
+`Value::Timestamp(Timestamp)`, `Value::Char(String)`, and `Value::Null`.
+`Decimal` exposes the coefficient and scale, and `Timestamp` exposes signed
+seconds relative to `1970-01-01 00:00:00` on the same calendar.
+
+Compatibility: storage pages, WAL, catalog row layout, and existing tuple/key
+encodings are unchanged. Existing databases do not need migration. Older
+engines cannot read the new catalog or value tags. TCP framing remains v1 and
+old row tags are unchanged; reading results with new value tags requires a
+client that understands them. Older clients can still query results containing
+only the original value types. The existing integer primary-key rules are
+unchanged.
 
 ### Query execution tests
 
@@ -151,7 +201,9 @@ statement error ends the block. The available expectations are:
   change, an affected-row count, and a transaction command respectively.
 - `expect rows` compares the column names followed by one line per row, in
   order. Use double quotes and Rust-style escapes for strings, `null` for NULL,
-  `true` or `false` for booleans, and a `u` suffix for unsigned integers.
+  `true` or `false` for booleans, a `u` suffix for unsigned integers, and a
+  `d` suffix for exact decimals. Use `TIMESTAMP 'YYYY-MM-DD HH:MM:SS'` for
+  timestamps and `CHAR "text "` for padded fixed-width text.
   A row error appears as `error: MESSAGE` in place of its row.
 - `expect plan` compares the plan returned by `EXPLAIN`.
 - `expect parse error`, `expect planning error`, `expect execution error`,
@@ -185,8 +237,10 @@ expect rows
 
 Parameter values are lowercase `null`, `true`, or `false`; decimal `i32`
 (e.g. `-12`); finite `f32` with a decimal point or exponent (e.g. `2.0`, `1e3`);
-decimal `u64` with a lowercase `u` suffix; or double-quoted TEXT. Strings
-support literal Unicode and Rust-style escapes: `\0`, `\n`, `\r`, `\t`, `\\`,
+decimal `u64` with a lowercase `u` suffix; exact DECIMAL with a lowercase
+`d` suffix (e.g. `0.10d`); `TIMESTAMP '2000-02-29 12:34:56'`; or double-quoted
+TEXT. Use `CHAR "text"` for a CHAR value. Both string types support literal
+Unicode and Rust-style escapes: `\0`, `\n`, `\r`, `\t`, `\\`,
 `\"`, `\'`, `\xNN` (ASCII), and `\u{...}` (Unicode scalar value).
 
 Invalid fixture values are runner errors, not SQL errors. To reproduce one,

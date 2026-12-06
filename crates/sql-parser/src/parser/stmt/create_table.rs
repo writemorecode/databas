@@ -4,7 +4,7 @@ use crate::{
     error::{SQLError, SQLErrorKind},
     lexer::{
         token::Token,
-        token_kind::{Keyword, TokenKind},
+        token_kind::{Keyword, NumberKind, TokenKind},
     },
     parser::Parser,
 };
@@ -13,6 +13,9 @@ use crate::{
 pub enum ColumnType {
     Int,
     Float,
+    Decimal { precision: u8, scale: u8 },
+    Timestamp,
+    Char(u16),
     Text,
 }
 
@@ -21,6 +24,9 @@ impl Display for ColumnType {
         match self {
             ColumnType::Int => write!(f, "INT"),
             ColumnType::Float => write!(f, "FLOAT"),
+            ColumnType::Decimal { precision, scale } => write!(f, "DECIMAL({precision}, {scale})"),
+            ColumnType::Timestamp => write!(f, "TIMESTAMP"),
+            ColumnType::Char(width) => write!(f, "CHAR({width})"),
             ColumnType::Text => write!(f, "TEXT"),
         }
     }
@@ -107,6 +113,23 @@ impl<'a> Parser<'a> {
         let column_type = match self.lexer.next() {
             Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Int), .. })) => ColumnType::Int,
             Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Float), .. })) => ColumnType::Float,
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Timestamp), .. })) => {
+                ColumnType::Timestamp
+            }
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Decimal), .. })) => {
+                self.lexer.expect_token(TokenKind::LeftParen)?;
+                let precision = self.parse_type_argument()?;
+                self.lexer.expect_token(TokenKind::Comma)?;
+                let scale = self.parse_type_argument()?;
+                self.lexer.expect_token(TokenKind::RightParen)?;
+                ColumnType::Decimal { precision, scale }
+            }
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Char), .. })) => {
+                self.lexer.expect_token(TokenKind::LeftParen)?;
+                let width = self.parse_type_argument()?;
+                self.lexer.expect_token(TokenKind::RightParen)?;
+                ColumnType::Char(width)
+            }
             Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Text), .. })) => ColumnType::Text,
             Some(Ok(Token { kind, offset })) => {
                 return Err(SQLError::new(SQLErrorKind::InvalidDataType { got: kind }, offset));
@@ -134,6 +157,22 @@ impl<'a> Parser<'a> {
         }
 
         Ok(Column { name, column_type, constraints })
+    }
+
+    fn parse_type_argument<T: TryFrom<i32>>(&mut self) -> Result<T, SQLError<'a>> {
+        let token = self
+            .lexer
+            .next()
+            .ok_or(SQLError::new(SQLErrorKind::UnexpectedEnd, self.lexer.position))??;
+        let TokenKind::Number(NumberKind::Integer(value)) = token.kind else {
+            return Err(SQLError::new(
+                SQLErrorKind::ExpectedInteger { got: token.kind },
+                token.offset,
+            ));
+        };
+        T::try_from(value).map_err(|_out_of_range| {
+            SQLError::new(SQLErrorKind::TypeArgumentOutOfRange { value }, token.offset)
+        })
     }
 }
 

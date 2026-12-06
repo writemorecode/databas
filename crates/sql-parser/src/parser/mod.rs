@@ -17,7 +17,6 @@ use crate::lexer::token_kind::{Aggregate, Keyword, NumberKind, TokenKind};
 #[derive(Debug)]
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
-    source: &'a str,
     parameter_count: usize,
     parameters: HashSet<NonZeroUsize>,
 }
@@ -65,7 +64,7 @@ impl<'a> Iterator for Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Self {
-        Self { lexer: Lexer::new(source), source, parameter_count: 0, parameters: HashSet::new() }
+        Self { lexer: Lexer::new(source), parameter_count: 0, parameters: HashSet::new() }
     }
 
     /// Highest parameter position encountered so far (zero if there are none).
@@ -278,14 +277,13 @@ impl<'a> Parser<'a> {
             SQLErrorKind::InvalidPrefixOperator { op: tok.kind },
             tok.offset,
         ))?;
-        // The magnitude of i32::MIN exceeds i32::MAX, so the lexer classifies
-        // it as a float. Use the spelling to distinguish it from decimal
-        // literals and other magnitudes rounded to the same float.
+        // Keep -2147483648 an INT even though its unsigned magnitude was
+        // classified as a decimal token. Fractional spellings are distinct.
         if op == Op::Sub
-            && let Some(Ok(Token { kind: TokenKind::Number(NumberKind::Float(_)), offset })) =
-                self.lexer.peek().copied()
-            && self.source.get(offset..self.lexer.position).and_then(|literal| literal.parse().ok())
-                == Some(i32::MIN.unsigned_abs())
+            && let Some(Ok(Token {
+                kind: TokenKind::Number(NumberKind::Decimal(spelling)), ..
+            })) = self.lexer.peek().copied()
+            && spelling.parse() == Ok(i32::MIN.unsigned_abs())
         {
             self.lexer.next();
             return Ok(Expression::Literal(Literal::Number(NumberKind::Integer(i32::MIN))));
@@ -313,6 +311,20 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::True) => Expression::Literal(Literal::Boolean(true)),
             TokenKind::Keyword(Keyword::False) => Expression::Literal(Literal::Boolean(false)),
             TokenKind::Keyword(Keyword::Null) => Expression::Literal(Literal::Null),
+            TokenKind::Keyword(Keyword::Float | Keyword::Timestamp) => {
+                let Some(next) = self.lexer.next() else {
+                    return Err(SQLError::new(SQLErrorKind::UnexpectedEnd, self.lexer.position));
+                };
+                let next = next?;
+                let TokenKind::String(text) = next.kind else {
+                    return Err(SQLError::new(SQLErrorKind::Other(next.kind), next.offset));
+                };
+                Expression::Literal(if token.kind == TokenKind::Keyword(Keyword::Float) {
+                    Literal::Float(text)
+                } else {
+                    Literal::Timestamp(text)
+                })
+            }
             TokenKind::Identifier(id) => {
                 Expression::ColumnReference(self.parse_column_reference(id)?)
             }

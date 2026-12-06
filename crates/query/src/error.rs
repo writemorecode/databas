@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::relational::{DecimalError, RelationalError, Value};
+use crate::relational::{DecimalError, RelationalError, TimestampError, Value};
 use crate::sql_parser::parser::op::Op;
 
 /// The phase in which a statement failed before returning output.
@@ -45,6 +45,20 @@ pub enum PlannerError {
     UnsupportedStatement { statement: String },
     #[error("no value supplied for parameter ${index}")]
     UnboundParameter { index: usize },
+    #[error("numeric literal {literal}: {source}")]
+    DecimalLiteral {
+        literal: String,
+        #[source]
+        source: DecimalError,
+    },
+    #[error("invalid or out-of-range FLOAT literal {literal:?}")]
+    FloatLiteral { literal: String },
+    #[error("invalid TIMESTAMP literal {literal:?}: {source}")]
+    TimestampLiteral {
+        literal: String,
+        #[source]
+        source: TimestampError,
+    },
     #[error("unsupported expression: {expression}")]
     UnsupportedExpression { expression: String },
     #[error("unsupported aggregate function: {function}")]

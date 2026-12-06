@@ -29,6 +29,7 @@ pub enum SQLErrorKind<'a> {
     InvalidOperator { op: TokenKind<'a> },
     InvalidPrefixOperator { op: TokenKind<'a> },
     InvalidDataType { got: TokenKind<'a> },
+    TypeArgumentOutOfRange { value: i32 },
     Other(TokenKind<'a>),
     UnclosedParenthesis,
     UnexpectedEnd,
@@ -95,6 +96,9 @@ impl Display for SQLErrorKind<'_> {
             }
             SQLErrorKind::InvalidDataType { got: data_type } => {
                 write!(f, "Invalid data type '{data_type}'")
+            }
+            SQLErrorKind::TypeArgumentOutOfRange { value } => {
+                write!(f, "Type argument {value} is out of range")
             }
             SQLErrorKind::DuplicateConstraint { column, constraint } => {
                 write!(f, "Duplicate constraint for column '{column}': {constraint}")

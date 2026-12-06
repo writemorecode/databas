@@ -130,6 +130,7 @@ impl<'a> Iterator for Lexer<'a> {
             '*' => return tok(TokenKind::Asterisk),
             '/' => return tok(TokenKind::Slash),
             ',' => return tok(TokenKind::Comma),
+            '.' if self.rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => Started::Number,
             '.' => return tok(TokenKind::Dot),
             ';' => return tok(TokenKind::Semicolon),
             '?' => return tok(TokenKind::AnonymousParameter),
@@ -159,8 +160,8 @@ impl<'a> Iterator for Lexer<'a> {
 
                 let kind = if let Ok(parsed) = literal.parse::<i32>() {
                     NumberKind::Integer(parsed)
-                } else if let Ok(parsed) = literal.parse::<f32>() {
-                    NumberKind::Float(parsed)
+                } else if literal.bytes().filter(|&byte| byte == b'.').take(2).count() <= 1 {
+                    NumberKind::Decimal(literal)
                 } else {
                     return Some(Err(SQLError::new(SQLErrorKind::InvalidNumber, c_at)));
                 };
@@ -205,6 +206,12 @@ impl<'a> Iterator for Lexer<'a> {
                         MaybeEquals::Equals => TokenKind::EqualsEquals,
                         MaybeEquals::NotEquals => TokenKind::NotEquals,
                     }
+                } else if matches!(maybe_equals, MaybeEquals::LessThan)
+                    && self.rest.starts_with('>')
+                {
+                    self.position += 1;
+                    self.rest = &self.rest[1..];
+                    TokenKind::NotEquals
                 } else {
                     match maybe_equals {
                         MaybeEquals::LessThan => TokenKind::LessThan,
@@ -229,7 +236,7 @@ impl<'a> Iterator for Lexer<'a> {
 mod tests {
     use super::*;
     use crate::error::SQLErrorKind;
-    use token_kind::NumberKind::{Float, Integer};
+    use token_kind::NumberKind::{Decimal, Integer};
     use token_kind::{Aggregate, Keyword};
 
     trait LexerExt {
@@ -257,11 +264,12 @@ mod tests {
 
     #[test]
     fn test_equality_symbols() {
-        let s = "== != =";
+        let s = "== != = <>";
         let mut lexer = Lexer::new(s);
         lexer.expect(TokenKind::EqualsEquals, 0);
         lexer.expect(TokenKind::NotEquals, 3);
         lexer.expect(TokenKind::Equals, 6);
+        lexer.expect(TokenKind::NotEquals, 8);
     }
 
     #[test]
@@ -283,10 +291,13 @@ mod tests {
     }
 
     #[test]
-    fn test_lex_floating_point_number() {
-        let s = "12.345";
+    fn lexer_keeps_the_spelling_of_exact_numeric_literals() {
+        let s = "9999999999.99 .0120 5. 2147483648";
         let mut lexer = Lexer::new(s);
-        lexer.expect(TokenKind::Number(Float(12.345f32)), 0);
+        lexer.expect(TokenKind::Number(Decimal("9999999999.99")), 0);
+        lexer.expect(TokenKind::Number(Decimal(".0120")), 14);
+        lexer.expect(TokenKind::Number(Decimal("5.")), 20);
+        lexer.expect(TokenKind::Number(Decimal("2147483648")), 23);
         assert!(lexer.rest.is_empty());
         assert_eq!(lexer.position, s.len());
     }

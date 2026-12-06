@@ -1,9 +1,11 @@
 use std::fmt::Display;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub enum NumberKind {
+pub enum NumberKind<'a> {
     Integer(i32),
-    Float(f32),
+    /// A fractional literal or integer outside i32. Keep its exact spelling
+    /// until binding determines the target type.
+    Decimal(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,7 +13,7 @@ pub enum TokenKind<'a> {
     String(&'a str),
     Identifier(&'a str),
     Keyword(Keyword),
-    Number(NumberKind),
+    Number(NumberKind<'a>),
     AnonymousParameter,
     NumberedParameter(std::num::NonZeroUsize),
     LeftParen,
@@ -67,6 +69,9 @@ pub enum Keyword {
     On,
     Int,
     Float,
+    Decimal,
+    Timestamp,
+    Char,
     Text,
     Aggregate(Aggregate),
     Primary,
@@ -123,6 +128,9 @@ impl Display for Keyword {
             Keyword::On => write!(f, "ON"),
             Keyword::Int => write!(f, "INT"),
             Keyword::Float => write!(f, "FLOAT"),
+            Keyword::Decimal => write!(f, "DECIMAL"),
+            Keyword::Timestamp => write!(f, "TIMESTAMP"),
+            Keyword::Char => write!(f, "CHAR"),
             Keyword::Text => write!(f, "TEXT"),
             Keyword::Aggregate(aggregate) => match aggregate {
                 Aggregate::Sum => write!(f, "SUM"),
@@ -147,7 +155,7 @@ impl Display for TokenKind<'_> {
         match self {
             TokenKind::String(s) => write!(f, "STRING ('{s}')"),
             TokenKind::Number(NumberKind::Integer(n)) => write!(f, "INTEGER ({n})"),
-            TokenKind::Number(NumberKind::Float(n)) => write!(f, "FLOAT ({n})"),
+            TokenKind::Number(NumberKind::Decimal(n)) => write!(f, "NUMBER ({n})"),
             TokenKind::Identifier(id) => write!(f, "IDENT ('{id}')"),
             TokenKind::Keyword(keyword) => keyword.fmt(f),
             TokenKind::LeftParen => write!(f, "LP"),
@@ -195,6 +203,7 @@ fn keyword_from_str(value: &str) -> Option<Keyword> {
         3 if value.eq_ignore_ascii_case("NOT") => Some(Keyword::Not),
         3 if value.eq_ignore_ascii_case("SET") => Some(Keyword::Set),
         3 if value.eq_ignore_ascii_case("SUM") => Some(Keyword::Aggregate(Aggregate::Sum)),
+        4 if value.eq_ignore_ascii_case("CHAR") => Some(Keyword::Char),
         4 if value.eq_ignore_ascii_case("DESC") => Some(Keyword::Desc),
         4 if value.eq_ignore_ascii_case("DROP") => Some(Keyword::Drop),
         4 if value.eq_ignore_ascii_case("FROM") => Some(Keyword::From),
@@ -222,20 +231,21 @@ fn keyword_from_str(value: &str) -> Option<Keyword> {
         6 if value.eq_ignore_ascii_case("STDDEV") => Some(Keyword::Aggregate(Aggregate::StdDev)),
         6 if value.eq_ignore_ascii_case("UPDATE") => Some(Keyword::Update),
         6 if value.eq_ignore_ascii_case("VALUES") => Some(Keyword::Values),
+        7 if value.eq_ignore_ascii_case("DECIMAL") => Some(Keyword::Decimal),
         7 if value.eq_ignore_ascii_case("EXPLAIN") => Some(Keyword::Explain),
         7 if value.eq_ignore_ascii_case("PRIMARY") => Some(Keyword::Primary),
         8 if value.eq_ignore_ascii_case("NULLABLE") => Some(Keyword::Nullable),
         8 if value.eq_ignore_ascii_case("ROLLBACK") => Some(Keyword::Rollback),
+        9 if value.eq_ignore_ascii_case("TIMESTAMP") => Some(Keyword::Timestamp),
         _ => None,
     }
 }
 
-impl Display for NumberKind {
+impl Display for NumberKind<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NumberKind::Integer(value) => write!(f, "{}", value),
-            NumberKind::Float(value) if value.fract() == 0.0 => write!(f, "{value:.1}"),
-            NumberKind::Float(value) => write!(f, "{}", value),
+            NumberKind::Decimal(value) => f.write_str(value),
         }
     }
 }

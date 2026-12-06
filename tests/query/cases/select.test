@@ -25,7 +25,7 @@ sql
   SELECT 1 + 2 * 3, 5 < 9, 'text', 1.5 + 2.5;
 expect rows
   ["(1 + (2 * 3))", "(5 < 9)", "text", "(1.5 + 2.5)"]
-  [7, true, "text", 4.0]
+  [7, true, "text", 4.0d]
 
 sql
   SELECT id, label FROM items WHERE id >= 3 AND id < 3;
@@ -71,7 +71,7 @@ sql
   SELECT FALSE AND (1 / 0), TRUE OR (1 / 0), -1.5;
 expect rows
   ["(false AND (1 / 0))", "(true OR (1 / 0))", "-1.5"]
-  [false, true, -1.5]
+  [false, true, -1.5d]
 
 sql
   SELECT 1000000000 * 1000000000 * 10;
@@ -92,7 +92,7 @@ expect rows
   error: AND expected a boolean operand, got Integer(1)
 
 sql
-  SELECT 1 < 2.0;
+  SELECT 1 < FLOAT '2.0';
 expect rows
   ["(1 < 2)"]
   error: type mismatch in comparison Integer(1) < Float(2.0): expected right operand to be integer, got float
@@ -100,7 +100,7 @@ expect rows
 sql
   SELECT 1.0 / 0.0;
 expect rows
-  ["(1 / 0)"]
+  ["(1.0 / 0.0)"]
   error: division by zero
 
 case repeated_wildcards_keep_explicit_projection_order
