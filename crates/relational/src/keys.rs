@@ -13,15 +13,21 @@ pub const TABLE_METADATA_KEY: &[u8] = &[0];
 pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
 
 pub fn declared_key(table: &TableSchema, values: &[Value]) -> RelationalResult<Vec<u8>> {
-    if let Some(slot) = table.integer_primary_key()
-        && let Value::Integer(key) = values[slot]
+    encode_declared_key(table.primary_key.iter().map(|&slot| ValueRef::from(&values[slot])))
+}
+
+/// Encodes already projected primary key values in declared key order.
+pub fn encode_declared_key<'a>(
+    components: impl ExactSizeIterator<Item = ValueRef<'a>>,
+) -> RelationalResult<Vec<u8>> {
+    let count = components.len();
+    let mut components = components.peekable();
+    if count == 1
+        && let Some(ValueRef::Integer(key)) = components.peek()
     {
-        return Ok(encode_table_key(key).to_vec());
+        return Ok(encode_table_key(*key).to_vec());
     }
-    Ok(encode_index(
-        table.primary_key.len(),
-        table.primary_key.iter().map(|&slot| Ok(ValueRef::from(&values[slot]))),
-    )?)
+    Ok(encode_index(count, components.map(Ok))?)
 }
 
 pub fn is_row_key(table: &TableSchema, key: &[u8]) -> bool {

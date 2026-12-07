@@ -179,3 +179,118 @@ sql
   DROP TABLE sys_foreign_keys;
 expect execution error
   storage error: invalid argument: cannot drop system table: sys_foreign_keys
+
+case composite_foreign_keys_match_the_whole_declared_key_in_order
+sql
+  CREATE TABLE parent (id INT, region TEXT, PRIMARY KEY (region, id));
+  CREATE TABLE child (parent_id INT, parent_region TEXT, FOREIGN KEY (parent_region, parent_id) REFERENCES parent (region, id));
+  INSERT INTO parent (id, region) VALUES (7, 'east'), (8, 'west'), (7, 'westward');
+  INSERT INTO child (parent_id, parent_region) VALUES (7, 'east');
+expect affected 1
+
+sql
+  INSERT INTO child (parent_id, parent_region) VALUES (7, 'west');
+expect execution error
+  storage error: constraint violation: foreign key on child references missing row in parent
+
+sql
+  DELETE FROM parent WHERE region == 'east' AND id == 7;
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent
+
+sql
+  DELETE FROM parent WHERE region == 'west' AND id == 8;
+expect affected 1
+
+case composite_foreign_keys_reject_prefixes_reordered_keys_and_hidden_ids
+sql
+  CREATE TABLE parent (id INT, region TEXT, PRIMARY KEY (region, id));
+  CREATE TABLE unkeyed (id INT, region TEXT);
+  CREATE INDEX unkeyed_pair ON unkeyed (region, id);
+expect schema
+
+sql
+  CREATE TABLE child (pid INT, pregion TEXT, FOREIGN KEY (pid, pregion) REFERENCES parent (id, region));
+expect execution error
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+
+sql
+  CREATE TABLE child (pregion TEXT, FOREIGN KEY (pregion) REFERENCES parent (region));
+expect execution error
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+
+sql
+  CREATE TABLE child (pid INT, pregion TEXT, FOREIGN KEY (pregion, pid) REFERENCES unkeyed (region, id));
+expect execution error
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+
+case composite_foreign_keys_match_simple_nulls_and_roll_back_partial_updates
+sql
+  CREATE TABLE parent (id INT, region TEXT, PRIMARY KEY (region, id));
+  CREATE TABLE child (id INT PRIMARY KEY, pid INT NULLABLE, pregion TEXT NULLABLE, FOREIGN KEY (pregion, pid) REFERENCES parent (region, id));
+  CREATE INDEX child_pid ON child (pid);
+  BEGIN;
+  INSERT INTO parent (id, region) VALUES (10, 'east'), (11, 'east'), (20, 'west');
+  INSERT INTO child (id, pid) VALUES (3, 20);
+  INSERT INTO child (id, pregion) VALUES (4, 'west');
+  INSERT INTO child (id, pid, pregion) VALUES (1, 10, 'east'), (2, 10, 'east');
+expect affected 2
+
+sql
+  UPDATE child SET pid = pid + id WHERE id <= 2;
+expect execution error
+  storage error: constraint violation: foreign key on child references missing row in parent
+
+sql
+  SELECT id FROM child WHERE id <= 2 AND pid == 10 ORDER BY id;
+expect rows
+  ["id"]
+  [1]
+  [2]
+
+sql
+  SELECT id FROM child WHERE id <= 2 AND pid == 11;
+expect rows
+  ["id"]
+
+sql
+  DELETE FROM parent WHERE region == 'west';
+expect affected 1
+
+sql
+  COMMIT;
+expect command
+
+case composite_foreign_keys_compare_signed_float_zero_by_value
+sql
+  CREATE TABLE parent (amount FLOAT, unit TEXT, PRIMARY KEY (unit, amount));
+  CREATE TABLE child (unit TEXT, amount FLOAT, FOREIGN KEY (unit, amount) REFERENCES parent (unit, amount));
+  INSERT INTO parent (amount, unit) VALUES (0.0, 'USD');
+  INSERT INTO child (unit, amount) VALUES ('USD', -0.0);
+expect affected 1
+
+sql
+  DELETE FROM parent;
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent
+
+case composite_self_references_do_not_block_deleting_the_referencing_row_itself
+sql
+  CREATE TABLE node (id INT, scope TEXT, parent_id INT, parent_scope TEXT, FOREIGN KEY (parent_scope, parent_id) REFERENCES node (scope, id), PRIMARY KEY (scope, id));
+  INSERT INTO node (id, scope, parent_id, parent_scope) VALUES (1, 'a', 1, 'a'), (2, 'b', 1, 'a');
+expect affected 2
+
+sql
+  DELETE FROM node WHERE scope == 'a';
+expect execution error
+  storage error: constraint violation: foreign key on node still references node
+
+sql
+  UPDATE node SET parent_id = 1, parent_scope = 'b' WHERE scope == 'b';
+expect execution error
+  storage error: constraint violation: foreign key on node references missing row in node
+
+sql
+  UPDATE node SET parent_id = 2, parent_scope = 'b' WHERE scope == 'b';
+  DELETE FROM node;
+expect affected 2

@@ -4,8 +4,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use databas_relational::{
-    ConstraintError, DataType, ForeignKeyDefinition, LockMode, RelationalError, RelationalResult,
-    StatementTransactionMode as Mode, TableSchema, TupleSchema, Value,
+    ConstraintError, DataType, ForeignKeyDefinition, LockError, LockMode, RelationalError,
+    RelationalResult, ScanDirection::Forward, Statement, StatementTransactionMode as Mode,
+    TableSchema, TupleSchema,
 };
 
 mod support;
@@ -13,46 +14,57 @@ use support::{Fixture, column, locks, row};
 
 fn create_pair(fixture: &Fixture) -> RelationalResult<(TableSchema, TableSchema)> {
     fixture.db.transact(Mode::Ddl, &[], |s| {
-        let parent = s.create_table("parent", support::schema())?;
+        let parent = s.create_table_with_primary_key(
+            "parent",
+            TupleSchema {
+                columns: vec![
+                    column("id", DataType::Integer, false, false),
+                    column("region", DataType::Text, false, false),
+                ],
+            },
+            &["region", "id"],
+        )?;
         let child = s.create_table_with_foreign_keys(
             "child",
             TupleSchema {
                 columns: vec![
-                    column("id", DataType::Integer, false, true),
                     column("pid", DataType::Integer, true, false),
+                    column("pregion", DataType::Text, true, false),
                 ],
             },
             &[ForeignKeyDefinition {
-                columns: vec!["pid".into()],
+                columns: vec!["pregion".into(), "pid".into()],
                 parent_table: "parent".into(),
-                parent_columns: vec!["id".into()],
+                parent_columns: vec!["region".into(), "id".into()],
             }],
         )?;
         Ok((parent, child))
     })
 }
 
-fn child_row() -> [Value; 2] {
-    [Value::Integer(1), Value::Integer(7)]
+fn delete_only_parent(s: &Statement<'_>, parent: &TableSchema) -> RelationalResult<()> {
+    let target = s.table_scan(parent, Default::default(), Forward)?.next().transpose()?.unwrap();
+    s.delete_row(parent, &target.locator)
 }
 
 #[test]
-fn foreign_keys_enforce_references_after_reopen() -> RelationalResult<()> {
+fn composite_foreign_keys_enforce_references_after_reopen() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let (parent, child) = create_pair(&fixture)?;
-    let fixture = fixture.reopen()?;
-    let db = &fixture.db;
     let child_write = locks(&child, LockMode::Exclusive);
     let parent_write = locks(&parent, LockMode::Exclusive);
+    fixture.db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &row(7, "east")))?;
+    fixture.db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "east")))?;
+    let fixture = fixture.reopen()?;
+    let db = &fixture.db;
 
-    let error = db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &child_row()));
+    let error = db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "west")));
     assert!(matches!(
         error,
         Err(RelationalError::Constraint(ConstraintError::ForeignKeyMissingParent { .. }))
     ));
-    db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &row(7, "parent")))?;
-    db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &child_row()))?;
-    let error = db.transact(Mode::Ordinary, &parent_write, |s| s.delete(&parent, 7));
+    db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "east")))?;
+    let error = db.transact(Mode::Ordinary, &parent_write, |s| delete_only_parent(s, &parent));
     assert!(matches!(
         error,
         Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced { .. }))
@@ -61,33 +73,70 @@ fn foreign_keys_enforce_references_after_reopen() -> RelationalResult<()> {
 }
 
 #[test]
+fn implicit_foreign_key_locks_do_not_grant_direct_access() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let (parent, child) = create_pair(&fixture)?;
+    let result = fixture.db.transact(Mode::Ordinary, &locks(&child, LockMode::Exclusive), |s| {
+        s.table_scan(&parent, Default::default(), Forward)?.next().transpose()
+    });
+    assert!(matches!(
+        result,
+        Err(RelationalError::Lock(LockError::AccessNotDeclared { table_id, requested: LockMode::Shared }))
+            if table_id == parent.table_id.into()
+    ));
+    Ok(())
+}
+
+#[test]
 fn a_direct_child_insert_waits_for_the_parent_transaction_to_commit() -> RelationalResult<()> {
-    verify_foreign_key_locks(true)
+    verify_foreign_key_locks(true, true)
 }
 
 #[test]
 fn a_direct_parent_delete_waits_for_the_child_transaction_to_commit() -> RelationalResult<()> {
-    verify_foreign_key_locks(false)
+    verify_foreign_key_locks(false, true)
 }
 
-fn verify_foreign_key_locks(parent_writer_first: bool) -> RelationalResult<()> {
+#[test]
+fn a_direct_parent_delete_can_proceed_after_the_child_rolls_back() -> RelationalResult<()> {
+    verify_foreign_key_locks(false, false)
+}
+
+fn verify_foreign_key_locks(parent_writer_first: bool, commit: bool) -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let (parent, child) = create_pair(&fixture)?;
     let db = &fixture.db;
     let parent_write = locks(&parent, LockMode::Exclusive);
     let child_write = locks(&child, LockMode::Exclusive);
-    db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &row(7, "parent")))?;
+    let key = row(7, "east");
+    db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &key))?;
     let mut first = db.begin(Mode::Ordinary)?;
     if parent_writer_first {
-        first.statement(Mode::Ordinary, &parent_write, |s| s.delete(&parent, 7))?;
+        first.statement(Mode::Ordinary, &parent_write, |s| delete_only_parent(s, &parent))?;
     } else {
-        first.statement(Mode::Ordinary, &child_write, |s| s.insert(&child, &child_row()))?;
+        first.statement(Mode::Ordinary, &child_write, |s| s.insert(&child, &key))?;
     }
 
     let (ready, start) = mpsc::channel();
     let (entered, callback) = mpsc::channel();
     let (send, results) = mpsc::channel();
     std::thread::scope(|scope| {
+        // The implicit lock on the other table is shared: a concurrent
+        // reader must finish while the first write transaction is still open.
+        let read_table = if parent_writer_first { &child } else { &parent };
+        let (reader_done, reader_result) = mpsc::channel();
+        scope.spawn(move || {
+            let result = db.transact(Mode::Ordinary, &locks(read_table, LockMode::Shared), |s| {
+                s.table_scan(read_table, Default::default(), Forward)?.next().transpose()
+            });
+            let _ = reader_done.send(result);
+        });
+        let read = reader_result.recv_timeout(Duration::from_secs(5));
+        if read.is_err() {
+            db.stop()?;
+        }
+        read.unwrap()?;
+
         scope.spawn(|| {
             let run = || -> RelationalResult<()> {
                 let mut tx = db.begin(Mode::Ordinary)?;
@@ -96,9 +145,9 @@ fn verify_foreign_key_locks(parent_writer_first: bool) -> RelationalResult<()> {
                 tx.statement(Mode::Ordinary, request, |s| {
                     entered.send(()).unwrap();
                     if parent_writer_first {
-                        s.insert(&child, &child_row())
+                        s.insert(&child, &key)
                     } else {
-                        s.delete(&parent, 7)
+                        delete_only_parent(s, &parent)
                     }
                 })?;
                 tx.commit()
@@ -110,7 +159,8 @@ fn verify_foreign_key_locks(parent_writer_first: bool) -> RelationalResult<()> {
         if started.is_err() {
             db.stop()?;
         }
-        if let Err(error) = first.commit() {
+        let finish = if commit { first.commit() } else { first.rollback() };
+        if let Err(error) = finish {
             db.stop()?;
             return Err(error);
         }
@@ -121,6 +171,10 @@ fn verify_foreign_key_locks(parent_writer_first: bool) -> RelationalResult<()> {
         started.unwrap();
         assert_eq!(while_locked, Err(mpsc::RecvTimeoutError::Timeout));
         callback.recv_timeout(Duration::from_secs(5)).unwrap();
+        let result = result.unwrap();
+        if !commit {
+            return result;
+        }
         let expected = if parent_writer_first {
             ConstraintError::ForeignKeyMissingParent {
                 child: "child".into(),
@@ -129,9 +183,7 @@ fn verify_foreign_key_locks(parent_writer_first: bool) -> RelationalResult<()> {
         } else {
             ConstraintError::ForeignKeyReferenced { child: "child".into(), parent: "parent".into() }
         };
-        assert!(
-            matches!(result.unwrap(), Err(RelationalError::Constraint(error)) if error == expected)
-        );
+        assert!(matches!(result, Err(RelationalError::Constraint(error)) if error == expected));
         Ok(())
     })
 }

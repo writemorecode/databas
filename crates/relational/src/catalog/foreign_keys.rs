@@ -32,6 +32,15 @@ pub struct ForeignKey {
     pub parent_columns: Vec<usize>,
 }
 
+impl ForeignKey {
+    pub(crate) fn validate_parent_key(&self, parent: &TableSchema) -> RelationalResult<()> {
+        if !parent_key_matches(parent, &self.parent_columns) {
+            return Err(invalid_row(TABLE_NAME, CatalogError::InvalidForeignKeyColumn));
+        }
+        Ok(())
+    }
+}
+
 struct ColumnPair {
     id: CatalogId,
     foreign_key_id: CatalogId,
@@ -258,5 +267,5 @@ fn resolve_columns(table: &TableSchema, names: &[String]) -> RelationalResult<Ve
 }
 
 fn parent_key_matches(parent: &TableSchema, ordinals: &[usize]) -> bool {
-    parent.integer_primary_key().is_some_and(|slot| ordinals == [slot])
+    !parent.primary_key.is_empty() && parent.primary_key == ordinals
 }

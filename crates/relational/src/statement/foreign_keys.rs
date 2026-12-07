@@ -4,9 +4,11 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use super::{ResolvedTable, Statement};
-use crate::catalog::{Catalog, ForeignKey, TableMeta};
+use crate::catalog::{ForeignKey, TableMeta};
+use crate::keys::encode_declared_key;
 use crate::records::{RowChange, decode_record, invalid_record, row_bounds};
 use crate::storage::Direction;
+use crate::tuple::ValueRef;
 use crate::{
     CatalogId, ConstraintError, InvalidArgumentError, RelationalError, RelationalResult, Value,
 };
@@ -32,23 +34,8 @@ impl Statement<'_> {
                     continue;
                 }
                 let parent = self.related_table(key.parent)?;
-                let same_table = key.parent == id;
-                // The proposed row can satisfy its own reference. On update,
-                // its old version in the tree cannot satisfy that reference.
-                if same_table
-                    && tuple_matches(table, row_key, values, &key.parent_columns, &needle)?
-                {
-                    continue;
-                }
-                let exclude =
-                    (same_table && matches!(change, RowChange::Update(_))).then_some(row_key);
-                if !tuple_exists(
-                    self.catalog,
-                    &parent.table,
-                    &key.parent_columns,
-                    &needle,
-                    exclude,
-                )? {
+                let proposed = (key.parent == id).then_some(row_key);
+                if !self.parent_exists(&parent, key, &needle, proposed)? {
                     return Err(RelationalError::Constraint(
                         ConstraintError::ForeignKeyMissingParent {
                             child: table.schema.name.clone(),
@@ -58,7 +45,9 @@ impl Statement<'_> {
                 }
             }
         }
-        if matches!(change, RowChange::Insert(_)) {
+        // An update cannot remove a declared primary key. Only deletes
+        // need inbound checks until other parent keys are supported.
+        if !matches!(change, RowChange::Delete) {
             return Ok(());
         }
         let mut inbound = keys.iter().filter(|key| key.parent == id).peekable();
@@ -72,20 +61,12 @@ impl Statement<'_> {
             .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
         let old = decode_record(&table.schema, &old)?;
         for key in inbound {
+            key.validate_parent_key(&table.schema)?;
             let needle = tuple(table, row_key, &old.values, &key.parent_columns)?;
-            if needle.contains(&&Value::Null) {
-                continue;
-            }
-            if let Some(values) = replacement
-                && tuple_matches(table, row_key, values, &key.parent_columns, &needle)?
-            {
-                continue;
-            }
             let child = self.related_table(key.child)?;
-            // On a self-reference, the old row going away is not a dependent.
-            // A replacement row's new reference was checked above.
+            // On a self-reference, the row going away is not a dependent.
             let exclude = (key.child == id).then_some(row_key);
-            if tuple_exists(self.catalog, &child.table, &key.child_columns, &needle, exclude)? {
+            if self.child_exists(&child, &key.child_columns, &needle, exclude)? {
                 return Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced {
                     child: child.table.schema.name.clone(),
                     parent: table.schema.name.clone(),
@@ -112,31 +93,48 @@ impl Statement<'_> {
         }
         Ok(self.remember(self.catalog.table_by_id(id)?))
     }
-}
 
-/// The FK-specific probe seam: replace the scan with a primary or secondary
-/// tuple lookup when an access path supports these ordinals. This also probes
-/// non-indexed child columns for RESTRICT, so keep the scan fallback.
-fn tuple_exists(
-    catalog: Catalog<'_>,
-    table: &TableMeta,
-    columns: &[usize],
-    needle: &[&Value],
-    exclude: Option<&[u8]>,
-) -> RelationalResult<bool> {
-    let bounds = row_bounds(&table.schema, Bound::Unbounded, Bound::Unbounded);
-    let mut scan = catalog.read_tree(table.root)?.scan(bounds, Direction::Forward);
-    while let Some(record) = scan.next_record()? {
-        let key = record.key();
-        if exclude == Some(key) {
-            continue;
-        }
-        let row = decode_record(&table.schema, &record)?;
-        if tuple_matches(table, key, &row.values, columns, needle)? {
+    fn parent_exists(
+        &self,
+        parent: &ResolvedTable,
+        key: &ForeignKey,
+        needle: &[&Value],
+        proposed: Option<&[u8]>,
+    ) -> RelationalResult<bool> {
+        key.validate_parent_key(&parent.table.schema)?;
+        let encoded = encode_declared_key(needle.iter().map(|&value| ValueRef::from(value)))?;
+        // A proposed row can satisfy its own reference. On update the old
+        // primary key is identical, so no old version needs to be excluded.
+        if proposed == Some(encoded.as_slice()) {
             return Ok(true);
         }
+        Ok(self.catalog.read_tree(parent.table.root)?.get(&encoded)?.is_some())
     }
-    Ok(false)
+
+    /// RESTRICT must work on unindexed child columns too. Keep this scan as
+    /// the fallback when adding a bounded child probe.
+    fn child_exists(
+        &self,
+        child: &ResolvedTable,
+        columns: &[usize],
+        needle: &[&Value],
+        exclude: Option<&[u8]>,
+    ) -> RelationalResult<bool> {
+        let table = &child.table;
+        let bounds = row_bounds(&table.schema, Bound::Unbounded, Bound::Unbounded);
+        let mut scan = self.catalog.read_tree(table.root)?.scan(bounds, Direction::Forward);
+        while let Some(record) = scan.next_record()? {
+            let key = record.key();
+            if exclude == Some(key) {
+                continue;
+            }
+            let row = decode_record(&table.schema, &record)?;
+            if tuple_matches(table, key, &row.values, columns, needle)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn tuple<'a>(
