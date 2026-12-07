@@ -86,9 +86,9 @@ impl<'db> Catalog<'db> {
             storage.validate_tree_page_formats(root)?;
         }
         let catalog = Catalog::new(storage);
-        let mut roots = catalog
-            .tables()?
-            .into_iter()
+        let tables = catalog.tables()?;
+        let mut roots = tables
+            .iter()
             .map(|row| row.root_page_id)
             .chain(catalog.indexes()?.into_iter().map(|row| row.root_page_id))
             .collect::<Vec<_>>();
@@ -96,6 +96,12 @@ impl<'db> Catalog<'db> {
         roots.dedup();
         for root in roots.into_iter().filter(|root| !system.contains(root)) {
             storage.validate_tree_page_formats(root)?;
+        }
+        if let Some(entry) = tables
+            .into_iter()
+            .find(|row| row.table_id == foreign_keys::TABLE_ID && !row.foreign_key_marker)
+        {
+            Self::mark_foreign_key_catalog(storage, entry)?;
         }
         // Validate column tuples on demand, as with table and index schema lookup.
         Ok(())
@@ -121,6 +127,7 @@ impl<'db> Catalog<'db> {
                 name: table.name.into(),
                 root_page_id: table.root_page_id,
                 primary_key_order: Vec::new(),
+                foreign_key_marker: false,
             };
             transaction.insert(tables, &encode_table_key(row.table_id), &row.to_bytes()?)?;
             for (ordinal, column) in table.columns.iter().enumerate() {
@@ -383,6 +390,7 @@ impl<'db> Catalog<'db> {
             } else {
                 Vec::new()
             },
+            foreign_key_marker: table_id == foreign_keys::TABLE_ID,
         };
         transaction.insert(
             SYS_TABLES_ROOT_PAGE_ID.try_into()?,
@@ -522,6 +530,7 @@ impl<'db> Catalog<'db> {
                 name: name.into(),
             })
         })?;
+        self.check_drop_index(&index)?;
         let transaction = self.transaction()?;
         transaction.destroy_tree(index.root_page_id.try_into()?)?;
         self.delete_columns(|row| {

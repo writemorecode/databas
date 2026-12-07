@@ -65,6 +65,8 @@ pub enum ConstraintError {
     ForeignKeyMissingParent { child: String, parent: String },
     #[error("foreign key on {child} still references {parent}")]
     ForeignKeyReferenced { child: String, parent: String },
+    #[error("foreign key on {child} requires unique index {index}")]
+    ForeignKeyRequiresIndex { child: String, index: String },
 }
 
 /// Invalid argument supplied to a storage or relational operation.

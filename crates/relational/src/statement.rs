@@ -10,15 +10,14 @@ use crate::catalog::{Catalog, ForeignKey, IndexMeta, TableMeta, is_system_table}
 use crate::cursor::{encode_table_key, storage_direction};
 use crate::keys::{KeyRange, declared_key, is_row_key};
 use crate::records::{
-    RowChange, allocate_row_id, backfill, change_row, decode_record, invalid_record, prepare_row,
-    row_bounds,
+    RowChange, allocate_row_id, backfill, change_row, decode_record, index_row_key, invalid_record,
+    prepare_row, row_bounds,
 };
 use crate::storage::{KeyBounds, Transaction};
 use crate::{
-    CorruptionComponent, CorruptionError, CorruptionKind, ForeignKeyDefinition, IndexSchema,
-    IndexTupleRange, IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError,
-    RelationalResult, Row, RowLocator, ScanDirection, TableId, TableKey, TableKeyBound,
-    TableKeyRange, TableSchema, TupleSchema, Value,
+    ForeignKeyDefinition, IndexSchema, IndexTupleRange, IndexValueRange, InvalidArgumentError,
+    LockError, LockMode, RelationalError, RelationalResult, Row, RowLocator, ScanDirection,
+    TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema, TupleSchema, Value,
 };
 
 mod foreign_keys;
@@ -289,14 +288,7 @@ impl<'db> Statement<'db> {
         Ok(scan_rows(move || {
             let Some((scan, tree)) = &mut trees else { return Ok(None) };
             let Some(entry) = scan.next_record()? else { return Ok(None) };
-            let key = entry.value();
-            if !is_row_key(&table.table.schema, key) {
-                return Err(RelationalError::Corruption(CorruptionError {
-                    component: CorruptionComponent::IndexEntry,
-                    page_id: None,
-                    kind: CorruptionKind::InvalidIndexRowLocator,
-                }));
-            }
+            let key = index_row_key(&table.table.schema, &entry)?;
             let record = tree.get(key)?.ok_or_else(|| {
                 invalid_record(&table.table.schema, key, "index entry references missing table row")
             })?;
@@ -380,7 +372,7 @@ impl<'db> Statement<'db> {
         key: &[u8],
         change: RowChange<'_>,
     ) -> RelationalResult<()> {
-        self.check_foreign_keys(&table.table, key, change)?;
+        self.check_foreign_keys(table, key, change)?;
         change_row(self.catalog, &table.table, self.indexes(table)?, key, change)
     }
 

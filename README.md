@@ -178,16 +178,26 @@ changes. A referenced parent key cannot be removed, and a parent table cannot
 be dropped while another table declares a reference to it. There are no
 cascades or deferred constraints.
 
-The parser and catalog represent ordered column lists. This version accepts
-references to the declared single-column `INT` primary key; composite parent
-keys need composite primary key support, and current secondary indexes do not
-enforce uniqueness. Foreign-key probes use table scans in this version.
+The referenced columns must match the complete declared primary key or a
+unique secondary index, in key order. A self-reference declared by `CREATE
+TABLE` must use its primary key because no secondary indexes exist yet. An
+update to a referenced unique key is restricted like a delete; an unchanged
+key does not need a child check. `DROP INDEX` is blocked if a foreign key would
+lose its last matching parent key, even when the child table is empty.
+Parent checks use exact key lookups. Child checks use the leading columns of
+a primary key or secondary index when those columns cover the foreign-key
+tuple in any order; otherwise they scan the child table.
 
 Foreign-key metadata adds a read-only `sys_foreign_keys` catalog on first use,
-without changing the storage format. Existing files need no migration unless a
-user table already uses that name; it must be moved or removed before creating
-foreign keys. Do not write to a file with foreign keys using an older engine:
-it does not enforce them. `FOREIGN` and `REFERENCES` are SQL keywords.
+without changing the page or WAL format. Files without foreign keys need no
+migration unless a user table already uses that name; it must be moved or
+removed before creating foreign keys. **Do not write to an FK-enabled file
+with an older binary.** Older versions do not enforce these constraints
+fully, or at all. The new engine writes a catalog marker on first use (or on
+opening an unmarked FK catalog from the initial implementation). Earlier
+catalog readers reject the marker rather than silently ignoring constraints.
+The marker remains after the last foreign key is dropped. `FOREIGN` and
+`REFERENCES` are SQL keywords.
 
 ### Query execution tests
 

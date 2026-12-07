@@ -4,26 +4,38 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use databas_relational::{
-    ConstraintError, DataType, ForeignKeyDefinition, LockError, LockMode, RelationalError,
-    RelationalResult, ScanDirection::Forward, Statement, StatementTransactionMode as Mode,
-    TableSchema, TupleSchema,
+    ConstraintError, DataType, Database, ForeignKeyDefinition, LockError, LockMode,
+    RelationalError, RelationalResult, ScanDirection::Forward, Statement,
+    StatementTransactionMode as Mode, TableSchema, TupleSchema,
 };
 
 mod support;
 use support::{Fixture, column, locks, row};
 
-fn create_pair(fixture: &Fixture) -> RelationalResult<(TableSchema, TableSchema)> {
-    fixture.db.transact(Mode::Ddl, &[], |s| {
-        let parent = s.create_table_with_primary_key(
-            "parent",
-            TupleSchema {
-                columns: vec![
-                    column("id", DataType::Integer, false, false),
-                    column("region", DataType::Text, false, false),
-                ],
-            },
-            &["region", "id"],
-        )?;
+#[derive(Clone, Copy)]
+enum ParentKey {
+    Primary,
+    UniqueIndex,
+}
+
+fn create_pair(db: &Database, key: ParentKey) -> RelationalResult<(TableSchema, TableSchema)> {
+    db.transact(Mode::Ddl, &[], |s| {
+        let parent_row = TupleSchema {
+            columns: vec![
+                column("id", DataType::Integer, false, false),
+                column("region", DataType::Text, false, false),
+            ],
+        };
+        let parent = match key {
+            ParentKey::Primary => {
+                s.create_table_with_primary_key("parent", parent_row, &["region", "id"])?
+            }
+            ParentKey::UniqueIndex => {
+                let parent = s.create_table("parent", parent_row)?;
+                s.create_unique_index("parent_key", "parent", &["region", "id"])?;
+                parent
+            }
+        };
         let child = s.create_table_with_foreign_keys(
             "child",
             TupleSchema {
@@ -38,19 +50,38 @@ fn create_pair(fixture: &Fixture) -> RelationalResult<(TableSchema, TableSchema)
                 parent_columns: vec!["region".into(), "id".into()],
             }],
         )?;
+        if matches!(key, ParentKey::UniqueIndex) {
+            s.create_index("child_key", "child", &["pid", "pregion"])?;
+        }
         Ok((parent, child))
     })
 }
 
-fn delete_only_parent(s: &Statement<'_>, parent: &TableSchema) -> RelationalResult<()> {
+fn remove_parent_key(
+    s: &Statement<'_>,
+    parent: &TableSchema,
+    key: ParentKey,
+) -> RelationalResult<()> {
     let target = s.table_scan(parent, Default::default(), Forward)?.next().transpose()?.unwrap();
-    s.delete_row(parent, &target.locator)
+    match key {
+        ParentKey::Primary => s.delete_row(parent, &target.locator),
+        ParentKey::UniqueIndex => s.update_row(parent, &target.locator, &row(7, "west")),
+    }
 }
 
 #[test]
 fn composite_foreign_keys_enforce_references_after_reopen() -> RelationalResult<()> {
+    verify_foreign_keys_after_reopen(ParentKey::Primary)
+}
+
+#[test]
+fn composite_unique_foreign_keys_enforce_references_after_reopen() -> RelationalResult<()> {
+    verify_foreign_keys_after_reopen(ParentKey::UniqueIndex)
+}
+
+fn verify_foreign_keys_after_reopen(key: ParentKey) -> RelationalResult<()> {
     let fixture = Fixture::new()?;
-    let (parent, child) = create_pair(&fixture)?;
+    let (parent, child) = create_pair(&fixture.db, key)?;
     let child_write = locks(&child, LockMode::Exclusive);
     let parent_write = locks(&parent, LockMode::Exclusive);
     fixture.db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &row(7, "east")))?;
@@ -64,7 +95,7 @@ fn composite_foreign_keys_enforce_references_after_reopen() -> RelationalResult<
         Err(RelationalError::Constraint(ConstraintError::ForeignKeyMissingParent { .. }))
     ));
     db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "east")))?;
-    let error = db.transact(Mode::Ordinary, &parent_write, |s| delete_only_parent(s, &parent));
+    let error = db.transact(Mode::Ordinary, &parent_write, |s| remove_parent_key(s, &parent, key));
     assert!(matches!(
         error,
         Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced { .. }))
@@ -75,7 +106,7 @@ fn composite_foreign_keys_enforce_references_after_reopen() -> RelationalResult<
 #[test]
 fn implicit_foreign_key_locks_do_not_grant_direct_access() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
-    let (parent, child) = create_pair(&fixture)?;
+    let (parent, child) = create_pair(&fixture.db, ParentKey::Primary)?;
     let result = fixture.db.transact(Mode::Ordinary, &locks(&child, LockMode::Exclusive), |s| {
         s.table_scan(&parent, Default::default(), Forward)?.next().transpose()
     });
@@ -89,22 +120,43 @@ fn implicit_foreign_key_locks_do_not_grant_direct_access() -> RelationalResult<(
 
 #[test]
 fn a_direct_child_insert_waits_for_the_parent_transaction_to_commit() -> RelationalResult<()> {
-    verify_foreign_key_locks(true, true)
+    verify_foreign_key_locks(ParentKey::Primary, true, true)
 }
 
 #[test]
 fn a_direct_parent_delete_waits_for_the_child_transaction_to_commit() -> RelationalResult<()> {
-    verify_foreign_key_locks(false, true)
+    verify_foreign_key_locks(ParentKey::Primary, false, true)
 }
 
 #[test]
 fn a_direct_parent_delete_can_proceed_after_the_child_rolls_back() -> RelationalResult<()> {
-    verify_foreign_key_locks(false, false)
+    verify_foreign_key_locks(ParentKey::Primary, false, false)
 }
 
-fn verify_foreign_key_locks(parent_writer_first: bool, commit: bool) -> RelationalResult<()> {
+#[test]
+fn child_insert_waits_for_a_unique_parent_key_update() -> RelationalResult<()> {
+    verify_foreign_key_locks(ParentKey::UniqueIndex, true, true)
+}
+
+#[test]
+fn unique_parent_key_update_waits_for_a_child_insert_and_rechecks_after_commit()
+-> RelationalResult<()> {
+    verify_foreign_key_locks(ParentKey::UniqueIndex, false, true)
+}
+
+#[test]
+fn unique_parent_key_update_can_proceed_after_the_child_insert_rolls_back() -> RelationalResult<()>
+{
+    verify_foreign_key_locks(ParentKey::UniqueIndex, false, false)
+}
+
+fn verify_foreign_key_locks(
+    parent_key: ParentKey,
+    parent_writer_first: bool,
+    commit: bool,
+) -> RelationalResult<()> {
     let fixture = Fixture::new()?;
-    let (parent, child) = create_pair(&fixture)?;
+    let (parent, child) = create_pair(&fixture.db, parent_key)?;
     let db = &fixture.db;
     let parent_write = locks(&parent, LockMode::Exclusive);
     let child_write = locks(&child, LockMode::Exclusive);
@@ -112,7 +164,9 @@ fn verify_foreign_key_locks(parent_writer_first: bool, commit: bool) -> Relation
     db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &key))?;
     let mut first = db.begin(Mode::Ordinary)?;
     if parent_writer_first {
-        first.statement(Mode::Ordinary, &parent_write, |s| delete_only_parent(s, &parent))?;
+        first.statement(Mode::Ordinary, &parent_write, |s| {
+            remove_parent_key(s, &parent, parent_key)
+        })?;
     } else {
         first.statement(Mode::Ordinary, &child_write, |s| s.insert(&child, &key))?;
     }
@@ -147,7 +201,7 @@ fn verify_foreign_key_locks(parent_writer_first: bool, commit: bool) -> Relation
                     if parent_writer_first {
                         s.insert(&child, &key)
                     } else {
-                        delete_only_parent(s, &parent)
+                        remove_parent_key(s, &parent, parent_key)
                     }
                 })?;
                 tx.commit()

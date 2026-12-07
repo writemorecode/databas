@@ -121,12 +121,12 @@ expect ok
 sql
   CREATE TABLE child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent (n));
 expect execution error
-  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key or a unique index
 
 sql
   CREATE TABLE child (id INT PRIMARY KEY, pid INT, pnum INT, FOREIGN KEY (pid, pnum) REFERENCES parent (id, n));
 expect execution error
-  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key or a unique index
 
 sql
   CREATE TABLE child (id INT PRIMARY KEY, pid TEXT, FOREIGN KEY (pid) REFERENCES parent (id));
@@ -212,17 +212,17 @@ expect schema
 sql
   CREATE TABLE child (pid INT, pregion TEXT, FOREIGN KEY (pid, pregion) REFERENCES parent (id, region));
 expect execution error
-  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key or a unique index
 
 sql
   CREATE TABLE child (pregion TEXT, FOREIGN KEY (pregion) REFERENCES parent (region));
 expect execution error
-  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key or a unique index
 
 sql
   CREATE TABLE child (pid INT, pregion TEXT, FOREIGN KEY (pregion, pid) REFERENCES unkeyed (region, id));
 expect execution error
-  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key
+  storage error: invalid argument: invalid foreign key for table child: referenced columns must match the declared primary key or a unique index
 
 case composite_foreign_keys_match_simple_nulls_and_roll_back_partial_updates
 sql
@@ -277,6 +277,7 @@ expect execution error
 case composite_self_references_do_not_block_deleting_the_referencing_row_itself
 sql
   CREATE TABLE node (id INT, scope TEXT, parent_id INT, parent_scope TEXT, FOREIGN KEY (parent_scope, parent_id) REFERENCES node (scope, id), PRIMARY KEY (scope, id));
+  CREATE INDEX node_parent ON node (parent_scope, parent_id, scope, id);
   INSERT INTO node (id, scope, parent_id, parent_scope) VALUES (1, 'a', 1, 'a'), (2, 'b', 1, 'a');
 expect affected 2
 
