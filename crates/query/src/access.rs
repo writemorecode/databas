@@ -45,10 +45,14 @@ pub fn select_access(
     // Keep an explicit sort if a residual can fail. The sort consumes all
     // predicate results, including errors in rows beyond the output LIMIT.
     let scan_order = if infallible { order } else { &[] };
-    let primary_order = scan_order.first().filter(|_| {
+    // A first-column INT key has always provided native scan order, even
+    // for fallible predicates. Keep its streaming LIMIT behavior. Newly
+    // eligible key layouts must not hide an error by removing a sort.
+    let integer_order = if table.integer_primary_key() == Some(0) { order } else { scan_order };
+    let primary_order = integer_order.first().filter(|_| {
         table
             .integer_primary_key()
-            .is_some_and(|slot| scan_order.iter().all(|term| term.column.slot == slot))
+            .is_some_and(|slot| integer_order.iter().all(|term| term.column.slot == slot))
     });
     if range.lower.is_some() || range.upper.is_some() {
         let singleton = matches!((range.lower, range.upper),
