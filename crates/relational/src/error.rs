@@ -98,6 +98,8 @@ pub enum InvalidArgumentError {
     EmptyIndexColumns,
     #[error("scan bounds exceed the {arity} key columns of index {name}")]
     IndexRangeArity { name: String, arity: usize },
+    #[error("scan bounds exceed the {arity} primary-key columns of table {table}")]
+    PrimaryRangeArity { table: String, arity: usize },
     #[error("table {table} row has {values} values for {columns} columns")]
     TableRowValueCount { table: String, columns: usize, values: usize },
     #[error("invalid type {data_type:?} for column {column}")]

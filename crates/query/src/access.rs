@@ -31,18 +31,6 @@ pub fn select_access(
     let Some((range, predicate)) = primary_filter(table, predicate) else {
         return Ok(None);
     };
-    let primary_order = order
-        .first()
-        .filter(|_| has_primary_key(table) && order.iter().all(|term| term.column.slot == 0));
-    if range.lower.is_some() || range.upper.is_some() {
-        let singleton = matches!((range.lower, range.upper),
-            (Some(TableKeyBound::Inclusive(a)), Some(TableKeyBound::Inclusive(b))) if a == b);
-        let direction = primary_order.map_or(Ordering::Ascending, |term| term.direction.clone());
-        let ordered = primary_order.is_some() || (!order.is_empty() && singleton);
-        let access = Access::Primary { range, direction };
-        return Ok(Some(ScanChoice { access, predicate, ordered }));
-    }
-
     let mut guards = Vec::new();
     let infallible = predicate.as_ref().is_none_or(|filter| {
         visit_conjuncts(filter, &mut |expr| {
@@ -56,37 +44,100 @@ pub fn select_access(
     });
     // Keep an explicit sort if a residual can fail. The sort consumes all
     // predicate results, including errors in rows beyond the output LIMIT.
-    let index_order = if infallible { order } else { &[] };
-    let mut best = None;
-    if !guards.is_empty() || (!index_order.is_empty() && primary_order.is_none()) {
+    let scan_order = if infallible { order } else { &[] };
+    let primary_order = scan_order.first().filter(|_| {
+        table
+            .integer_primary_key()
+            .is_some_and(|slot| scan_order.iter().all(|term| term.column.slot == slot))
+    });
+    if range.lower.is_some() || range.upper.is_some() {
+        let singleton = matches!((range.lower, range.upper),
+            (Some(TableKeyBound::Inclusive(a)), Some(TableKeyBound::Inclusive(b))) if a == b);
+        let direction = primary_order.map_or(Ordering::Ascending, |term| term.direction.clone());
+        let ordered = primary_order.is_some() || (!scan_order.is_empty() && singleton);
+        let access = Access::Primary { range, direction };
+        return Ok(Some(ScanChoice { access, predicate, ordered }));
+    }
+
+    let primary = primary_tuple_ordinals(table)
+        .and_then(|keys| tuple_scan(keys, &guards, scan_order, Some(table.primary_key.len())));
+    let mut best = match primary {
+        Some(scan) if scan.range.equality.len() == table.primary_key.len() || !infallible => {
+            // A clustered lookup reads at most one row. With a fallible residual,
+            // a bounded clustered scan also keeps predicate errors in table order.
+            let (access, ordered) = scan.into_access(None);
+            return Ok(Some(ScanChoice { access, predicate, ordered }));
+        }
+        primary => primary.map(|scan| (scan, None)),
+    };
+    if !guards.is_empty() || (!scan_order.is_empty() && primary_order.is_none() && best.is_none()) {
         for index in database.index_schemas_for_table(table)? {
-            let prefix = index_prefix(index_ordinals(&index), 0, &guards);
-            let bounded = !prefix.equality.is_empty() || !prefix.next.is_empty();
-            let direction =
-                index_direction(index_ordinals(&index), prefix.equality.len(), index_order);
-            if !bounded && (direction.is_none() || primary_order.is_some()) {
+            let Some(scan) = tuple_scan(index_ordinals(&index), &guards, scan_order, None) else {
+                continue;
+            };
+            if (!scan.score.0 && primary_order.is_some())
+                || best.as_ref().is_some_and(|(current, _)| current.score >= scan.score)
+            {
                 continue;
             }
-            // Prefer a bounded path over an unbounded ordered scan, then
-            // use sort coverage and the usable prefix as tie breakers.
-            let score = (bounded, direction.is_some(), prefix.score());
-            if best.as_ref().is_none_or(|(current, _, _)| score > *current)
-                && let Some(range) = literal_range(prefix)
-            {
-                let ordered = direction.is_some();
-                let direction = direction.unwrap_or(Ordering::Ascending);
-                best = Some((score, Access::Secondary { index, range, direction }, ordered));
-            }
+            best = Some((scan, Some(index)));
         }
     }
-    let (access, ordered) = if let Some((_, access, ordered)) = best {
-        (access, ordered)
+    let (access, ordered) = if let Some((scan, index)) = best {
+        scan.into_access(index)
     } else if let Some(term) = primary_order {
         (Access::Primary { range, direction: term.direction.clone() }, true)
     } else {
         (Access::Full, false)
     };
     Ok(Some(ScanChoice { access, predicate, ordered }))
+}
+
+struct TupleScan {
+    // Prefer a bounded path, then sort coverage and a longer usable prefix.
+    score: (bool, bool, (usize, bool)),
+    range: IndexTupleRange,
+    direction: Option<Ordering>,
+}
+
+impl TupleScan {
+    fn into_access(self, index: Option<IndexSchema>) -> (Access, bool) {
+        let Self { range, direction, .. } = self;
+        let ordered = direction.is_some();
+        let direction = direction.unwrap_or(Ordering::Ascending);
+        let access = match index {
+            Some(index) => Access::Secondary { index, range, direction },
+            None => Access::PrimaryTuple { range, direction },
+        };
+        (access, ordered)
+    }
+}
+
+fn tuple_scan(
+    keys: impl Iterator<Item = usize> + Clone,
+    guards: &[Comparison<'_>],
+    order: &[SortTerm],
+    primary_arity: Option<usize>,
+) -> Option<TupleScan> {
+    let prefix = index_prefix(keys.clone(), 0, guards);
+    let coverage = prefix.score();
+    let bounded = coverage != (0, false);
+    let direction = if primary_arity == Some(prefix.equality.len()) {
+        // All ORDER BY terms tie when a full clustered key bounds the scan.
+        order.first().map(|term| term.direction.clone())
+    } else {
+        index_direction(keys, prefix.equality.len(), order)
+    };
+    if !bounded && direction.is_none() {
+        return None;
+    }
+    let score = (bounded, direction.is_some(), coverage);
+    Some(TupleScan { score, range: literal_range(prefix)?, direction })
+}
+
+fn primary_tuple_ordinals(table: &TableSchema) -> Option<impl Iterator<Item = usize> + Clone> {
+    (!table.primary_key.is_empty() && table.integer_primary_key().is_none())
+        .then(|| table.primary_key.iter().copied())
 }
 
 fn index_ordinals(index: &IndexSchema) -> impl Iterator<Item = usize> + Clone {
@@ -117,10 +168,6 @@ fn index_direction(
         .then(|| first.direction.clone())
 }
 
-fn has_primary_key(table: &TableSchema) -> bool {
-    table.integer_primary_key() == Some(0)
-}
-
 pub fn mutation_input(
     database: &Database,
     table: &TableSchema,
@@ -139,24 +186,26 @@ fn primary_filter(
         None | Some(Expr::Literal(Value::Boolean(true))) => {
             Some((TableKeyRange::unbounded(), None))
         }
-        Some(predicate) if has_primary_key(table) => {
-            let (range, predicate) = primary_prefix(predicate);
+        Some(predicate) => {
+            let Some(slot) = table.integer_primary_key() else {
+                return Some((TableKeyRange::unbounded(), Some(predicate)));
+            };
+            let (range, predicate) = primary_prefix(predicate, slot);
             (!range.is_empty()).then_some((range, predicate))
         }
-        predicate => Some((TableKeyRange::unbounded(), predicate)),
     }
 }
 
 // Consume only the leading primary-key comparisons. Leaving the rest of
 // the tree in evaluation order preserves short-circuiting and errors.
-fn primary_prefix(expr: Expr) -> (TableKeyRange, Option<Expr>) {
+fn primary_prefix(expr: Expr, slot: usize) -> (TableKeyRange, Option<Expr>) {
     match expr {
         Expr::Binary { left, op: Op::And, right } => {
-            let (range, residual) = primary_prefix(*left);
+            let (range, residual) = primary_prefix(*left, slot);
             if let Some(left) = residual {
                 return (range, Some(Expr::Binary { left: Box::new(left), op: Op::And, right }));
             }
-            let (other, residual) = primary_prefix(*right);
+            let (other, residual) = primary_prefix(*right, slot);
             let exclusive = |bound| matches!(bound, TableKeyBound::Exclusive(_));
             let lower = [range.lower, other.lower]
                 .into_iter()
@@ -170,7 +219,7 @@ fn primary_prefix(expr: Expr) -> (TableKeyRange, Option<Expr>) {
         }
         expr => {
             if let Some(Comparison { column, value, kind }) = comparison(&expr)
-                && column.slot == 0
+                && column.slot == slot
                 && let Value::Integer(key) = value.as_ref()
             {
                 return (kind.table_range(*key), None);

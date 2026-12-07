@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use super::{Result, filter, scan};
 use crate::expression::index_key;
-use crate::plan::{IndexProbe, Join, JoinAccess, Probe};
+use crate::plan::{Join, JoinAccess, Probe, TupleProbe};
 use crate::relational::{
     IndexTupleRange, IndexValueRange, Row, ScanDirection, Statement, TableKeyRange, Value,
 };
@@ -72,6 +72,11 @@ fn open_inner<'stmt, 'db>(
                 return scan::open(statement, table, bounds, direction);
             }
         }
+        JoinAccess::PrimaryTuple(probe) => {
+            if let Some(range) = probe_range(probe, left) {
+                return scan::open(statement, table, scan::Bounds::PrimaryTuple(&range), direction);
+            }
+        }
         JoinAccess::Secondary { index, probe } => {
             if let Some(range) = probe_range(probe, left) {
                 return scan::open(statement, table, scan::Bounds::Index(index, &range), direction);
@@ -82,7 +87,7 @@ fn open_inner<'stmt, 'db>(
     scan::open(statement, table, scan::Bounds::Table(TableKeyRange::unbounded()), direction)
 }
 
-fn probe_range(probe: &IndexProbe, left: &[Value]) -> Option<IndexTupleRange> {
+fn probe_range(probe: &TupleProbe, left: &[Value]) -> Option<IndexTupleRange> {
     let equality = probe
         .equality
         .iter()

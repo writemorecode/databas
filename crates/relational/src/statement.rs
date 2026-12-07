@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::catalog::{Catalog, IndexMeta, TableMeta, is_system_table};
 use crate::cursor::{encode_table_key, storage_direction};
-use crate::keys::{declared_key, is_row_key};
+use crate::keys::{KeyRange, declared_key, is_row_key};
 use crate::records::{
     RowChange, allocate_row_id, backfill, change_row, decode_record, invalid_record, prepare_row,
     row_bounds,
@@ -148,11 +148,58 @@ impl<'db> Statement<'db> {
         if range.lower.is_some() || range.upper.is_some() {
             require_integer_key(&table.table.schema)?;
         }
-        let bounds =
-            row_bounds(&table.table.schema, table_bound(range.lower), table_bound(range.upper));
-        let mut scan =
-            self.catalog.read_tree(table.table.root)?.scan(bounds, storage_direction(direction));
+        self.scan_table(
+            table,
+            Some((table_bound(range.lower), table_bound(range.upper))),
+            direction,
+        )
+    }
+
+    /// Streams rows directly from the clustered tree, bounding leading primary-key
+    /// columns in declaration order. Use `table_scan` for bounded single-INT scans.
+    pub fn table_tuple_scan<'stmt>(
+        &'stmt self,
+        table: &TableSchema,
+        range: &IndexTupleRange,
+        direction: ScanDirection,
+    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
+        let table = self.authorize(table, LockMode::Shared)?;
+        let schema = &table.table.schema;
+        let arity = schema.primary_key.len();
+        let bound_columns = range.bound_columns();
+        if bound_columns > arity {
+            return Err(RelationalError::InvalidArgument(
+                InvalidArgumentError::PrimaryRangeArity { table: schema.name.clone(), arity },
+            ));
+        }
+        if bound_columns != 0 && schema.integer_primary_key().is_some() {
+            return Err(RelationalError::InvalidArgument(
+                InvalidArgumentError::InvalidPrimaryKey {
+                    table: schema.name.clone(),
+                    reason: "use table_scan for single INT key bounds".into(),
+                },
+            ));
+        }
+        self.scan_table(table, range.encode(arity)?, direction)
+    }
+
+    fn scan_table<'stmt>(
+        &'stmt self,
+        table: Rc<ResolvedTable>,
+        range: Option<KeyRange>,
+        direction: ScanDirection,
+    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
+        let mut scan = range
+            .map(|(lower, upper)| -> RelationalResult<_> {
+                let bounds = row_bounds(&table.table.schema, lower, upper);
+                Ok(self
+                    .catalog
+                    .read_tree(table.table.root)?
+                    .scan(bounds, storage_direction(direction)))
+            })
+            .transpose()?;
         Ok(scan_rows(move || {
+            let Some(scan) = &mut scan else { return Ok(None) };
             let Some(record) = scan.next_record()? else { return Ok(None) };
             decode_record(&table.table.schema, &record).map(Some)
         }))
@@ -196,8 +243,7 @@ impl<'db> Statement<'db> {
             .find(|candidate| candidate.schema == *index)
             .ok_or_else(|| schema_mismatch(&index.name))?;
         let arity = index.schema.columns.len();
-        let has_next = range.next.lower.is_some() || range.next.upper.is_some();
-        if range.equality.len() + usize::from(has_next) > arity {
+        if range.bound_columns() > arity {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::IndexRangeArity {
                 name: index.schema.name.clone(),
                 arity,

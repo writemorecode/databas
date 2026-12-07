@@ -75,12 +75,13 @@ pub struct Join {
 pub enum JoinAccess {
     Full,
     Primary(Probe),
-    Secondary { index: IndexSchema, probe: IndexProbe },
+    PrimaryTuple(TupleProbe),
+    Secondary { index: IndexSchema, probe: TupleProbe },
 }
 
 /// The equality prefix and bounds on the following key column, evaluated
 /// anew against each outer row.
-pub struct IndexProbe {
+pub struct TupleProbe {
     pub equality: Vec<Probe>,
     pub next: Vec<Probe>,
 }
@@ -136,6 +137,7 @@ impl KeyComparison {
 pub enum Access {
     Full,
     Primary { range: TableKeyRange, direction: Ordering },
+    PrimaryTuple { range: IndexTupleRange, direction: Ordering },
     Secondary { index: IndexSchema, range: IndexTupleRange, direction: Ordering },
 }
 

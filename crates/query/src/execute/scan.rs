@@ -10,6 +10,7 @@ use crate::sql_parser::parser::stmt::select::Ordering;
 #[derive(Clone, Copy)]
 pub(super) enum Bounds<'a> {
     Table(TableKeyRange),
+    PrimaryTuple(&'a IndexTupleRange),
     Index(&'a IndexSchema, &'a IndexTupleRange),
 }
 
@@ -21,6 +22,7 @@ pub(super) fn open_access<'stmt, 'db>(
     let (bounds, direction) = match access {
         Access::Full => (Bounds::Table(TableKeyRange::unbounded()), &Ordering::Ascending),
         Access::Primary { range, direction } => (Bounds::Table(*range), direction),
+        Access::PrimaryTuple { range, direction } => (Bounds::PrimaryTuple(range), direction),
         Access::Secondary { index, range, direction, .. } => {
             (Bounds::Index(index, range), direction)
         }
@@ -38,12 +40,16 @@ pub(super) fn open<'stmt, 'db>(
     bounds: Bounds<'_>,
     direction: ScanDirection,
 ) -> Result<impl Iterator<Item = Result<Row>> + use<'stmt, 'db>> {
-    enum Cursor<T, I> {
+    enum Cursor<T, P, I> {
         Table(T),
+        PrimaryTuple(P),
         Index(I),
     }
     let mut cursor = match bounds {
         Bounds::Table(range) => Cursor::Table(statement.table_scan(table, range, direction)?),
+        Bounds::PrimaryTuple(range) => {
+            Cursor::PrimaryTuple(statement.table_tuple_scan(table, range, direction)?)
+        }
         Bounds::Index(index, range) => {
             Cursor::Index(statement.index_tuple_scan(table, index, range, direction)?)
         }
@@ -51,6 +57,7 @@ pub(super) fn open<'stmt, 'db>(
     Ok(std::iter::from_fn(move || {
         match &mut cursor {
             Cursor::Table(rows) => rows.next(),
+            Cursor::PrimaryTuple(rows) => rows.next(),
             Cursor::Index(rows) => rows.next(),
         }
         .map(|row| row.map_err(Into::into))

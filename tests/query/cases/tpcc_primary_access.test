@@ -1,0 +1,243 @@
+case clustered_key_seeks_in_declaration_order_and_scans_both_directions
+sql
+  CREATE TABLE order_line (line INT, district TEXT, order_id INT, item INT, PRIMARY KEY (district, order_id, line));
+  INSERT INTO order_line (line, district, order_id, item) VALUES
+    (2, 'a', 20, 200), (1, 'a', 20, 100), (1, 'a', 21, 300),
+    (1, 'aa', 20, 400), (1, 'a', 19, 500), (1, 'a', 22, 600);
+expect ok
+
+sql
+  EXPLAIN SELECT item FROM order_line WHERE line == 2 AND order_id == 20 AND district == 'a' AND item > 100;
+expect plan
+  Project expressions=[order_line.item]
+  `- Filter predicate=((((order_line.line == 2) AND (order_line.order_id == 20)) AND (order_line.district == a)) AND (order_line.item > 100))
+     `- PrimaryKeyLookup table=order_line columns=[district, order_id, line] prefix=[a, 20, 2] next=[unbounded] direction=ASC
+
+sql
+  SELECT item FROM order_line WHERE line == 2 AND order_id == 20 AND district == 'a' AND item > 200;
+expect rows
+  ["item"]
+
+sql
+  SELECT item FROM order_line WHERE line == 2 AND order_id == 20 AND district == 'a' AND item > 100;
+expect rows
+  ["item"]
+  [200]
+
+sql
+  EXPLAIN SELECT item FROM order_line WHERE district == 'a' AND 19 < order_id AND order_id <= 21
+    ORDER BY district, order_id DESC, line DESC LIMIT 2;
+expect plan
+  Limit limit=2
+  `- Project expressions=[order_line.item]
+     `- Filter predicate=(((order_line.district == a) AND (19 < order_line.order_id)) AND (order_line.order_id <= 21))
+        `- PrimaryKeyRangeScan table=order_line columns=[district, order_id, line] prefix=[a] next=[lower=19 exclusive upper=21 inclusive] direction=DESC
+
+sql
+  SELECT item FROM order_line WHERE district == 'a' AND 19 < order_id AND order_id <= 21
+    ORDER BY district, order_id DESC, line DESC LIMIT 2;
+expect rows
+  ["item"]
+  [300]
+  [200]
+
+sql
+  SELECT item FROM order_line WHERE district == 'a' AND order_id >= 20 AND order_id < 22 ORDER BY order_id, line;
+expect rows
+  ["item"]
+  [100]
+  [200]
+  [300]
+
+sql
+  EXPLAIN SELECT item FROM order_line ORDER BY district, order_id, line;
+expect plan
+  Project expressions=[order_line.item]
+  `- PrimaryKeyRangeScan table=order_line columns=[district, order_id, line] prefix=[] next=[unbounded] direction=ASC
+
+sql
+  EXPLAIN SELECT item FROM order_line WHERE order_id == 20 ORDER BY district, line DESC;
+expect plan
+  Project expressions=[order_line.item]
+  `- Sort terms=[order_line.district ASC, order_line.line DESC]
+     `- Filter predicate=(order_line.order_id == 20)
+        `- FullTableScan table=order_line
+
+sql
+  SELECT item FROM order_line WHERE order_id == 20 ORDER BY district, line DESC;
+expect rows
+  ["item"]
+  [200]
+  [100]
+  [400]
+
+case clustered_order_line_range_and_stock_equality_are_join_probes
+sql
+  CREATE TABLE batches (warehouse INT, oldest INT, newest INT);
+  INSERT INTO batches (warehouse, oldest, newest) VALUES (1, 15, 17), (2, 15, 16), (1, 16, 16);
+  CREATE TABLE order_line (item INT, order_id INT, warehouse INT, PRIMARY KEY (warehouse, order_id, item));
+  INSERT INTO order_line (item, order_id, warehouse) VALUES
+    (100, 15, 1), (200, 16, 1), (300, 14, 1), (400, 16, 2), (500, 17, 1);
+  CREATE TABLE stock (item INT, warehouse INT, quantity INT, PRIMARY KEY (warehouse, item));
+  INSERT INTO stock (item, warehouse, quantity) VALUES (100, 1, 8), (100, 2, 5), (200, 1, 30), (400, 2, 2);
+expect ok
+
+sql
+  EXPLAIN SELECT ol.item FROM batches AS b JOIN order_line AS ol
+    ON ol.order_id >= b.oldest AND ol.warehouse == b.warehouse AND b.newest > ol.order_id
+    JOIN stock AS s ON ol.item == s.item AND s.warehouse == ol.warehouse AND s.quantity < 10;
+expect plan
+  Project expressions=[ol.item]
+  `- NestedLoopJoin type=inner table=stock qualifier=s inner=PrimaryKeyLookup columns=[warehouse, item] prefix=[s.warehouse == ol.warehouse, s.item == ol.item] next=[] on=(((ol.item == s.item) AND (s.warehouse == ol.warehouse)) AND (s.quantity < 10))
+     `- NestedLoopJoin type=inner table=order_line qualifier=ol inner=PrimaryKeyRangeScan columns=[warehouse, order_id, item] prefix=[ol.warehouse == b.warehouse] next=[ol.order_id >= b.oldest, ol.order_id < b.newest] on=(((ol.order_id >= b.oldest) AND (ol.warehouse == b.warehouse)) AND (b.newest > ol.order_id))
+        `- FullTableScan table=batches
+
+sql
+  SELECT ol.item FROM batches AS b JOIN order_line AS ol
+    ON ol.order_id >= b.oldest AND ol.warehouse == b.warehouse AND b.newest > ol.order_id;
+expect rows
+  ["item"]
+  [100]
+  [200]
+
+sql
+  SELECT ol.item, s.quantity FROM batches AS b JOIN order_line AS ol
+    ON ol.order_id >= b.oldest AND ol.warehouse == b.warehouse AND b.newest > ol.order_id
+    JOIN stock AS s ON ol.item == s.item AND s.warehouse == ol.warehouse AND s.quantity < 10;
+expect rows
+  ["item", "quantity"]
+  [100, 8]
+
+sql
+  SELECT ol.item, b.warehouse FROM order_line AS ol JOIN batches AS b
+    ON ol.order_id >= b.oldest AND ol.warehouse == b.warehouse AND b.newest > ol.order_id
+    ORDER BY ol.item;
+expect rows
+  ["item", "warehouse"]
+  [100, 1]
+  [200, 1]
+
+case clustered_mutations_bound_original_rows_and_maintain_secondary_indexes
+sql
+  CREATE TABLE new_order (order_id INT, warehouse INT, attempts INT, PRIMARY KEY (warehouse, order_id));
+  INSERT INTO new_order (order_id, warehouse, attempts) VALUES (22, 1, 0), (20, 1, 0), (21, 1, 0), (20, 2, 0);
+  CREATE INDEX by_attempts ON new_order (attempts, order_id);
+expect ok
+
+sql
+  EXPLAIN UPDATE new_order SET attempts = attempts + 1 WHERE warehouse == 1 AND order_id >= 20 AND order_id < 22;
+expect plan
+  Update table=new_order assignments=[new_order.attempts = (new_order.attempts + 1)]
+  `- Filter predicate=(((new_order.warehouse == 1) AND (new_order.order_id >= 20)) AND (new_order.order_id < 22))
+     `- PrimaryKeyRangeScan table=new_order columns=[warehouse, order_id] prefix=[1] next=[lower=20 inclusive upper=22 exclusive] direction=ASC
+
+sql
+  UPDATE new_order SET attempts = attempts + 1 WHERE warehouse == 1 AND order_id >= 20 AND order_id < 22;
+expect affected 2
+
+sql
+  EXPLAIN DELETE FROM new_order WHERE order_id == 20 AND warehouse == 1 AND attempts == 1;
+expect plan
+  Delete table=new_order
+  `- Filter predicate=(((new_order.order_id == 20) AND (new_order.warehouse == 1)) AND (new_order.attempts == 1))
+     `- PrimaryKeyLookup table=new_order columns=[warehouse, order_id] prefix=[1, 20] next=[unbounded] direction=ASC
+
+sql
+  DELETE FROM new_order WHERE order_id == 20 AND warehouse == 1 AND attempts == 1;
+expect affected 1
+
+sql
+  SELECT order_id FROM new_order WHERE attempts == 1;
+expect rows
+  ["order_id"]
+  [21]
+
+sql
+  SELECT warehouse, order_id, attempts FROM new_order;
+expect rows
+  ["warehouse", "order_id", "attempts"]
+  [1, 21, 1]
+  [1, 22, 0]
+  [2, 20, 0]
+
+case clustered_bounds_keep_residual_errors_in_evaluation_order
+sql
+  CREATE TABLE items (warehouse INT, item INT, score INT, PRIMARY KEY (warehouse, item));
+  INSERT INTO items (warehouse, item, score) VALUES (1, 1, 20), (1, 2, 10), (2, 1, 30);
+  CREATE TABLE warehouses (warehouse INT);
+  INSERT INTO warehouses (warehouse) VALUES (1);
+expect ok
+
+sql
+  SELECT item FROM items WHERE warehouse == 1 AND 10 / (2 - item) > 0 AND item < 2;
+expect rows
+  ["item"]
+  [1]
+  error: division by zero
+
+sql
+  SELECT item FROM items WHERE warehouse == 1 AND item < 2 AND 10 / (2 - item) > 0;
+expect rows
+  ["item"]
+  [1]
+
+sql
+  SELECT item FROM items WHERE warehouse == 1 AND item >= 1 AND 10 / (2 - item) > 0 ORDER BY item LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT i.item FROM warehouses AS w JOIN items AS i
+    ON i.warehouse == w.warehouse AND 10 / (2 - i.item) > 0 AND i.item < 2;
+expect rows
+  ["item"]
+  [1]
+  error: division by zero
+
+sql
+  SELECT i.item FROM warehouses AS w JOIN items AS i
+    ON i.warehouse == w.warehouse AND i.item < 2 AND 10 / (2 - i.item) > 0;
+expect rows
+  ["item"]
+  [1]
+
+sql
+  UPDATE items SET score = 'bad' WHERE warehouse == 1 AND 10 / (2 - item) > 0 AND item < 2;
+expect execution error
+  storage error: constraint violation: column score expects Integer, got text
+
+sql
+  DELETE FROM items WHERE warehouse == 1 AND 10 / (2 - item) > 0 AND item < 2;
+expect execution error
+  division by zero
+
+sql
+  SELECT * FROM items;
+expect rows
+  ["warehouse", "item", "score"]
+  [1, 1, 20]
+  [1, 2, 10]
+  [2, 1, 30]
+
+case nonleading_integer_key_bounds_keep_errors_beyond_a_sorted_limit
+sql
+  CREATE TABLE items (score INT, id INT PRIMARY KEY);
+  INSERT INTO items (score, id) VALUES (10, 1), (0, 2), (0, 3);
+expect ok
+
+sql
+  EXPLAIN SELECT id FROM items WHERE id < 3 ORDER BY id DESC;
+expect plan
+  Project expressions=[items.id]
+  `- PrimaryKeyRangeScan table=items range=[upper=3 exclusive] direction=DESC
+
+sql
+  SELECT id FROM items WHERE id < 3 AND 10 / score > 0 ORDER BY id LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT id FROM items WHERE id == 1 AND 10 / score > 0 ORDER BY id LIMIT 1;
+expect rows
+  ["id"]
+  [1]

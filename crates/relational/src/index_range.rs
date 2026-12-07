@@ -6,7 +6,7 @@ use crate::keys::{KeyRange, prefix_bound};
 use crate::tuple::{ValueRef, encode_index};
 use crate::{RelationalResult, Value};
 
-/// Inclusive or exclusive logical bound for a secondary-index scan.
+/// Inclusive or exclusive logical bound on a tuple key component.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexValueBound {
     Inclusive(Value),
@@ -60,9 +60,10 @@ impl IndexValueRange {
     }
 }
 
-/// Equality on leading index columns, optionally followed by bounds on the
-/// very next column. With full-key equality, `next` must be unbounded. Values
-/// use the index's persisted ordering, including NULL, rather than SQL comparisons.
+/// Equality on leading key columns, optionally followed by bounds on the
+/// very next column. Used by secondary indexes and tuple-encoded primary keys.
+/// With full-key equality, `next` must be unbounded. Values use persisted key
+/// ordering, including NULL, rather than SQL comparisons.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IndexTupleRange {
     pub equality: Vec<Value>,
@@ -70,6 +71,10 @@ pub struct IndexTupleRange {
 }
 
 impl IndexTupleRange {
+    pub(crate) fn bound_columns(&self) -> usize {
+        self.equality.len() + usize::from(self.next.lower.is_some() || self.next.upper.is_some())
+    }
+
     pub(crate) fn encode(&self, arity: usize) -> RelationalResult<Option<KeyRange>> {
         let bound = |next: Option<&IndexValueBound>, lower| {
             if next.is_none() && self.equality.is_empty() {
