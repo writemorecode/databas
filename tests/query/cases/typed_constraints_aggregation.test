@@ -1,0 +1,40 @@
+case native_values_work_with_composite_keys_foreign_keys_and_aggregation
+sql
+  CREATE TABLE accounts (tenant CHAR(2), id INT, PRIMARY KEY (tenant, id));
+  CREATE TABLE entries (id INT, tenant CHAR(2), account INT, amount DECIMAL(12,2), posted TIMESTAMP NULLABLE,
+    FOREIGN KEY (tenant, account) REFERENCES accounts (tenant, id));
+  CREATE INDEX entries_account ON entries (tenant, account, posted);
+  INSERT INTO accounts (tenant, id) VALUES ('a', 1), ('a', 2), ('b', 1);
+  INSERT INTO entries (id, tenant, account, amount, posted) VALUES
+    (1, 'a', 1, 0.1, TIMESTAMP '2100-01-01 01:02:03'),
+    (2, 'a ', 1, 0.2, NULL),
+    (2, 'a ', 1, 0.2, NULL),
+    (3, 'a', 2, 0.4, TIMESTAMP '1900-01-01 01:02:03'),
+    (4, 'b', 1, 0.8, NULL);
+expect affected 5
+
+sql
+  SELECT SUM(amount), COUNT(DISTINCT amount), COUNT(posted) FROM entries AS e
+    JOIN accounts AS a ON a.tenant = e.tenant AND a.id = e.account
+    WHERE e.tenant = 'a' AND e.account = 1;
+expect rows
+  ["SUM(e.amount)", "COUNT(DISTINCT e.amount)", "COUNT(e.posted)"]
+  [0.50d, 2, 1]
+
+sql
+  BEGIN;
+  UPDATE entries SET posted = TIMESTAMP '2000-02-29 12:00:00'
+    WHERE tenant = 'a' AND account = 1 AND posted IS NULL;
+expect affected 2
+
+sql
+  DELETE FROM accounts WHERE tenant = 'a' AND id = 1;
+expect execution error
+  storage error: constraint violation: foreign key on entries still references accounts
+
+sql
+  ROLLBACK;
+  SELECT COUNT(*) FROM entries WHERE tenant = 'a' AND account = 1 AND posted IS NULL;
+expect rows
+  ["COUNT(*)"]
+  [2]
