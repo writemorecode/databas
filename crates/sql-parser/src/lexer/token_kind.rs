@@ -38,6 +38,8 @@ pub enum TokenKind<'a> {
 pub enum Keyword {
     Explain,
     Select,
+    Distinct,
+    Group,
     From,
     As,
     Where,
@@ -97,6 +99,8 @@ impl Display for Keyword {
         match self {
             Keyword::Explain => write!(f, "EXPLAIN"),
             Keyword::Select => write!(f, "SELECT"),
+            Keyword::Distinct => write!(f, "DISTINCT"),
+            Keyword::Group => write!(f, "GROUP"),
             Keyword::From => write!(f, "FROM"),
             Keyword::As => write!(f, "AS"),
             Keyword::Where => write!(f, "WHERE"),
@@ -214,6 +218,8 @@ fn keyword_from_str(value: &str) -> Option<Keyword> {
         4 if value.eq_ignore_ascii_case("TEXT") => Some(Keyword::Text),
         4 if value.eq_ignore_ascii_case("TRUE") => Some(Keyword::True),
         5 if value.eq_ignore_ascii_case("BEGIN") => Some(Keyword::Begin),
+        8 if value.eq_ignore_ascii_case("DISTINCT") => Some(Keyword::Distinct),
+        5 if value.eq_ignore_ascii_case("GROUP") => Some(Keyword::Group),
         5 if value.eq_ignore_ascii_case("COUNT") => Some(Keyword::Aggregate(Aggregate::Count)),
         5 if value.eq_ignore_ascii_case("FALSE") => Some(Keyword::False),
         5 if value.eq_ignore_ascii_case("FLOAT") => Some(Keyword::Float),

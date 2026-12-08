@@ -108,8 +108,9 @@ expect planning error
 
 sql
   SELECT COUNT(*) FROM items;
-expect planning error
-  unsupported aggregate function: COUNT
+expect rows
+  ["COUNT(*)"]
+  [0]
 
 sql
   SELECT id FROM items AS i JOIN items AS j ON i.id == j.id;

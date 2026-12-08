@@ -363,6 +363,7 @@ impl<'a> Parser<'a> {
                                 | Keyword::Where
                                 | Keyword::Join
                                 | Keyword::Inner
+                                | Keyword::Group
                                 | Keyword::Order
                                 | Keyword::Desc
                                 | Keyword::Asc
@@ -407,6 +408,13 @@ impl<'a> Parser<'a> {
 
     fn parse_aggregate_function(&mut self, agg: Aggregate) -> Result<Expression<'a>, SQLError<'a>> {
         self.lexer.expect_token(TokenKind::LeftParen)?;
+        let distinct = matches!(
+            self.lexer.peek(),
+            Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Distinct), .. }))
+        );
+        if distinct {
+            self.lexer.next();
+        }
         let expr = self.expr_bp(0)?;
         self.lexer.expect_token(TokenKind::RightParen)?;
         let kind = match agg {
@@ -417,7 +425,11 @@ impl<'a> Parser<'a> {
             Aggregate::Min => AggregateFunctionKind::Min,
             Aggregate::Max => AggregateFunctionKind::Max,
         };
-        Ok(Expression::AggregateFunction(AggregateFunction { kind, expr: Box::new(expr) }))
+        Ok(Expression::AggregateFunction(AggregateFunction {
+            kind,
+            distinct,
+            expr: Box::new(expr),
+        }))
     }
 }
 

@@ -1,0 +1,116 @@
+case native_group_keys_distinct_and_extrema_follow_value_order
+sql
+  CREATE TABLE ledger (id INT PRIMARY KEY, amount DECIMAL(18,2) NULLABLE, placed_at TIMESTAMP NULLABLE, code CHAR(3) NULLABLE);
+  INSERT INTO ledger (id, amount, placed_at, code) VALUES
+    (1, 0.1, TIMESTAMP '2000-01-01 00:00:00', 'a'),
+    (2, 0.20, TIMESTAMP '2000-01-01 00:00:00', 'a '),
+    (3, NULL, TIMESTAMP '2000-01-01 00:00:00', 'a'),
+    (4, -1.10, TIMESTAMP '2000-01-01 00:00:00', 'z'),
+    (5, 0.20, TIMESTAMP '1969-12-31 23:59:59', 'a'),
+    (6, 0.20, TIMESTAMP '1969-12-31 23:59:59', 'a '),
+    (7, NULL, NULL, NULL), (8, NULL, NULL, NULL);
+expect affected 8
+
+sql
+  SELECT code, placed_at, SUM(amount), COUNT(*) FROM ledger
+  GROUP BY code, placed_at ORDER BY code, placed_at DESC;
+expect rows
+  ["code", "placed_at", "SUM(ledger.amount)", "COUNT(*)"]
+  [null, null, null, 2]
+  [CHAR "a  ", TIMESTAMP '2000-01-01 00:00:00', 0.30d, 3]
+  [CHAR "a  ", TIMESTAMP '1969-12-31 23:59:59', 0.40d, 2]
+  [CHAR "z  ", TIMESTAMP '2000-01-01 00:00:00', -1.10d, 1]
+
+sql
+  SELECT DISTINCT amount FROM ledger ORDER BY amount;
+expect rows
+  ["amount"]
+  [null]
+  [-1.10d]
+  [0.10d]
+  [0.20d]
+
+sql
+  SELECT DISTINCT code, placed_at FROM ledger ORDER BY code, placed_at;
+expect rows
+  ["code", "placed_at"]
+  [null, null]
+  [CHAR "a  ", TIMESTAMP '1969-12-31 23:59:59']
+  [CHAR "a  ", TIMESTAMP '2000-01-01 00:00:00']
+  [CHAR "z  ", TIMESTAMP '2000-01-01 00:00:00']
+
+sql
+  SELECT COUNT(DISTINCT amount), COUNT(DISTINCT placed_at), COUNT(DISTINCT code),
+    MIN(amount), MAX(amount), MIN(placed_at), MAX(placed_at), MIN(code), MAX(code) FROM ledger;
+expect rows
+  ["COUNT(DISTINCT ledger.amount)", "COUNT(DISTINCT ledger.placed_at)", "COUNT(DISTINCT ledger.code)", "MIN(ledger.amount)", "MAX(ledger.amount)", "MIN(ledger.placed_at)", "MAX(ledger.placed_at)", "MIN(ledger.code)", "MAX(ledger.code)"]
+  [3, 2, 2, -1.10d, 0.20d, TIMESTAMP '1969-12-31 23:59:59', TIMESTAMP '2000-01-01 00:00:00', CHAR "a  ", CHAR "z  "]
+
+case decimal_sum_defers_result_precision_checks_and_avg_uses_the_wide_total
+sql
+  CREATE TABLE ledger (id INT PRIMARY KEY, amount DECIMAL(18,6) NULLABLE, placed_at TIMESTAMP NULLABLE, code CHAR(3) NULLABLE);
+  INSERT INTO ledger (id, amount) VALUES (1, 900000000000.000001), (2, 900000000000.000001), (3, -900000000000.000000);
+expect affected 3
+
+sql
+  SELECT AVG(amount) FROM ledger WHERE id < 3;
+expect rows
+  ["AVG(ledger.amount)"]
+  [900000000000.000001d]
+
+sql
+  SELECT SUM(amount) FROM ledger WHERE id < 3;
+expect execution error
+  numeric overflow in SUM
+
+sql
+  SELECT SUM(amount), AVG(amount) FROM ledger;
+expect rows
+  ["SUM(ledger.amount)", "AVG(ledger.amount)"]
+  [900000000000.000002d, 300000000000.000001d]
+
+# A decimal with scale zero fits as input, but not at AVG's result scale of six.
+sql
+  SELECT AVG(1000000000000.);
+expect execution error
+  numeric overflow in AVG
+
+case decimal_avg_rounds_ties_away_from_zero_at_result_scale_and_ignores_nulls
+sql
+  CREATE TABLE ledger (id INT PRIMARY KEY, amount DECIMAL(18,8) NULLABLE, placed_at TIMESTAMP NULLABLE, code CHAR(3) NULLABLE);
+expect schema
+
+sql
+  SELECT SUM(amount), AVG(amount) FROM ledger;
+expect rows
+  ["SUM(ledger.amount)", "AVG(ledger.amount)"]
+  [null, null]
+
+sql
+  INSERT INTO ledger (id, amount) VALUES (1, NULL), (2, 0), (3, 0.00000001);
+expect affected 3
+
+sql
+  SELECT SUM(amount), AVG(amount) FROM ledger WHERE id = 1;
+expect rows
+  ["SUM(ledger.amount)", "AVG(ledger.amount)"]
+  [null, null]
+
+# Exact decimal rendering also asserts that all three results retain scale eight.
+sql
+  SELECT SUM(amount), AVG(amount), AVG(-amount) FROM ledger;
+expect rows
+  ["SUM(ledger.amount)", "AVG(ledger.amount)", "AVG(-ledger.amount)"]
+  [0.00000001d, 0.00000001d, -0.00000001d]
+
+case decimal_stddev_returns_approximate_float
+sql
+  CREATE TABLE ledger (id INT PRIMARY KEY, amount DECIMAL(18,2) NULLABLE, placed_at TIMESTAMP NULLABLE, code CHAR(3) NULLABLE);
+  INSERT INTO ledger (id, amount) VALUES (1, 1), (2, 3), (3, NULL);
+expect affected 3
+
+sql
+  SELECT STDDEV(amount) FROM ledger;
+expect rows
+  ["STDDEV(ledger.amount)"]
+  [1.4142135]

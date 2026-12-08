@@ -10,7 +10,7 @@ use crate::relational::{
 };
 use crate::sql_parser::parser::op::Op;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Column {
     pub slot: usize,
     pub qualifier: String,
@@ -35,6 +35,7 @@ impl fmt::Display for Column {
     }
 }
 
+#[derive(PartialEq)]
 pub enum Expr {
     Literal(Value),
     // Retain the placeholder in result labels, then fold to a typed literal
@@ -53,15 +54,16 @@ impl Expr {
         }
     }
 
-    fn data_type(&self) -> Option<DataType> {
+    pub(crate) fn data_type(&self) -> Option<DataType> {
         match self {
             Self::Literal(value) | Self::Parameter { value, .. } => value_type(value),
             Self::Column(column) => Some(column.data_type),
             Self::Unary { op: Op::Not | Op::IsNull | Op::IsNotNull, .. } => Some(DataType::Boolean),
             Self::Unary { expr, .. } => expr.data_type(),
-            Self::Binary { op: Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Not, left, .. } => {
-                left.data_type()
+            Self::Binary { op: op @ (Op::Add | Op::Sub | Op::Mul | Op::Div), left, right } => {
+                arithmetic_type(*op, left.data_type(), right.data_type())
             }
+            Self::Binary { op: Op::Not, left, .. } => left.data_type(),
             Self::Binary { .. } => Some(DataType::Boolean),
         }
     }
@@ -151,6 +153,24 @@ impl fmt::Display for Expr {
             Self::Binary { left, op, right } => write!(f, "({left} {op} {right})"),
         }
     }
+}
+
+fn arithmetic_type(op: Op, left: Option<DataType>, right: Option<DataType>) -> Option<DataType> {
+    let (a, b) = match (left, right) {
+        (Some(DataType::Decimal { scale: a, .. }), Some(DataType::Decimal { scale: b, .. })) => {
+            (a, b)
+        }
+        (Some(DataType::Decimal { scale, .. }), Some(DataType::Integer))
+        | (Some(DataType::Integer), Some(DataType::Decimal { scale, .. })) => (scale, 0),
+        _ => return left,
+    };
+    let scale = match op {
+        Op::Mul => a + b,
+        Op::Div => a.max(b).max(Decimal::MIN_DIVISION_SCALE),
+        _ => a.max(b),
+    };
+    Decimal::valid_type(MAX_DECIMAL_PRECISION, scale)
+        .then_some(DataType::Decimal { precision: MAX_DECIMAL_PRECISION, scale })
 }
 
 fn negated_comparison(op: Op, left: &Expr, right: &Expr) -> Option<Op> {

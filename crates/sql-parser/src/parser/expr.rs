@@ -26,7 +26,8 @@ pub enum AggregateFunctionKind {
 #[derive(Debug, PartialEq)]
 pub struct AggregateFunction<'a> {
     pub kind: AggregateFunctionKind,
-    pub(crate) expr: Box<Expression<'a>>,
+    pub expr: Box<Expression<'a>>,
+    pub distinct: bool,
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -168,7 +169,7 @@ impl Display for AggregateFunctionKind {
 
 impl Display for AggregateFunction<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}({})", self.kind, self.expr)
+        write!(f, "{}({}{})", self.kind, if self.distinct { "DISTINCT " } else { "" }, self.expr)
     }
 }
 
@@ -216,31 +217,39 @@ mod tests {
         let query = parser.stmt();
 
         let expected_query = Statement::Select(SelectQuery {
+            distinct: false,
+            group_by: vec![],
             table: Some(TableReference { name: "products", alias: None }),
             joins: vec![],
             columns: ExpressionList(vec![
                 Expression::AggregateFunction(AggregateFunction {
                     kind: AggregateFunctionKind::Count,
+                    distinct: false,
                     expr: Box::new(Expression::Wildcard),
                 }),
                 Expression::AggregateFunction(AggregateFunction {
                     kind: AggregateFunctionKind::Sum,
+                    distinct: false,
                     expr: Box::new(Expression::column("price")),
                 }),
                 Expression::AggregateFunction(AggregateFunction {
                     kind: AggregateFunctionKind::Avg,
+                    distinct: false,
                     expr: Box::new(Expression::column("price")),
                 }),
                 Expression::AggregateFunction(AggregateFunction {
                     kind: AggregateFunctionKind::StdDev,
+                    distinct: false,
                     expr: Box::new(Expression::column("price")),
                 }),
                 Expression::AggregateFunction(AggregateFunction {
                     kind: AggregateFunctionKind::Max,
+                    distinct: false,
                     expr: Box::new(Expression::column("price")),
                 }),
                 Expression::AggregateFunction(AggregateFunction {
                     kind: AggregateFunctionKind::Min,
+                    distinct: false,
                     expr: Box::new(Expression::column("price")),
                 }),
             ]),
@@ -253,6 +262,7 @@ mod tests {
 
         // Test that the struct format works correctly
         let test_agg = AggregateFunction {
+            distinct: false,
             kind: AggregateFunctionKind::Sum,
             expr: Box::new(Expression::column("price")),
         };
@@ -270,7 +280,7 @@ mod tests {
         ];
 
         for (kind, expr, expected) in cases {
-            let aggregate = AggregateFunction { kind, expr: Box::new(expr) };
+            let aggregate = AggregateFunction { kind, distinct: false, expr: Box::new(expr) };
 
             assert_eq!(aggregate.to_string(), expected);
         }

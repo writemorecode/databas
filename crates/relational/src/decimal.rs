@@ -27,6 +27,8 @@ pub enum DecimalError {
 }
 
 impl Decimal {
+    pub const MIN_DIVISION_SCALE: u8 = 6;
+
     pub fn new(coefficient: i64, scale: u8) -> Result<Self, DecimalError> {
         Self::checked(i128::from(coefficient), scale)
     }
@@ -80,7 +82,7 @@ impl Decimal {
         if rhs.coefficient == 0 {
             return Err(DecimalError::DivisionByZero);
         }
-        let scale = self.scale.max(rhs.scale).max(6);
+        let scale = self.scale.max(rhs.scale).max(Self::MIN_DIVISION_SCALE);
         let denominator = i128::from(rhs.coefficient.unsigned_abs());
         let numerator = i128::from(self.coefficient.unsigned_abs());
         let mut quotient = numerator / denominator;

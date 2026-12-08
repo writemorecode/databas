@@ -8,7 +8,9 @@ use crate::relational::{Row, Statement, TableSchema, Value};
 use crate::sql_parser::parser::stmt::select::Ordering;
 use crate::{ExecutorError, QueryOutput};
 
+mod aggregate;
 mod join;
+mod key;
 mod scan;
 
 type Result<T> = std::result::Result<T, ExecutorError>;
@@ -59,7 +61,7 @@ pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
 
 fn select(query: Select, statement: &Statement<'_>) -> Result<QueryOutput> {
     let rows = match &query.source {
-        Source::Empty => Vec::new(),
+        Source::Empty => select_rows(std::iter::empty(), &query)?,
         Source::OneRow => select_rows(std::iter::once(Ok(Vec::new())), &query)?,
         Source::From { table, access, joins } => {
             let rows = scan::open_access(statement, table, access)?.map(|row| Ok(row?.values));
@@ -78,6 +80,18 @@ fn select_rows(
     query: &Select,
 ) -> Result<Vec<Result<Vec<Value>>>> {
     let rows = filter(rows, query.predicate.as_ref(), Vec::as_slice);
+    if let Some(aggregation) = &query.aggregation {
+        let rows = aggregate::apply(rows, aggregation)?;
+        order_project(rows.into_iter().map(Ok), query)
+    } else {
+        order_project(rows, query)
+    }
+}
+
+fn order_project(
+    rows: impl Iterator<Item = Result<Vec<Value>>>,
+    query: &Select,
+) -> Result<Vec<Result<Vec<Value>>>> {
     if query.sort.is_empty() {
         Ok(project_window(rows, query))
     } else {
@@ -115,15 +129,25 @@ fn project_window(
     rows: impl Iterator<Item = Result<Vec<Value>>>,
     query: &Select,
 ) -> Vec<Result<Vec<Value>>> {
-    let mut rows = rows.map(|row| {
-        let row = row?;
-        match &query.projection {
-            Some(expressions) => {
-                expressions.iter().map(|expr| Ok(expr.eval(&row)?.into_owned())).collect()
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = rows
+        .map(|row| {
+            let row = row?;
+            match &query.projection {
+                Some(expressions) => {
+                    expressions.iter().map(|expr| Ok(expr.eval(&row)?.into_owned())).collect()
+                }
+                None => Ok(row),
             }
-            None => Ok(row),
-        }
-    });
+        })
+        .filter(|row: &Result<Vec<Value>>| {
+            !query.distinct
+                || match row {
+                    Ok(row) => seen.insert(key::Key(row.clone())),
+                    // Errors are observations, not set values: never deduplicate them.
+                    Err(_) => true,
+                }
+        });
     // OFFSET must not hide a failure, even in a discarded row. Such a failure
     // consumes one offset slot and one slot of the output limit.
     let mut offset = query.offset;
