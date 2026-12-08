@@ -1,7 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 use databas_relational::{
-    ColumnSchema, DataType, Database, LockMode, RelationalResult, ScanDirection::Forward,
+    ColumnSchema, DataType, Database, LockMode, RelationalResult, Row, ScanDirection::Forward,
     StatementTransactionMode as Mode, TableId, TableKey, TableSchema, TupleSchema, Value,
 };
 
@@ -30,7 +30,9 @@ impl Fixture {
 
     pub fn keys(&self, table: &TableSchema) -> RelationalResult<Vec<TableKey>> {
         self.db.transact(Mode::Ordinary, &locks(table, LockMode::Shared), |s| {
-            s.table_scan(table, Default::default(), Forward)?.map(|r| r.map(|r| r.key)).collect()
+            s.table_scan(table, Default::default(), Forward)?
+                .map(|r| r.map(|r| integer_id(&r)))
+                .collect()
         })
     }
 }
@@ -54,6 +56,14 @@ pub fn locks(table: &TableSchema, mode: LockMode) -> [(TableId, LockMode); 1] {
 
 pub fn text(value: &str) -> Value {
     Value::String(value.into())
+}
+
+#[allow(clippy::panic)]
+pub fn integer_id(row: &Row) -> TableKey {
+    let Value::Integer(id) = row.values[0] else {
+        panic!("expected a test row with an integer ID")
+    };
+    id
 }
 
 pub fn row(id: TableKey, label: &str) -> [Value; 2] {

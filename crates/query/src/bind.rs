@@ -39,6 +39,10 @@ pub fn compile(
         }
         Statement::CreateTable(query) => Ok(Plan::Schema(SchemaChange::CreateTable {
             name: query.table_name.to_owned(),
+            primary_key: query
+                .primary_key
+                .as_ref()
+                .map(|key| key.0.iter().map(|&name| name.to_owned()).collect()),
             schema: TupleSchema {
                 columns: query
                     .columns
@@ -73,6 +77,7 @@ pub fn compile(
                 name: query.index_name.to_owned(),
                 table: table.name,
                 columns,
+                unique: query.unique,
             }))
         }
         // DROP target resolution is performed under the DDL gate.

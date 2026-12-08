@@ -9,19 +9,26 @@ use crate::{
 #[derive(Debug, PartialEq)]
 pub struct CreateIndexQuery<'a> {
     pub index_name: &'a str,
+    pub unique: bool,
     pub table_name: &'a str,
     pub columns: IdentifierList<'a>,
 }
 
 impl Display for CreateIndexQuery<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CREATE INDEX {} ON {} ({});", self.index_name, self.table_name, self.columns)
+        let modifier = if self.unique { "UNIQUE " } else { "" };
+        write!(
+            f,
+            "CREATE {modifier}INDEX {} ON {} ({});",
+            self.index_name, self.table_name, self.columns
+        )
     }
 }
 
 impl<'a> Parser<'a> {
     pub(crate) fn parse_create_index_query(
         &mut self,
+        unique: bool,
     ) -> Result<CreateIndexQuery<'a>, SQLError<'a>> {
         let index_name = self.parse_identifier()?;
         self.lexer.expect_token(TokenKind::Keyword(Keyword::On))?;
@@ -32,7 +39,7 @@ impl<'a> Parser<'a> {
         self.lexer.expect_token(TokenKind::RightParen)?;
         self.lexer.expect_token(TokenKind::Semicolon)?;
 
-        Ok(CreateIndexQuery { index_name, table_name, columns })
+        Ok(CreateIndexQuery { index_name, table_name, columns, unique })
     }
 }
 
@@ -51,6 +58,7 @@ mod tests {
 
         let expected = CreateIndexQuery {
             index_name: "idx_users_name",
+            unique: false,
             table_name: "users",
             columns: IdentifierList(vec!["name"]),
         };
@@ -65,11 +73,20 @@ mod tests {
 
         let expected = CreateIndexQuery {
             index_name: "idx_orders_customer_date",
+            unique: false,
             table_name: "orders",
             columns: IdentifierList(vec!["customer_id", "created_at"]),
         };
 
         assert_eq!(Some(Ok(SqlItem::Statement(Statement::CreateIndex(expected)))), parser.next());
+    }
+
+    #[test]
+    fn unique_index_round_trips() {
+        let sql = "CREATE UNIQUE INDEX ids ON items (warehouse, number);";
+        let statement = Parser::new(sql).stmt().unwrap();
+        assert_eq!(statement.to_string(), sql);
+        assert!(matches!(statement, Statement::CreateIndex(query) if query.unique));
     }
 
     #[test]

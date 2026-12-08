@@ -6,7 +6,7 @@ use crate::{
         token::Token,
         token_kind::{Keyword, NumberKind, TokenKind},
     },
-    parser::Parser,
+    parser::{Parser, stmt::lists::IdentifierList},
 };
 
 #[derive(Debug, PartialEq)]
@@ -71,6 +71,8 @@ impl Display for Column<'_> {
 pub struct CreateTableQuery<'a> {
     pub table_name: &'a str,
     pub columns: Vec<Column<'a>>,
+    /// A table-level declaration, in key order. Inline keys stay on columns.
+    pub primary_key: Option<IdentifierList<'a>>,
 }
 
 impl Display for CreateTableQuery<'_> {
@@ -85,6 +87,9 @@ impl Display for CreateTableQuery<'_> {
             }
         }
 
+        if let Some(key) = &self.primary_key {
+            write!(f, ", PRIMARY KEY ({key})")?;
+        }
         write!(f, ");")
     }
 }
@@ -97,14 +102,40 @@ impl<'a> Parser<'a> {
 
         self.lexer.expect_token(TokenKind::LeftParen)?;
 
-        let columns =
-            self.parse_comma_separated_list(super::super::Parser::parse_column_definition)?;
-        validate_primary_key(&columns, self.lexer.position)?;
+        let mut primary_key = None;
+        let columns: Vec<_> = self
+            .parse_comma_separated_list(|parser| {
+                if !matches!(
+                    parser.lexer.peek(),
+                    Some(Ok(Token { kind: TokenKind::Keyword(Keyword::Primary), .. }))
+                ) {
+                    return parser.parse_column_definition().map(Some);
+                }
+                if primary_key.is_some() {
+                    return Err(invalid_key(
+                        "multiple primary key declarations",
+                        parser.lexer.position,
+                    ));
+                }
+                parser.lexer.next();
+                parser.lexer.expect_token(TokenKind::Keyword(Keyword::Key))?;
+                parser.lexer.expect_token(TokenKind::LeftParen)?;
+                primary_key = Some(parser.parse_identifier_list()?);
+                parser.lexer.expect_token(TokenKind::RightParen)?;
+                Ok(None)
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        if columns.is_empty() {
+            return Err(invalid_key("primary key requires table columns", self.lexer.position));
+        }
+        validate_primary_key(&columns, primary_key.is_some(), self.lexer.position)?;
 
         self.lexer.expect_token(TokenKind::RightParen)?;
         self.lexer.expect_token(TokenKind::Semicolon)?;
 
-        Ok(CreateTableQuery { table_name, columns })
+        Ok(CreateTableQuery { table_name, columns, primary_key })
     }
 
     fn parse_column_definition(&mut self) -> Result<Column<'a>, SQLError<'a>> {
@@ -176,44 +207,30 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn validate_primary_key<'a>(columns: &[Column<'a>], pos: usize) -> Result<(), SQLError<'a>> {
-    let primary_keys: Vec<_> = columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| column.constraints.contains(&ColumnConstraint::PrimaryKey))
-        .collect();
+fn invalid_key(reason: &'static str, pos: usize) -> SQLError<'static> {
+    SQLError::new(SQLErrorKind::InvalidPrimaryKey { reason }, pos)
+}
 
-    if primary_keys.len() != 1 {
-        return Err(SQLError::new(
-            SQLErrorKind::InvalidPrimaryKey {
-                reason: "tables must declare exactly one primary key",
-            },
-            pos,
-        ));
+fn validate_primary_key<'a>(
+    columns: &[Column<'a>],
+    table_key: bool,
+    pos: usize,
+) -> Result<(), SQLError<'a>> {
+    let mut declared = table_key;
+    for column in columns {
+        for constraint in &column.constraints {
+            if *constraint != ColumnConstraint::PrimaryKey {
+                continue;
+            }
+            if declared {
+                return Err(invalid_key("multiple primary key declarations", pos));
+            }
+            if column.constraints.contains(&ColumnConstraint::Nullable) {
+                return Err(invalid_key("primary key cannot be nullable", pos));
+            }
+            declared = true;
+        }
     }
-
-    let (ordinal, column) = primary_keys[0];
-    if ordinal != 0 {
-        return Err(SQLError::new(
-            SQLErrorKind::InvalidPrimaryKey { reason: "primary key must be the first column" },
-            pos,
-        ));
-    }
-
-    if column.column_type != ColumnType::Int {
-        return Err(SQLError::new(
-            SQLErrorKind::InvalidPrimaryKey { reason: "primary key must use INT type" },
-            pos,
-        ));
-    }
-
-    if column.constraints.contains(&ColumnConstraint::Nullable) {
-        return Err(SQLError::new(
-            SQLErrorKind::InvalidPrimaryKey { reason: "primary key cannot be nullable" },
-            pos,
-        ));
-    }
-
     Ok(())
 }
 
@@ -233,6 +250,7 @@ mod tests {
 
         let expected_query = CreateTableQuery {
             table_name: "users",
+            primary_key: None,
             columns: vec![
                 Column {
                     name: "id",
@@ -255,6 +273,7 @@ mod tests {
 
         let expected_query = CreateTableQuery {
             table_name: "products",
+            primary_key: None,
             columns: vec![
                 Column {
                     name: "id",
@@ -277,6 +296,7 @@ mod tests {
 
         let expected_query = CreateTableQuery {
             table_name: "single_column",
+            primary_key: None,
             columns: vec![Column {
                 name: "id",
                 column_type: ColumnType::Int,
@@ -321,6 +341,7 @@ mod tests {
 
         let expected_query = CreateTableQuery {
             table_name: "users",
+            primary_key: None,
             columns: vec![
                 Column {
                     name: "id",
@@ -342,6 +363,7 @@ mod tests {
 
         let expected_query = CreateTableQuery {
             table_name: "users",
+            primary_key: None,
             columns: vec![
                 Column {
                     name: "id",
@@ -367,6 +389,7 @@ mod tests {
 
         let expected_query = CreateTableQuery {
             table_name: "test",
+            primary_key: None,
             columns: vec![Column {
                 name: "a",
                 column_type: ColumnType::Int,
@@ -379,13 +402,9 @@ mod tests {
     }
 
     #[test]
-    fn create_table_requires_exactly_one_primary_key() {
-        let mut parser = Parser::new("CREATE TABLE users (id INT, name TEXT);");
-
-        assert!(matches!(
-            parser.stmt(),
-            Err(SQLError { kind: SQLErrorKind::InvalidPrimaryKey { .. }, .. })
-        ));
+    fn create_table_accepts_no_primary_key() {
+        let sql = "CREATE TABLE users (id INT, name TEXT);";
+        assert_eq!(Parser::new(sql).stmt().unwrap().to_string(), sql);
     }
 
     #[test]
@@ -400,21 +419,19 @@ mod tests {
     }
 
     #[test]
-    fn create_table_requires_primary_key_first() {
-        let mut parser = Parser::new("CREATE TABLE users (name TEXT, id INT PRIMARY KEY);");
-
-        assert!(matches!(
-            parser.stmt(),
-            Err(SQLError { kind: SQLErrorKind::InvalidPrimaryKey { .. }, .. })
-        ));
+    fn create_table_preserves_composite_key_order() {
+        let sql = "CREATE TABLE users (id INT, name TEXT, PRIMARY KEY (name, id));";
+        let statement = Parser::new(sql).stmt().unwrap();
+        assert_eq!(statement.to_string(), sql);
+        assert!(matches!(statement, CreateTable(query)
+            if query.primary_key == Some(IdentifierList(vec!["name", "id"]))));
     }
 
     #[test]
-    fn create_table_requires_integer_primary_key() {
-        let mut parser = Parser::new("CREATE TABLE users (id TEXT PRIMARY KEY);");
-
+    fn create_table_rejects_mixed_key_declarations() {
+        let sql = "CREATE TABLE users (name TEXT, id INT PRIMARY KEY, PRIMARY KEY (name, id));";
         assert!(matches!(
-            parser.stmt(),
+            Parser::new(sql).stmt(),
             Err(SQLError { kind: SQLErrorKind::InvalidPrimaryKey { .. }, .. })
         ));
     }

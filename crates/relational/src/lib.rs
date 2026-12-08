@@ -32,6 +32,7 @@ mod database;
 mod decimal;
 pub mod error;
 mod index_range;
+mod keys;
 mod lock_manager;
 mod records;
 mod schema;
@@ -43,7 +44,7 @@ mod types;
 
 use databas_storage as storage;
 
-pub use cursor::Row;
+pub use cursor::{Row, RowLocator};
 pub use database::{Database, StatementTransactionMode};
 pub use decimal::{Decimal, DecimalError, MAX_DECIMAL_PRECISION};
 pub use error::{

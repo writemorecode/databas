@@ -154,8 +154,8 @@ pub struct SortTerm {
 }
 
 pub enum SchemaChange {
-    CreateTable { name: String, schema: TupleSchema },
-    CreateIndex { name: String, table: String, columns: Vec<String> },
+    CreateTable { name: String, schema: TupleSchema, primary_key: Option<Vec<String>> },
+    CreateIndex { name: String, table: String, columns: Vec<String>, unique: bool },
     DropTable(String),
     DropIndex(String),
 }

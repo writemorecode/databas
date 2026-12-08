@@ -9,7 +9,7 @@ use databas_relational::{
 };
 
 mod support;
-use support::{Fixture, column, locks, row, schema, text};
+use support::{Fixture, column, integer_id, locks, row, schema, text};
 
 #[test]
 fn rows_keep_their_types_and_contents_after_reopen() -> RelationalResult<()> {
@@ -97,7 +97,7 @@ fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> Relational
             let rows = s
                 .index_scan(&table, index, &IndexValueRange::default(), Forward)?
                 .collect::<RelationalResult<Vec<_>>>()?;
-            assert_eq!(rows.iter().map(|row| row.key).collect::<Vec<_>>(), [2, 1]);
+            assert_eq!(rows.iter().map(integer_id).collect::<Vec<_>>(), [2, 1]);
             assert_eq!(
                 rows[1].values,
                 [
@@ -114,7 +114,7 @@ fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> Relational
             IndexValueRange { lower: Some(IndexBound::Exclusive(exact_bound)), upper: None };
         let keys = s
             .index_scan(&table, &indexes[0], &range, Forward)?
-            .map(|r| r.map(|r| r.key))
+            .map(|row| row.map(|row| integer_id(&row)))
             .collect::<RelationalResult<Vec<_>>>()?;
         assert_eq!(keys, [1]);
         Ok(())
@@ -125,18 +125,20 @@ fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> Relational
 fn invalid_schemas_and_rows_do_not_change_existing_data() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let db = &fixture.db;
-    let id = column("id", Type::Integer, false, true);
-    let label = column("label", Type::Text, true, false);
-    for columns in [
-        vec![label.clone()],
-        vec![label.clone(), id.clone()],
-        vec![id.clone(), column("also_key", Type::Integer, false, true)],
-        vec![column("id", Type::Text, false, true)],
-        vec![column("id", Type::Integer, true, true)],
-    ] {
+    let columns = vec![column("id", Type::Integer, true, true)];
+    assert!(matches!(
+        db.transact(Mode::Ddl, &[], |s| s.create_table("items", TupleSchema { columns })),
+        Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey { .. }))
+    ));
+    for data_type in [Type::Char(0), Type::Decimal { precision: 2, scale: 3 }] {
+        let columns = vec![column("id", data_type, false, false)];
         assert!(matches!(
-            db.transact(Mode::Ddl, &[], |s| s.create_table("items", TupleSchema { columns })),
-            Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey { .. }))
+            db.transact(Mode::Ddl, &[], |s| s.create_table_with_primary_key(
+                "items",
+                TupleSchema { columns },
+                &["id"],
+            )),
+            Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidColumnType { .. }))
         ));
     }
     let table = fixture.create_table("items")?;
@@ -200,7 +202,7 @@ fn index_backfill_and_mutations_keep_duplicate_values_addressable_by_primary_key
     fixture.db.transact(Mode::Ordinary, &write, |s| {
         let keys = s
             .index_scan(&table, &index, &IndexValueRange::default(), Forward)?
-            .map(|row| row.map(|r| r.key))
+            .map(|row| row.map(|r| integer_id(&r)))
             .collect::<RelationalResult<Vec<_>>>()?;
         assert_eq!(keys, [-7, 1, 3, 4]);
         s.update(&table, -7, &row(-7, "ab"))?;
@@ -260,18 +262,18 @@ fn ranges_apply_both_bounds_in_either_direction_and_include_extreme_duplicate_ke
         for (direction, table_keys) in [(Forward, [4, 5, 6]), (Reverse, [6, 5, 4])] {
             let keys = s
                 .table_scan(&table, range, direction)?
-                .map(|r| r.map(|r| r.key))
+                .map(|r| r.map(|r| integer_id(&r)))
                 .collect::<RelationalResult<Vec<_>>>()?;
             assert_eq!(keys, table_keys);
             let keys = s
                 .index_scan(&table, &index, &index_range, direction)?
-                .map(|r| r.map(|r| r.key))
+                .map(|r| r.map(|r| integer_id(&r)))
                 .collect::<RelationalResult<Vec<_>>>()?;
             assert_eq!(keys, expected);
             expected.reverse();
             let keys = s
                 .index_scan(&table, &index, &exclude_middle, direction)?
-                .map(|r| r.map(|r| r.key))
+                .map(|r| r.map(|r| integer_id(&r)))
                 .collect::<RelationalResult<Vec<_>>>()?;
             assert_eq!(keys, [0]);
         }
@@ -285,7 +287,7 @@ fn ranges_apply_both_bounds_in_either_direction_and_include_extreme_duplicate_ke
         expected.extend([TableKey::MIN].into_iter().chain(1..=64).chain([TableKey::MAX, 65]));
         let keys = s
             .index_scan(&table, &composite, &IndexValueRange::default(), Forward)?
-            .map(|r| r.map(|r| r.key))
+            .map(|r| r.map(|r| integer_id(&r)))
             .collect::<RelationalResult<Vec<_>>>()?;
         assert_eq!(keys, expected);
         let impossible =
@@ -308,9 +310,9 @@ fn a_primary_key_scan_can_delete_its_current_row_without_skipping_survivors() ->
             let scan = s.table_scan(&table, Default::default(), direction)?;
             let mut deleted = Vec::new();
             for row in scan {
-                let key = row?.key;
-                s.delete(&table, key)?;
-                deleted.push(key);
+                let row = row?;
+                s.delete_row(&table, &row.locator)?;
+                deleted.push(integer_id(&row));
             }
             if direction == Reverse {
                 deleted.reverse();
@@ -336,7 +338,7 @@ fn a_primary_key_scan_survives_growing_its_rows() -> RelationalResult<()> {
         for current in scan {
             let current = current?;
             assert_eq!(current.values[1], text("initial"));
-            s.update(&table, current.key, &row(current.key, &payload))?;
+            s.update_row(&table, &current.locator, &row(integer_id(&current), &payload))?;
         }
         Ok::<_, RelationalError>(())
     })?;
@@ -368,8 +370,14 @@ fn system_catalogs_are_readable_but_cannot_be_changed_by_user_operations() -> Re
         let columns = s
             .table_scan(&sys_columns, Default::default(), Forward)?
             .collect::<RelationalResult<Vec<_>>>()?;
-        assert!(tables.iter().any(|r| r.key == table.table_id && r.values[1] == text("items")));
-        assert!(indexes.iter().any(|r| r.key == index.index_id && r.values[1] == text("labels")));
+        assert!(
+            tables.iter().any(|r| integer_id(r) == table.table_id && r.values[1] == text("items"))
+        );
+        assert!(
+            indexes
+                .iter()
+                .any(|r| integer_id(r) == index.index_id && r.values[1] == text("labels"))
+        );
         assert!(columns.iter().any(|r| r.values[2] == Value::Integer(index.index_id)
             && r.values[4] == text("label")
             && r.values[8] == Value::Integer(table.table_id)

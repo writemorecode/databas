@@ -52,6 +52,27 @@ pub struct TableSchema {
     pub name: String,
     /// Schema of table rows stored in the tree values.
     pub row: TupleSchema,
+    /// Primary-key column ordinals in declaration order. Empty means the
+    /// engine supplies a hidden row ID rather than a declared key.
+    pub primary_key: Vec<usize>,
+}
+
+impl TableSchema {
+    /// The column of a declared single-INT primary key, if any.
+    pub fn integer_primary_key(&self) -> Option<usize> {
+        match self.primary_key.as_slice() {
+            [slot]
+                if self
+                    .row
+                    .columns
+                    .get(*slot)
+                    .is_some_and(|c| c.data_type == DataType::Integer) =>
+            {
+                Some(*slot)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One column of a secondary-index key and its source table column.
@@ -72,7 +93,7 @@ pub struct IndexSchema {
     pub name: String,
     /// Table object id that this index belongs to.
     pub table_id: CatalogId,
-    /// Whether duplicate key tuples are rejected.
+    /// Whether duplicate key tuples without NULL components are rejected.
     pub unique: bool,
     /// Ordered key columns stored in the index.
     pub columns: Vec<IndexColumnSchema>,

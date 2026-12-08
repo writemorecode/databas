@@ -6,8 +6,7 @@ use crate::PlannerError;
 use crate::expression::{Column, Expr, index_key};
 use crate::plan::{Access, KeyComparison, SortTerm, TableFilter};
 use crate::relational::{
-    DataType, Database, IndexSchema, IndexValueRange, TableKeyBound, TableKeyRange, TableSchema,
-    Value,
+    Database, IndexSchema, IndexValueRange, TableKeyBound, TableKeyRange, TableSchema, Value,
 };
 use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::select::Ordering;
@@ -114,11 +113,7 @@ fn indexes_column(index: &IndexSchema, table: &TableSchema, slot: usize) -> bool
 }
 
 fn has_primary_key(table: &TableSchema) -> bool {
-    table
-        .row
-        .columns
-        .first()
-        .is_some_and(|key| key.primary_key && key.data_type == DataType::Integer)
+    table.integer_primary_key() == Some(0)
 }
 
 pub fn table_filter(table: &TableSchema, predicate: Option<Expr>) -> Option<TableFilter> {

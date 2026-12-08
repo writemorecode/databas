@@ -78,6 +78,14 @@ pub enum InvalidArgumentError {
     DdlRequired,
     #[error("key not found")]
     KeyNotFound,
+    #[error("row ID space exhausted on table {table}")]
+    RowIdsExhausted { table: String },
+    #[error("tables must declare at least one column")]
+    EmptyTableColumns,
+    #[error("table does not have a single INT primary key: {table}")]
+    IntegerPrimaryKeyRequired { table: String },
+    #[error("row locator does not belong to table {table}")]
+    RowLocatorMismatch { table: String },
     #[error("catalog identifier space exhausted")]
     CatalogIdsExhausted,
     #[error("table not found: {name}")]
