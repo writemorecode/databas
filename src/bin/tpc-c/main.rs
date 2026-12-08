@@ -3,28 +3,81 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use databas::relational::Database;
 use databas::session::Session;
 
 mod load;
+mod metrics;
+mod run;
 mod sql;
+mod workload;
 
-const USAGE: &str = "Usage: tpc-c load PATH [--warehouses N] [--seed N] [--smoke]";
+const USAGE: &str = "Usage:\n  tpc-c load PATH [--warehouses N] [--seed N] [--smoke]\n  tpc-c run PATH [--threads N] [--seconds N] [--warmup-seconds N] [--seed N]";
 const DEFAULT_SEED: u64 = 42;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    Deadlock,
+    Inactive,
+    Other,
+}
+
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct BenchError(String);
+#[error("{message}")]
+struct BenchError {
+    kind: ErrorKind,
+    message: String,
+}
 
 impl BenchError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self { kind: ErrorKind::Other, message: message.into() }
+    }
+
+    fn is_deadlock(&self) -> bool {
+        self.kind == ErrorKind::Deadlock
     }
 }
 
 type Result<T> = std::result::Result<T, BenchError>;
+
+#[derive(Clone, Copy)]
+enum Kind {
+    NewOrder,
+    Payment,
+    OrderStatus,
+    Delivery,
+    StockLevel,
+}
+
+impl Kind {
+    const ALL: [Self; 5] =
+        [Self::NewOrder, Self::Payment, Self::OrderStatus, Self::Delivery, Self::StockLevel];
+    const COUNT: usize = Self::ALL.len();
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::NewOrder => "New-Order",
+            Self::Payment => "Payment",
+            Self::OrderStatus => "Order-Status",
+            Self::Delivery => "Delivery",
+            Self::StockLevel => "Stock-Level",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Committed,
+    ExpectedRollback,
+    Delivered { skipped: u32 },
+}
 
 #[derive(Clone, Copy)]
 struct Scale {
@@ -126,15 +179,20 @@ fn main() -> ExitCode {
 fn command() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let action = args.next();
-    match action.as_deref().and_then(|arg| arg.to_str()) {
-        Some("--help" | "-h") => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some("load") => {}
-        _ => return Err(BenchError::new(USAGE)),
+    let action = action.as_deref().and_then(|arg| arg.to_str());
+    if matches!(action, Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return Ok(());
     }
     let path = PathBuf::from(args.next().ok_or_else(|| BenchError::new(USAGE))?);
+    match action {
+        Some("load") => load_command(&path, args),
+        Some("run") => run_command(&path, args),
+        _ => Err(BenchError::new(USAGE)),
+    }
+}
+
+fn load_command(path: &std::path::Path, mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut warehouses = 1;
     let mut seed = DEFAULT_SEED;
     let mut smoke = false;
@@ -150,7 +208,7 @@ fn command() -> Result<()> {
         return Err(BenchError::new("--warehouses must be positive"));
     }
     let started = Instant::now();
-    let db = Database::create(&path)
+    let db = Database::create(path)
         .map_err(|error| BenchError::new(format!("create {}: {error}", path.display())))?;
     let mut session = Session::new(&db);
     load::load(&mut session, Scale::new(warehouses, smoke), &mut Rng(seed))?;
@@ -163,4 +221,30 @@ fn command() -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+fn run_command(path: &std::path::Path, mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    let mut options = run::Options {
+        threads: 1,
+        warmup: Duration::from_secs(5),
+        duration: Duration::from_secs(30),
+        seed: DEFAULT_SEED,
+    };
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--threads") => options.threads = number(&mut args, "--threads")?,
+            Some("--seconds") => {
+                options.duration = Duration::from_secs(number(&mut args, "--seconds")?)
+            }
+            Some("--warmup-seconds") => {
+                options.warmup = Duration::from_secs(number(&mut args, "--warmup-seconds")?)
+            }
+            Some("--seed") => options.seed = number(&mut args, "--seed")?,
+            _ => return Err(BenchError::new(format!("unexpected run option: {flag:?}\n{USAGE}"))),
+        }
+    }
+    if options.threads < 1 || options.duration.is_zero() {
+        return Err(BenchError::new("--threads and --seconds must be positive"));
+    }
+    run::run(path, &options)
 }

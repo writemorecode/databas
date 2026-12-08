@@ -1,19 +1,77 @@
-use databas::query::QueryOutput;
-use databas::relational::{Decimal, Value};
-use databas::session::{Session, SessionOutput};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{BenchError, Result};
+use databas::error::DatabaseError;
+use databas::query::{ExecutorError, QueryOutput};
+use databas::relational::error::RelationalError;
+use databas::relational::{Decimal, LockError, Timestamp, Value};
+use databas::session::{Session, SessionError, SessionOutput};
+
+use super::{BenchError, ErrorKind, Outcome, Result};
+
+fn error_at(error: &DatabaseError<'_>, sql: &str) -> BenchError {
+    let kind = match error {
+        DatabaseError::Storage(RelationalError::Lock(LockError::Deadlock { .. }))
+        | DatabaseError::Executor(ExecutorError::Storage(RelationalError::Lock(
+            LockError::Deadlock { .. },
+        ))) => ErrorKind::Deadlock,
+        DatabaseError::Session(SessionError::NoActiveTransaction) => ErrorKind::Inactive,
+        _ => ErrorKind::Other,
+    };
+    BenchError { kind, message: format!("{error}\nSQL: {sql}") }
+}
+
+fn issue(session: &mut Session<'_>, sql: &str, params: &[Value]) -> Result<SessionOutput> {
+    session.execute_sql_with_params(sql, params).map_err(|error| error_at(&error, sql))
+}
 
 pub fn execute(session: &mut Session<'_>, sql: &str, params: &[Value]) -> Result<()> {
-    let output = session
-        .execute_sql_with_params(sql, params)
-        .map_err(|error| BenchError::new(format!("{error}\nSQL: {sql}")))?;
-    if let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) = output {
+    if let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) = issue(session, sql, params)? {
         for row in rows {
-            row.map_err(|error| BenchError::new(format!("{error}\nSQL: {sql}")))?;
+            row.map_err(|error| error_at(&DatabaseError::Executor(error), sql))?;
         }
     }
     Ok(())
+}
+
+pub fn rows(session: &mut Session<'_>, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
+    let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) = issue(session, sql, params)?
+    else {
+        return Err(BenchError::new(format!("expected rows from {sql}")));
+    };
+    rows.into_iter()
+        .map(|row| row.map_err(|error| error_at(&DatabaseError::Executor(error), sql)))
+        .collect()
+}
+
+pub fn transaction(
+    session: &mut Session<'_>,
+    work: impl FnOnce(&mut Session<'_>) -> Result<Outcome>,
+) -> Result<Outcome> {
+    execute(session, "BEGIN;", &[])?;
+    let result = work(session).and_then(|outcome| {
+        let command =
+            if matches!(outcome, Outcome::ExpectedRollback) { "ROLLBACK;" } else { "COMMIT;" };
+        execute(session, command, &[])?;
+        Ok(outcome)
+    });
+    if result.is_err()
+        && let Err(cleanup) = execute(session, "ROLLBACK;", &[])
+        && cleanup.kind != ErrorKind::Inactive
+    {
+        return Err(BenchError::new(format!("failed to clean up aborted transaction: {cleanup}")));
+    }
+    result
+}
+
+pub fn now() -> Result<Value> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| BenchError::new(error.to_string()))?;
+    let seconds =
+        i64::try_from(elapsed.as_secs()).map_err(|error| BenchError::new(error.to_string()))?;
+    Timestamp::from_unix_seconds(seconds)
+        .map(Value::Timestamp)
+        .map_err(|error| BenchError::new(error.to_string()))
 }
 
 pub fn money(cents: i64) -> Result<Value> {
