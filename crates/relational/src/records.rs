@@ -1,12 +1,17 @@
 //! Table rows and the secondary-index entries maintained with them.
 
+use std::borrow::Cow;
+
 use crate::catalog::{Catalog, IndexMeta, TableMeta};
 use crate::cursor::{append_table_key, decode_table_key, encode_table_key};
 use crate::storage::{Direction, KeyBounds, Record};
-use crate::tuple::{ValueRef, decode_refs, decode_row, encode_index, encode_row};
+use crate::tuple::{
+    ValueRef, char_comparison_text, decode_refs, decode_row, encode_index, encode_row,
+};
 use crate::{
-    ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, DataType, IndexSchema,
-    InvalidArgumentError, RelationalError, RelationalResult, Row, TableKey, TableSchema, Value,
+    ColumnSchema, ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, DataType,
+    IndexSchema, InvalidArgumentError, RelationalError, RelationalResult, Row, TableKey,
+    TableSchema, Value,
 };
 
 pub fn decode_record(table: &TableSchema, key: TableKey, record: &Record) -> RelationalResult<Row> {
@@ -140,7 +145,11 @@ fn entry_key<'a>(
     Ok(append_table_key(encoded, key))
 }
 
-pub fn validate_row(table: &TableSchema, values: &[Value]) -> RelationalResult<TableKey> {
+/// Validate and coerce assignments before writing the row and its index keys.
+pub fn prepare_row<'a>(
+    table: &TableSchema,
+    values: &'a [Value],
+) -> RelationalResult<(TableKey, Cow<'a, [Value]>)> {
     let bad_count = || {
         RelationalError::InvalidArgument(InvalidArgumentError::TableRowValueCount {
             table: table.name.clone(),
@@ -151,35 +160,77 @@ pub fn validate_row(table: &TableSchema, values: &[Value]) -> RelationalResult<T
     if values.len() != table.row.columns.len() {
         return Err(bad_count());
     }
-    for (column, value) in table.row.columns.iter().zip(values) {
-        let (data_type, name) = match value {
-            Value::Null if column.nullable && !column.primary_key => continue,
-            Value::Null => {
-                return Err(RelationalError::Constraint(ConstraintError::NullValue {
-                    column: column.name.clone(),
-                }));
-            }
-            Value::String(_) => (DataType::Text, "text"),
-            Value::Boolean(_) => (DataType::Boolean, "boolean"),
-            Value::Integer(_) => (DataType::Integer, "integer"),
-            Value::Float(_) => (DataType::Float, "float"),
-            Value::UnsignedInteger(_) => (DataType::UnsignedInteger, "unsigned integer"),
-        };
-        if data_type != column.data_type {
-            return Err(RelationalError::Constraint(ConstraintError::ColumnTypeMismatch {
-                column: column.name.clone(),
-                expected: column.data_type,
-                actual: name,
-            }));
+    let mut prepared = Cow::Borrowed(values);
+    for (i, (column, value)) in table.row.columns.iter().zip(values).enumerate() {
+        if let Some(replacement) = assignment(column, value).map_err(RelationalError::Constraint)? {
+            prepared.to_mut()[i] = replacement;
         }
     }
-    match values.first() {
-        Some(Value::Integer(key)) => Ok(*key),
+    match prepared.first() {
+        Some(Value::Integer(key)) => Ok((*key, prepared)),
         Some(_) => Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey {
             table: table.name.clone(),
             reason: "primary key must use INT type".into(),
         })),
         None => Err(bad_count()),
+    }
+}
+
+fn assignment(column: &ColumnSchema, value: &Value) -> Result<Option<Value>, ConstraintError> {
+    let name = || column.name.clone();
+    match (column.data_type, value) {
+        (_, Value::Null) if column.nullable && !column.primary_key => Ok(None),
+        (_, Value::Null) => Err(ConstraintError::NullValue { column: name() }),
+        (DataType::Text, Value::String(_))
+        | (DataType::Boolean, Value::Boolean(_))
+        | (DataType::Integer, Value::Integer(_))
+        | (DataType::Float, Value::Float(_))
+        | (DataType::UnsignedInteger, Value::UnsignedInteger(_))
+        | (DataType::Timestamp, Value::Timestamp(_)) => Ok(None),
+        (DataType::Decimal { precision, scale }, Value::Integer(_) | Value::Decimal(_)) => {
+            let decimal = match value {
+                Value::Integer(value) => (*value).into(),
+                Value::Decimal(value) => *value,
+                _ => return Err(type_mismatch(column, value)),
+            };
+            let result = decimal
+                .quantize(precision, scale)
+                .map_err(|source| ConstraintError::DecimalAssignment { column: name(), source })?;
+            Ok((!matches!(value, Value::Decimal(old) if old.scale() == scale))
+                .then_some(Value::Decimal(result)))
+        }
+        (DataType::Timestamp, Value::String(text)) => text
+            .parse()
+            .map(|timestamp| Some(Value::Timestamp(timestamp)))
+            .map_err(|source| ConstraintError::TimestampAssignment { column: name(), source }),
+        (DataType::Char(width), Value::String(text) | Value::Char(text)) => {
+            let text = if matches!(value, Value::Char(_)) {
+                if text.chars().count() == usize::from(width) {
+                    return Ok(None);
+                }
+                char_comparison_text(text)
+            } else {
+                text
+            };
+            let length = text.chars().count();
+            let padding = usize::from(width)
+                .checked_sub(length)
+                .ok_or_else(|| ConstraintError::CharLength { column: name(), width, length })?;
+            let mut padded = String::with_capacity(text.len() + padding);
+            padded.push_str(text);
+            padded.extend(std::iter::repeat_n(' ', padding));
+            Ok(Some(Value::Char(padded)))
+        }
+        (DataType::Text, Value::Char(text)) => Ok(Some(Value::String(text.clone()))),
+        _ => Err(type_mismatch(column, value)),
+    }
+}
+
+fn type_mismatch(column: &ColumnSchema, value: &Value) -> ConstraintError {
+    ConstraintError::ColumnTypeMismatch {
+        column: column.name.clone(),
+        expected: column.data_type,
+        actual: value.type_name(),
     }
 }
 

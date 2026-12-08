@@ -3,7 +3,12 @@
 use std::fmt;
 
 use crate::tuple::{ValueRef, encode_refs};
-use crate::{CatalogId, DataType, PageId};
+use crate::{CatalogId, DataType, Decimal, PageId};
+
+// Keep the existing type tags and sys_columns shape. Parameterized types
+// have their own non-overlapping 16-bit families.
+const DECIMAL_FAMILY: i32 = 0x1_0000;
+const CHAR_FAMILY: i32 = 0x2_0000;
 
 /// Root page id of the `sys_tables` catalog table.
 pub const SYS_TABLES_ROOT_PAGE_ID: PageId = 1;
@@ -60,6 +65,11 @@ impl DataType {
             Self::Text => 3,
             Self::Boolean => 4,
             Self::UnsignedInteger => 5,
+            Self::Timestamp => 6,
+            Self::Decimal { precision, scale } => {
+                DECIMAL_FAMILY | (i32::from(precision) << 8) | i32::from(scale)
+            }
+            Self::Char(width) => CHAR_FAMILY | i32::from(width),
         }
     }
 
@@ -71,7 +81,19 @@ impl DataType {
             3 => Ok(Self::Text),
             4 => Ok(Self::Boolean),
             5 => Ok(Self::UnsignedInteger),
-            _ => Err(CatalogError::InvalidDataType { actual: tag }),
+            6 => Ok(Self::Timestamp),
+            _ => {
+                let [_, _, hi, lo] = tag.to_be_bytes();
+                match tag & !0xffff {
+                    DECIMAL_FAMILY if Decimal::valid_type(hi, lo) => {
+                        Ok(Self::Decimal { precision: hi, scale: lo })
+                    }
+                    CHAR_FAMILY if hi != 0 || lo != 0 => {
+                        Ok(Self::Char(u16::from_be_bytes([hi, lo])))
+                    }
+                    _ => Err(CatalogError::InvalidDataType { actual: tag }),
+                }
+            }
         }
     }
 }

@@ -6,8 +6,11 @@ use crate::parser::Op;
 #[derive(Debug, PartialEq)]
 pub enum Literal<'a> {
     String(&'a str),
-    Number(NumberKind),
+    Number(NumberKind<'a>),
+    Float(&'a str),
+    Timestamp(&'a str),
     Boolean(bool),
+    Null,
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -50,12 +53,6 @@ impl From<i32> for Expression<'_> {
     }
 }
 
-impl From<f32> for Expression<'_> {
-    fn from(value: f32) -> Self {
-        Expression::Literal(Literal::Number(NumberKind::Float(value)))
-    }
-}
-
 impl From<bool> for Expression<'_> {
     fn from(value: bool) -> Self {
         Expression::Literal(Literal::Boolean(value))
@@ -92,15 +89,27 @@ impl Expression<'_> {
         parent_op: Option<Op>,
         side: ChildSide,
     ) -> std::fmt::Result {
-        let needs_parens = match (self, parent_op) {
-            (Expression::BinaryOp((_, child_op, _)), Some(parent_op)) => {
-                let child_bp = child_op.infix_binding_power().map(|(l_bp, _)| l_bp).unwrap_or(0);
-                let parent_bp = parent_op.infix_binding_power().map(|(l_bp, _)| l_bp).unwrap_or(0);
-
-                child_bp < parent_bp || matches!(side, ChildSide::Right) && child_bp == parent_bp
+        let binding_power = |op: Op| {
+            if op.is_null_test() {
+                Op::NULL_TEST_BINDING_POWER
+            } else {
+                op.infix_binding_power().map(|(left, _)| left).unwrap_or(5)
+            }
+        };
+        let needs_parens = parent_op.is_some_and(|parent| match self {
+            Expression::BinaryOp((_, op, _)) => {
+                let child = binding_power(*op);
+                let parent = binding_power(parent);
+                child < parent || (matches!(side, ChildSide::Right) && child == parent)
+            }
+            Expression::UnaryOp((Op::Not, _)) => {
+                matches!(side, ChildSide::Left) && binding_power(parent) > 5
+            }
+            Expression::UnaryOp((op, _)) if op.is_null_test() => {
+                binding_power(parent) > Op::NULL_TEST_BINDING_POWER
             }
             _ => false,
-        };
+        });
 
         if needs_parens {
             write!(f, "(")?;
@@ -113,9 +122,15 @@ impl Expression<'_> {
                 Some(table) => write!(f, "{}.{}", table, reference.column),
                 None => write!(f, "{}", reference.column),
             },
+            Expression::UnaryOp((op, expr)) if op.is_null_test() => {
+                expr.fmt_with_parent_op(f, Some(*op), ChildSide::Left)?;
+                write!(f, " {op}")
+            }
             Expression::UnaryOp((op, expr)) => {
                 write!(f, "{}", op)?;
-                if matches!(**expr, Expression::BinaryOp(_)) {
+                if matches!(**expr, Expression::BinaryOp(_))
+                    || (*op == Op::Sub && matches!(**expr, Expression::UnaryOp(_)))
+                {
                     write!(f, "({})", expr)
                 } else {
                     write!(f, "{}", expr)
@@ -160,12 +175,18 @@ impl Display for AggregateFunction<'_> {
 impl Display for Literal<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Literal::String(s) => {
+            Literal::String(s) | Literal::Float(s) | Literal::Timestamp(s) => {
+                match self {
+                    Literal::Float(_) => write!(f, "FLOAT ")?,
+                    Literal::Timestamp(_) => write!(f, "TIMESTAMP ")?,
+                    _ => {}
+                }
                 let quote = if s.contains('"') && !s.contains('\'') { '\'' } else { '"' };
                 write!(f, "{quote}{s}{quote}")
             }
             Literal::Number(n) => write!(f, "{}", n),
             Literal::Boolean(b) => write!(f, "{}", b),
+            Literal::Null => write!(f, "NULL"),
         }
     }
 }

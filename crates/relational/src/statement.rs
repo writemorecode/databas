@@ -8,9 +8,7 @@ use std::rc::Rc;
 
 use crate::catalog::{Catalog, IndexMeta, TableMeta, is_system_table};
 use crate::cursor::{decode_table_key, encode_table_key, index_target, storage_direction};
-use crate::records::{
-    RowChange, backfill, change_row, decode_record, invalid_record, validate_row,
-};
+use crate::records::{RowChange, backfill, change_row, decode_record, invalid_record, prepare_row};
 use crate::storage::{KeyBounds, Transaction};
 use crate::{
     IndexSchema, IndexValueRange, InvalidArgumentError, LockError, LockMode, RelationalError,
@@ -116,7 +114,9 @@ impl<'db> Statement<'db> {
     }
 
     /// Streams rows in secondary-index order, with primary key as the tiebreaker.
-    /// Bounded scans require a single-column index.
+    /// Bounded scans require a single-column index and bounds of the indexed
+    /// value family (`Value::Char` for CHAR, `Value::Decimal` for DECIMAL).
+    /// Decimal bounds are compared at their exact value, not rounded to fit the column.
     pub fn index_scan<'stmt>(
         &'stmt self,
         table: &TableSchema,
@@ -154,13 +154,13 @@ impl<'db> Statement<'db> {
     /// Inserts a row. The first value is its explicit integer primary key.
     pub fn insert(&self, table: &TableSchema, values: &[Value]) -> RelationalResult<()> {
         let table = self.authorize(table, LockMode::Exclusive)?;
-        let key = validate_row(&table.table.schema, values)?;
+        let (key, values) = prepare_row(&table.table.schema, values)?;
         change_row(
             self.catalog,
             &table.table,
             self.indexes(&table)?,
             key,
-            RowChange::Insert(values),
+            RowChange::Insert(&values),
         )
     }
 
@@ -173,7 +173,8 @@ impl<'db> Statement<'db> {
     ) -> RelationalResult<()> {
         let table = self.authorize(table, LockMode::Exclusive)?;
         let schema = &table.table.schema;
-        if validate_row(schema, values)? != key {
+        let (prepared_key, values) = prepare_row(schema, values)?;
+        if prepared_key != key {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::PrimaryKeyUpdate {
                 table: schema.name.clone(),
                 column: schema.row.columns[0].name.clone(),
@@ -184,7 +185,7 @@ impl<'db> Statement<'db> {
             &table.table,
             self.indexes(&table)?,
             key,
-            RowChange::Update(values),
+            RowChange::Update(&values),
         )
     }
 

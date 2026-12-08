@@ -5,6 +5,7 @@
 use std::io;
 
 use crate::error::TupleAllocationError;
+use crate::{Decimal, Timestamp};
 
 const STRING: u8 = 1;
 const BOOLEAN: u8 = 2;
@@ -12,6 +13,9 @@ const INTEGER: u8 = 3;
 const FLOAT: u8 = 4;
 const NULL: u8 = 5;
 const UNSIGNED_INTEGER: u8 = 6;
+const DECIMAL: u8 = 7;
+const TIMESTAMP: u8 = 8;
+const CHAR: u8 = 9;
 
 #[derive(Clone, Copy)]
 enum Encoding {
@@ -27,6 +31,27 @@ pub enum Value {
     Integer(i32),
     Float(f32),
     UnsignedInteger(u64),
+    Decimal(Decimal),
+    Timestamp(Timestamp),
+    /// Fixed-width text, including its trailing pad spaces.
+    Char(String),
+}
+
+impl Value {
+    /// Type family name for diagnostics, independent of a column declaration.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Null => "NULL",
+            Self::String(_) => "text",
+            Self::Boolean(_) => "boolean",
+            Self::Integer(_) => "integer",
+            Self::Float(_) => "float",
+            Self::UnsignedInteger(_) => "unsigned integer",
+            Self::Decimal(_) => "decimal",
+            Self::Timestamp(_) => "timestamp",
+            Self::Char(_) => "char",
+        }
+    }
 }
 
 impl std::fmt::Display for Value {
@@ -38,6 +63,9 @@ impl std::fmt::Display for Value {
             Self::Integer(v) => write!(f, "{v}"),
             Self::Float(v) => write!(f, "{v}"),
             Self::UnsignedInteger(v) => write!(f, "{v}"),
+            Self::Decimal(v) => write!(f, "{v}"),
+            Self::Timestamp(v) => write!(f, "{v}"),
+            Self::Char(v) => write!(f, "{v}"),
         }
     }
 }
@@ -50,6 +78,9 @@ pub enum ValueRef<'a> {
     Integer(i32),
     Float(f32),
     UnsignedInteger(u64),
+    Decimal(Decimal),
+    Timestamp(Timestamp),
+    Char(&'a str),
 }
 
 impl<'a> From<&'a Value> for ValueRef<'a> {
@@ -61,6 +92,9 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
             Value::Integer(v) => Self::Integer(*v),
             Value::Float(v) => Self::Float(*v),
             Value::UnsignedInteger(v) => Self::UnsignedInteger(*v),
+            Value::Decimal(v) => Self::Decimal(*v),
+            Value::Timestamp(v) => Self::Timestamp(*v),
+            Value::Char(v) => Self::Char(v),
         }
     }
 }
@@ -74,6 +108,9 @@ impl From<ValueRef<'_>> for Value {
             ValueRef::Integer(v) => Self::Integer(v),
             ValueRef::Float(v) => Self::Float(v),
             ValueRef::UnsignedInteger(v) => Self::UnsignedInteger(v),
+            ValueRef::Decimal(v) => Self::Decimal(v),
+            ValueRef::Timestamp(v) => Self::Timestamp(v),
+            ValueRef::Char(v) => Self::Char(v.to_owned()),
         }
     }
 }
@@ -153,8 +190,8 @@ fn invalid(message: &'static str) -> io::Error {
 fn decode(tag: u8, payload: &[u8]) -> io::Result<ValueRef<'_>> {
     match (tag, payload) {
         (NULL, []) => Ok(ValueRef::Null),
-        (STRING, bytes) => std::str::from_utf8(bytes)
-            .map(ValueRef::String)
+        (STRING | CHAR, bytes) => std::str::from_utf8(bytes)
+            .map(if tag == CHAR { ValueRef::Char } else { ValueRef::String })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         (BOOLEAN, [0]) => Ok(ValueRef::Boolean(false)),
         (BOOLEAN, [1]) => Ok(ValueRef::Boolean(true)),
@@ -173,7 +210,19 @@ fn decode(tag: u8, payload: &[u8]) -> io::Result<ValueRef<'_>> {
         (UNSIGNED_INTEGER, [a, b, c, d, e, f, g, h]) => {
             Ok(ValueRef::UnsignedInteger(u64::from_be_bytes([*a, *b, *c, *d, *e, *f, *g, *h])))
         }
-        (NULL | BOOLEAN | INTEGER | FLOAT | UNSIGNED_INTEGER, _) => {
+        (DECIMAL, [scale, coefficient @ ..]) if coefficient.len() == 8 => {
+            let coefficient = i64::from_be_bytes(coefficient.try_into().map_err(|_len| eof())?);
+            Decimal::new(coefficient, *scale)
+                .map(ValueRef::Decimal)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+        (TIMESTAMP, bytes) if bytes.len() == 8 => {
+            let ordered = u64::from_be_bytes(bytes.try_into().map_err(|_len| eof())?);
+            Timestamp::from_unix_seconds((ordered ^ (1 << 63)).cast_signed())
+                .map(ValueRef::Timestamp)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+        (NULL | BOOLEAN | INTEGER | FLOAT | UNSIGNED_INTEGER | DECIMAL | TIMESTAMP, _) => {
             Err(invalid("invalid tuple value length or payload"))
         }
         _ => Err(invalid("unknown tuple value tag")),
@@ -201,19 +250,23 @@ fn encode_fields<'a>(
     for value in values {
         let (tag, payload): (u8, &[u8]);
         // Fixed-size payloads live in this iteration until they are written.
-        let mut fixed = [0; 8];
+        let mut fixed = [0; 16];
         match value? {
             ValueRef::Null => {
                 tag = NULL;
                 payload = &[];
             }
             ValueRef::String(v) if matches!(encoding, Encoding::IndexKey) => {
-                // Valid UTF-8 bytes are at most 0xf4. Shifting them preserves
-                // order and leaves zero as a terminator that sorts before any byte.
-                bytes.push(STRING);
-                bytes.extend(v.bytes().map(|byte| byte + 1));
-                bytes.push(0);
+                encode_text_key(&mut bytes, STRING, v);
                 continue;
+            }
+            ValueRef::Char(v) if matches!(encoding, Encoding::IndexKey) => {
+                encode_text_key(&mut bytes, CHAR, char_comparison_text(v));
+                continue;
+            }
+            ValueRef::Char(v) => {
+                tag = CHAR;
+                payload = v.as_bytes();
             }
             ValueRef::String(v) => {
                 tag = STRING;
@@ -241,8 +294,25 @@ fn encode_fields<'a>(
             }
             ValueRef::UnsignedInteger(v) => {
                 tag = UNSIGNED_INTEGER;
-                fixed = v.to_be_bytes();
-                payload = &fixed;
+                fixed[..8].copy_from_slice(&v.to_be_bytes());
+                payload = &fixed[..8];
+            }
+            ValueRef::Decimal(v) => {
+                tag = DECIMAL;
+                if matches!(encoding, Encoding::IndexKey) {
+                    fixed = (v.key_coefficient().cast_unsigned() ^ (1 << 127)).to_be_bytes();
+                    payload = &fixed;
+                } else {
+                    fixed[0] = v.scale();
+                    fixed[1..9].copy_from_slice(&v.coefficient().to_be_bytes());
+                    payload = &fixed[..9];
+                }
+            }
+            ValueRef::Timestamp(v) => {
+                tag = TIMESTAMP;
+                fixed[..8]
+                    .copy_from_slice(&(v.unix_seconds().cast_unsigned() ^ (1 << 63)).to_be_bytes());
+                payload = &fixed[..8];
             }
         }
         let len = u32::try_from(payload.len()).map_err(|_length_out_of_range| {
@@ -253,4 +323,17 @@ fn encode_fields<'a>(
         bytes.extend_from_slice(payload);
     }
     Ok(bytes)
+}
+
+/// The comparison form of CHAR text (also applied to its TEXT operand, if any).
+pub fn char_comparison_text(text: &str) -> &str {
+    text.trim_end_matches(' ')
+}
+
+fn encode_text_key(bytes: &mut Vec<u8>, tag: u8, text: &str) {
+    // Valid UTF-8 bytes are at most 0xf4. Shifting them preserves order and
+    // leaves zero as a terminator that sorts before any byte.
+    bytes.push(tag);
+    bytes.extend(text.bytes().map(|byte| byte + 1));
+    bytes.push(0);
 }

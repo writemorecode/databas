@@ -9,6 +9,12 @@ pub enum DataType {
     Integer,
     /// Floating-point value.
     Float,
+    /// Exact base-ten value with declared precision and fractional scale.
+    Decimal { precision: u8, scale: u8 },
+    /// Gregorian date and time at whole-second precision, without a time zone.
+    Timestamp,
+    /// UTF-8 text padded with spaces to the given number of Unicode scalar values.
+    Char(u16),
     /// UTF-8 text value.
     Text,
     /// Boolean value.

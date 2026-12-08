@@ -1,7 +1,9 @@
 //! Scan selection. Bounds may only skip rows when earlier conjuncts cannot fail.
 
+use std::borrow::Cow;
+
 use crate::PlannerError;
-use crate::expression::{Column, Expr};
+use crate::expression::{Column, Expr, index_key};
 use crate::plan::{Access, KeyComparison, SortTerm, TableFilter};
 use crate::relational::{
     DataType, Database, IndexSchema, IndexValueRange, TableKeyBound, TableKeyRange, TableSchema,
@@ -155,8 +157,9 @@ fn primary_prefix(expr: Expr) -> (TableKeyRange, Option<Expr>) {
             (TableKeyRange { lower, upper }, residual)
         }
         expr => {
-            if let Some(Comparison { column, value: Value::Integer(key), kind }) = comparison(&expr)
+            if let Some(Comparison { column, value, kind }) = comparison(&expr)
                 && column.slot == 0
+                && let Value::Integer(key) = value.as_ref()
             {
                 return (kind.table_range(*key), None);
             }
@@ -180,7 +183,7 @@ fn index_range(prefix: &[Comparison<'_>], column: &Column) -> Option<IndexValueR
     let mut range = None;
     for comparison in prefix.iter().filter(|part| part.column.slot == column.slot) {
         let range = range.get_or_insert_with(IndexValueRange::default);
-        let value = comparison.value;
+        let value = comparison.value.as_ref();
         match comparison.kind {
             KeyComparison::Equal => {
                 range.intersect_lower(value.clone(), true).ok()?;
@@ -199,7 +202,7 @@ fn index_range(prefix: &[Comparison<'_>], column: &Column) -> Option<IndexValueR
 
 struct Comparison<'a> {
     column: &'a Column,
-    value: &'a Value,
+    value: Cow<'a, Value>,
     kind: KeyComparison,
 }
 
@@ -221,9 +224,7 @@ fn comparison(expr: &Expr) -> Option<Comparison<'_>> {
         (Expr::Literal(value), Expr::Column(column)) => (column, value, true),
         _ => return None,
     };
-    if crate::expression::value_type(value) != Some(column.data_type) {
-        return None;
-    }
     let kind = key_comparison(*op, reversed)?;
+    let value = index_key(column.data_type, Cow::Borrowed(value))?;
     Some(Comparison { column, value, kind })
 }

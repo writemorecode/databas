@@ -170,7 +170,19 @@ fn create_table_query() -> BoxedStrategy<String> {
         identifier(),
         identifier(),
         prop::collection::vec(
-            (identifier(), prop::sample::select(&["INT", "FLOAT", "TEXT"]), any::<bool>()),
+            (
+                identifier(),
+                prop::sample::select(&[
+                    "INT",
+                    "FLOAT",
+                    "TEXT",
+                    "DECIMAL(12, 2)",
+                    "DECIMAL(4,4)",
+                    "TIMESTAMP",
+                    "CHAR(5)",
+                ]),
+                any::<bool>(),
+            ),
             0..=4,
         ),
     )
@@ -390,14 +402,27 @@ fn parenthesized_expression_display_loses_grouping() {
 }
 
 #[test]
-fn float_literals_with_zero_fraction_keep_fractional_display() {
-    let sql = "SELECT 0.0;";
+fn decimal_literals_with_zero_fraction_keep_fractional_display() {
+    let sql =
+        "SELECT 0.0000, .20, 1., 9999999999.99, FLOAT \"0.0\", TIMESTAMP \"2000-02-29 12:34:56\";";
     let parsed = parse_statement(sql);
     let displayed = parsed.to_string();
     let reparsed = parse_statement(&displayed);
 
-    assert_eq!(displayed, "SELECT 0.0;");
+    assert_eq!(displayed, sql);
     assert_eq!(parsed, reparsed, "displayed SQL: {displayed}");
+}
+
+#[test]
+fn null_tests_round_trip_with_other_operators() {
+    for sql in [
+        "SELECT NULL, NOT x IS NOT NULL, x + 1 IS NULL, (x = y) IS NULL;",
+        "SELECT (x IS NULL) + 1, (NOT x) IS NULL, NOT x OR y AND z;",
+        "INSERT INTO t (x) VALUES (NULL);",
+        "UPDATE t SET x = NULL WHERE x IS NOT NULL;",
+    ] {
+        assert_round_trips(sql);
+    }
 }
 
 #[test]

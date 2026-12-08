@@ -705,10 +705,38 @@ mod tests {
             ClientError::Server(server_error) if server_error.code() == ErrorCode::SyntaxError
         ));
 
+        client.execute("CREATE TABLE sales (id INT PRIMARY KEY, amount DECIMAL(12,2), code CHAR(3), sold_at TIMESTAMP, note TEXT NULLABLE);").unwrap();
+        client.execute("INSERT INTO sales (id, amount, code, sold_at, note) VALUES (1, 9999999999.99, 'é', TIMESTAMP '1900-01-01 01:02:03', NULL);").unwrap();
+        let sales_sql = "SELECT amount, code, sold_at, note FROM sales WHERE note IS NULL;";
+        let sale = vec![
+            Value::Decimal("9999999999.99".parse().unwrap()),
+            Value::Char("é  ".to_owned()),
+            Value::Timestamp("1900-01-01 01:02:03".parse().unwrap()),
+            Value::Null,
+        ];
+        assert_eq!(
+            client.execute(sales_sql).unwrap(),
+            QueryResult::Rows {
+                columns: vec![
+                    "amount".to_owned(),
+                    "code".to_owned(),
+                    "sold_at".to_owned(),
+                    "note".to_owned()
+                ],
+                rows: vec![sale.clone()],
+            }
+        );
+
         drop(client);
         server_thread.join().unwrap();
 
         let reopened = Database::open(&path).unwrap();
+        let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) =
+            Session::new(&reopened).execute_sql(sales_sql).unwrap()
+        else {
+            panic!("expected rows from SELECT");
+        };
+        assert_eq!(rows.into_iter().collect::<Result<Vec<_>, _>>().unwrap(), vec![sale]);
         let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) =
             Session::new(&reopened).execute_sql("SELECT name FROM items WHERE id == 2;").unwrap()
         else {

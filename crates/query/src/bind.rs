@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::PlannerError;
 use crate::access::{ScanChoice, join_access, select_access, table_filter};
-use crate::expression::{Column, Expr};
+use crate::expression::{Column, Expr, value_type};
 use crate::plan::{
     Access, Assignment, Join, JoinAccess, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
 };
@@ -48,6 +48,11 @@ pub fn compile(
                         data_type: match column.column_type {
                             ColumnType::Int => DataType::Integer,
                             ColumnType::Float => DataType::Float,
+                            ColumnType::Decimal { precision, scale } => {
+                                DataType::Decimal { precision, scale }
+                            }
+                            ColumnType::Timestamp => DataType::Timestamp,
+                            ColumnType::Char(width) => DataType::Char(width),
                             ColumnType::Text => DataType::Text,
                         },
                         nullable: column.constraints.contains(&ColumnConstraint::Nullable),
@@ -93,7 +98,13 @@ pub fn compile(
                             values: row.0.len(),
                         });
                     }
-                    row.0.iter().map(|expr| insert_value(expr, params)).collect()
+                    row.0
+                        .iter()
+                        .zip(&columns)
+                        .map(|(expr, &slot)| {
+                            insert_value(expr, table.row.columns[slot].data_type, params)
+                        })
+                        .collect()
                 })
                 .collect::<Result<_, _>>()?;
             Ok(Plan::Insert { table, columns, rows })
@@ -117,9 +128,12 @@ pub fn compile(
                     if table.row.columns[slot].primary_key {
                         return Err(PlannerError::PrimaryKeyUpdate { column: name.to_owned() });
                     }
+                    let column = scope[0].column(slot, &table.row.columns[slot]);
+                    let hint = (column.data_type == DataType::Float).then_some(DataType::Float);
                     Ok(Assignment {
-                        column: scope[0].column(slot, &table.row.columns[slot]),
-                        expression: bind_expr(&assignment.expression, &scope, params)?.fold(),
+                        column,
+                        expression: bind_expr_as(&assignment.expression, &scope, hint, params)?
+                            .fold(),
                     })
                 })
                 .collect::<Result<_, _>>()?;
@@ -330,8 +344,17 @@ fn bind_expr(
     scope: &[Relation<'_>],
     params: &[Value],
 ) -> Result<Expr, PlannerError> {
+    bind_expr_as(expr, scope, None, params)
+}
+
+fn bind_expr_as(
+    expr: &Expression<'_>,
+    scope: &[Relation<'_>],
+    hint: Option<DataType>,
+    params: &[Value],
+) -> Result<Expr, PlannerError> {
     match expr {
-        Expression::Literal(literal) => Ok(Expr::Literal(literal_value(literal))),
+        Expression::Literal(literal) => literal_value(literal, hint).map(Expr::Literal),
         Expression::Parameter(index) => {
             let index = index.get();
             let value = params.get(index - 1).ok_or(PlannerError::UnboundParameter { index })?;
@@ -341,14 +364,74 @@ fn bind_expr(
             bind_reference(reference, scope).map(Expr::Column)
         }
         Expression::UnaryOp((op, expr)) => {
-            Ok(Expr::Unary { op: *op, expr: Box::new(bind_expr(expr, scope, params)?) })
+            let hint = hint.filter(|ty| *op == Op::Sub && *ty == DataType::Float);
+            Ok(Expr::Unary { op: *op, expr: Box::new(bind_expr_as(expr, scope, hint, params)?) })
         }
-        Expression::BinaryOp((left, op, right)) => Ok(Expr::Binary {
-            left: Box::new(bind_expr(left, scope, params)?),
-            op: *op,
-            right: Box::new(bind_expr(right, scope, params)?),
-        }),
+        Expression::BinaryOp((left, op, right)) => {
+            let arithmetic = is_arithmetic(*op);
+            let comparison = matches!(
+                op,
+                Op::EqualsEquals
+                    | Op::NotEquals
+                    | Op::LessThan
+                    | Op::LessThanOrEqual
+                    | Op::GreaterThan
+                    | Op::GreaterThanOrEqual
+            );
+            let operand_hint = |operand: &Expression<'_>, peer: &Expression<'_>| match operand {
+                Expression::Literal(Literal::String(_)) if comparison => {
+                    literal_hint(peer, scope, params).filter(|ty| *ty == DataType::Timestamp)
+                }
+                Expression::Literal(Literal::Number(NumberKind::Decimal(_)))
+                | Expression::UnaryOp((Op::Sub, _))
+                | Expression::BinaryOp((_, Op::Add | Op::Sub | Op::Mul | Op::Div, _))
+                    if arithmetic || comparison =>
+                {
+                    if arithmetic && hint == Some(DataType::Float) {
+                        hint
+                    } else {
+                        literal_hint(peer, scope, params).filter(|ty| *ty == DataType::Float)
+                    }
+                }
+                _ => None,
+            };
+            Ok(Expr::Binary {
+                left: Box::new(bind_expr_as(left, scope, operand_hint(left, right), params)?),
+                op: *op,
+                right: Box::new(bind_expr_as(right, scope, operand_hint(right, left), params)?),
+            })
+        }
         _ => Err(unsupported_expr(expr)),
+    }
+}
+
+fn is_arithmetic(op: Op) -> bool {
+    matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div)
+}
+
+// Bare numeric text defaults to exact DECIMAL. A FLOAT operand (or FLOAT
+// assignment target) can instead ask the binder to parse the literal as FLOAT.
+// Typed values themselves are never implicitly converted between these families.
+fn literal_hint(
+    expr: &Expression<'_>,
+    scope: &[Relation<'_>],
+    params: &[Value],
+) -> Option<DataType> {
+    match expr {
+        Expression::Parameter(index) => params.get(index.get() - 1).and_then(value_type),
+        Expression::ColumnReference(reference) => {
+            bind_reference(reference, scope).ok().map(|column| column.data_type)
+        }
+        Expression::Literal(Literal::Float(_)) => Some(DataType::Float),
+        Expression::Literal(Literal::Timestamp(_)) => Some(DataType::Timestamp),
+        Expression::UnaryOp((Op::Sub, inner)) => {
+            literal_hint(inner, scope, params).filter(|ty| *ty == DataType::Float)
+        }
+        Expression::BinaryOp((left, op, right)) if is_arithmetic(*op) => [left, right]
+            .into_iter()
+            .any(|expr| literal_hint(expr, scope, params) == Some(DataType::Float))
+            .then_some(DataType::Float),
+        _ => None,
     }
 }
 
@@ -436,26 +519,52 @@ fn lookup_table(database: &Database, name: &str) -> Result<TableSchema, PlannerE
     })
 }
 
-fn literal_value(literal: &Literal<'_>) -> Value {
+fn literal_value(literal: &Literal<'_>, hint: Option<DataType>) -> Result<Value, PlannerError> {
+    let float = |text: &str| {
+        text.parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Value::Float)
+            .ok_or_else(|| PlannerError::FloatLiteral { literal: text.to_owned() })
+    };
     match literal {
-        Literal::String(value) => Value::String((*value).to_owned()),
-        Literal::Number(NumberKind::Integer(value)) => Value::Integer(*value),
-        Literal::Number(NumberKind::Float(value)) => Value::Float(*value),
-        Literal::Boolean(value) => Value::Boolean(*value),
+        Literal::String(text) if hint == Some(DataType::Timestamp) => timestamp_literal(text),
+        Literal::String(value) => Ok(Value::String((*value).to_owned())),
+        Literal::Number(NumberKind::Integer(value)) => Ok(Value::Integer(*value)),
+        Literal::Number(NumberKind::Decimal(text)) if hint == Some(DataType::Float) => float(text),
+        Literal::Number(NumberKind::Decimal(text)) => text
+            .parse()
+            .map(Value::Decimal)
+            .map_err(|source| PlannerError::DecimalLiteral { literal: (*text).to_owned(), source }),
+        Literal::Float(text) => float(text),
+        Literal::Timestamp(text) => timestamp_literal(text),
+        Literal::Boolean(value) => Ok(Value::Boolean(*value)),
+        Literal::Null => Ok(Value::Null),
     }
 }
 
-fn insert_value(expr: &Expression<'_>, params: &[Value]) -> Result<Value, PlannerError> {
-    // INSERT accepts scalar inputs, including the parser's unary-minus form
-    // for signed numeric literals (and likewise for bound numeric parameters).
+fn timestamp_literal(text: &str) -> Result<Value, PlannerError> {
+    text.parse()
+        .map(Value::Timestamp)
+        .map_err(|source| PlannerError::TimestampLiteral { literal: text.to_owned(), source })
+}
+
+fn insert_value(
+    expr: &Expression<'_>,
+    target: DataType,
+    params: &[Value],
+) -> Result<Value, PlannerError> {
+    let hint = (target == DataType::Float).then_some(DataType::Float);
+    // INSERT accepts literals and parameters, including their signed numeric forms.
     let scalar = match expr {
         Expression::Literal(_) | Expression::Parameter(_) => true,
-        Expression::UnaryOp((Op::Sub, operand)) => {
-            matches!(**operand, Expression::Literal(Literal::Number(_)) | Expression::Parameter(_))
-        }
+        Expression::UnaryOp((Op::Sub, operand)) => matches!(
+            **operand,
+            Expression::Literal(Literal::Number(_) | Literal::Float(_)) | Expression::Parameter(_)
+        ),
         _ => false,
     };
-    if scalar && let Expr::Literal(value) = bind_expr(expr, &[], params)?.fold() {
+    if scalar && let Expr::Literal(value) = bind_expr_as(expr, &[], hint, params)?.fold() {
         return Ok(value);
     }
     Err(unsupported_expr(expr))
