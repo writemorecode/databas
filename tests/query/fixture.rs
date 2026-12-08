@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use databas::relational::Value;
+
+mod value;
+
 pub struct Case<'a> {
     pub name: &'a str,
     pub steps: Vec<Step<'a>>,
@@ -12,7 +16,7 @@ pub struct Step<'a> {
 }
 
 pub enum Action<'a> {
-    Sql { session: &'a str, sql: String, result: SqlResult<'a> },
+    Sql { session: &'a str, sql: String, params: Option<Vec<Value>>, result: SqlResult<'a> },
     Check { name: &'a str, expected: Expected },
     Stop,
 }
@@ -64,9 +68,26 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
                 return Err(invalid("expected an indented SQL block"));
             }
             skip_separators(&mut lines);
-            let (result_line, result_directive) = lines
-                .next()
-                .ok_or_else(|| invalid("expected 'expect RESULT' or 'save NAME' after SQL"))?;
+            let params = if lines.next_if(|(_, line)| *line == "params").is_some() {
+                let mut values = Vec::new();
+                while let Some((line, text)) = lines.next_if(|(_, text)| text.starts_with("  ")) {
+                    let text = text.trim();
+                    let value = value::parse(text).map_err(|error| {
+                        format!(
+                            "{}:{line}: invalid parameter value {text:?}: {error}",
+                            path.display()
+                        )
+                    })?;
+                    values.push(value);
+                }
+                skip_separators(&mut lines);
+                Some(values)
+            } else {
+                None
+            };
+            let (result_line, result_directive) = lines.next().ok_or_else(|| {
+                invalid("expected 'expect RESULT' or 'save NAME' after SQL or params")
+            })?;
             let invalid_result = |message| format!("{}:{result_line}: {message}", path.display());
             let result = if let Some(name) = result_directive.strip_prefix("save ") {
                 let name = parse_name(name).ok_or_else(|| invalid_result("invalid result name"))?;
@@ -79,7 +100,7 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
                     expectation(result_directive, &mut lines).map_err(invalid_result)?,
                 )
             };
-            Action::Sql { session, sql, result }
+            Action::Sql { session, sql, params, result }
         } else if let Some(name) = directive.strip_prefix("check ") {
             let name = parse_name(name).ok_or_else(|| invalid("invalid result name"))?;
             if !saved.remove(name) {
@@ -142,7 +163,7 @@ fn expectation<'a>(
     let body = block(lines);
     match kind {
         "rows" | "plan" | "parse error" | "planning error" | "execution error"
-        | "transaction error" | "session error" | "io error" => {
+        | "transaction error" | "session error" | "parameter error" | "io error" => {
             if body.trim().is_empty() {
                 return Err("expected an indented result block");
             }

@@ -2,7 +2,7 @@ pub mod expr;
 pub mod op;
 pub mod stmt;
 
-use std::fmt::Display;
+use std::{collections::HashSet, fmt::Display, num::NonZeroUsize};
 
 use expr::{AggregateFunction, AggregateFunctionKind, ColumnReference, Expression, Literal};
 use op::Op;
@@ -18,6 +18,8 @@ use crate::lexer::token_kind::{Aggregate, Keyword, NumberKind, TokenKind};
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
     source: &'a str,
+    parameter_count: usize,
+    parameters: HashSet<NonZeroUsize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +65,35 @@ impl<'a> Iterator for Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Self {
-        Self { lexer: Lexer::new(source), source }
+        Self { lexer: Lexer::new(source), source, parameter_count: 0, parameters: HashSet::new() }
+    }
+
+    /// Highest parameter position encountered so far (zero if there are none).
+    pub fn parameter_count(&self) -> usize {
+        self.parameter_count
+    }
+
+    /// First unreferenced position below the highest parameter, if any.
+    /// Call after parsing the full request to allow out-of-order references.
+    pub fn first_missing_parameter(&self) -> Option<usize> {
+        if self.parameters.len() == self.parameter_count {
+            return None;
+        }
+        // A gap must occur by the position after the number of unique references.
+        (1..=self.parameters.len() + 1)
+            .find(|&index| NonZeroUsize::new(index).is_some_and(|p| !self.parameters.contains(&p)))
+    }
+
+    fn parse_parameter(&mut self, token: Token<'a>) -> Result<Expression<'a>, SQLError<'a>> {
+        let index = match token.kind {
+            TokenKind::NumberedParameter(index) => Some(index),
+            // Anonymous placeholders follow the highest position seen so far.
+            _ => self.parameter_count.checked_add(1).and_then(NonZeroUsize::new),
+        }
+        .ok_or(SQLError::new(SQLErrorKind::InvalidParameterIndex, token.offset))?;
+        self.parameter_count = self.parameter_count.max(index.get());
+        self.parameters.insert(index);
+        Ok(Expression::Parameter(index))
     }
 
     fn parse_non_negative_integer(&mut self) -> Result<Option<u32>, SQLError<'a>> {
@@ -277,6 +307,9 @@ impl<'a> Parser<'a> {
         let mut lhs = match token.kind {
             TokenKind::String(lit) => Expression::Literal(Literal::String(lit)),
             TokenKind::Number(num) => Expression::Literal(Literal::Number(num)),
+            TokenKind::AnonymousParameter | TokenKind::NumberedParameter(_) => {
+                self.parse_parameter(token)?
+            }
             TokenKind::Keyword(Keyword::True) => Expression::Literal(Literal::Boolean(true)),
             TokenKind::Keyword(Keyword::False) => Expression::Literal(Literal::Boolean(false)),
             TokenKind::Identifier(id) => {

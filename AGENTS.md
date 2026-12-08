@@ -7,7 +7,7 @@
 - `crates/sql-parser/` owns the lexer, parser, AST, and parser property tests, with no engine dependencies.
 - `crates/query/` owns logical and physical planning, optimization, and query execution over the relational crate.
 - The root `src/` owns sessions, the TCP protocol, client, server, and error mapping. `src/core/` is a compatibility re-export facade, not an implementation layer. Binaries live in `src/bin/`.
-Outside the storage crate, unit tests are colocated with their modules; crate-level integration tests live in each crate's `tests/`, and SQL integration tests live in the root `tests/`.
+Outside the storage crate, unit tests are colocated with their modules and integration tests live in each crate's `tests/`.
 
 ## Build, Test, and Development Commands
 - `cargo test --workspace`: runs unit, integration, and doc tests. Slow fsync-heavy tests are ignored by default.
@@ -20,6 +20,8 @@ Outside the storage crate, unit tests are colocated with their modules; crate-le
 Use standard Rust formatting with the repository rustfmt settings. Keep modules small and domain-oriented. Use `snake_case` for functions, modules, and variables; `CamelCase` for types and traits; `SCREAMING_SNAKE_CASE` for constants. Prefer explicit error types and `Result` propagation over panics outside tests.
 
 ## Testing Guidelines
+Write query execution tests as `.test` fixtures in `tests/query/cases/` using the [query fixture DSL](README.md#query-execution-tests). Use separate Rust tests for lower-level behavior the DSL cannot exercise.
+
 For `crates/storage/`, use the deterministic storage simulator as the testing strategy. Do not add separate unit tests or other standalone storage tests for new behavior or assertions. The only permitted exception is a regression test for a real bug discovered by the simulator; record the failing seed and event count so the failure can be replayed. Prefer assertions in storage code paths and exercise them with the simulator, with debug assertions enabled:
 
 ```sh

@@ -10,7 +10,9 @@ use thiserror::Error;
 
 use crate::error::DatabaseError;
 use crate::query::{self, QueryOutput};
-use crate::relational::{ActiveTransaction, Database, RelationalError, StatementTransactionMode};
+use crate::relational::{
+    ActiveTransaction, Database, RelationalError, StatementTransactionMode, Value,
+};
 use crate::sql_parser::error::{SQLError, SQLErrorKind};
 use crate::sql_parser::parser::stmt::Statement;
 use crate::sql_parser::parser::{Command, Parser, SqlItem};
@@ -25,6 +27,15 @@ pub enum SessionError {
     /// `COMMIT` or `ROLLBACK` was executed without an explicit transaction.
     #[error("no active transaction")]
     NoActiveTransaction,
+}
+
+/// A mismatch between SQL placeholders and the request's parameter list.
+#[derive(Debug, Error)]
+pub enum ParameterError {
+    #[error("expected {expected} parameter values, got {actual}")]
+    CountMismatch { expected: usize, actual: usize },
+    #[error("parameter positions must be contiguous: ${index} is not referenced")]
+    MissingPosition { index: usize },
 }
 
 /// The result of the last SQL item in a request.
@@ -82,22 +93,44 @@ impl<'db> Session<'db> {
         &mut self,
         sql: &'sql str,
     ) -> Result<SessionOutput, DatabaseError<'sql>> {
-        // Parse the whole request before executing any item, so malformed trailing
-        // SQL cannot leave a partially executed transaction behind.
-        let items = Parser::new(sql).collect::<Result<Vec<_>, _>>()?;
+        self.execute_sql_with_params(sql, &[])
+    }
+
+    /// Executes SQL with typed values for positional placeholders in expressions.
+    ///
+    /// `$1` refers to `params[0]` and can be repeated or used out of order.
+    /// Each `?` takes the next position after the highest one seen so far.
+    /// Positions are shared by all statements in the request, without gaps.
+    /// The entire request is parsed and its parameter shape checked before any
+    /// item runs. Other errors retain the ordinary statement transaction policy.
+    pub fn execute_sql_with_params<'sql>(
+        &mut self,
+        sql: &'sql str,
+        params: &[Value],
+    ) -> Result<SessionOutput, DatabaseError<'sql>> {
+        let mut parser = Parser::new(sql);
+        let items = parser.by_ref().collect::<Result<Vec<_>, _>>()?;
         let mut items = items.into_iter();
         let Some(first) = items.next() else {
             return Err(SQLError::new(SQLErrorKind::UnexpectedEnd, sql.len()).into());
         };
 
-        let mut output = self.execute_item(first)?;
+        if let Some(index) = parser.first_missing_parameter() {
+            return Err(ParameterError::MissingPosition { index }.into());
+        }
+        let expected = parser.parameter_count();
+        if params.len() != expected {
+            return Err(ParameterError::CountMismatch { expected, actual: params.len() }.into());
+        }
+
+        let mut output = self.execute_item(first, params)?;
         for item in items {
             if let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) = output {
                 for row in rows {
                     row?;
                 }
             }
-            output = self.execute_item(item)?;
+            output = self.execute_item(item, params)?;
         }
         Ok(output)
     }
@@ -106,10 +139,11 @@ impl<'db> Session<'db> {
     fn execute_item<'sql>(
         &mut self,
         item: SqlItem<'sql>,
+        params: &[Value],
     ) -> Result<SessionOutput, DatabaseError<'sql>> {
         match item {
             SqlItem::Statement(statement) => {
-                self.execute_statement(&statement).map(SessionOutput::Statement)
+                self.execute_statement(&statement, params).map(SessionOutput::Statement)
             }
             SqlItem::Command(command) => self.execute_command(command),
         }
@@ -118,15 +152,16 @@ impl<'db> Session<'db> {
     fn execute_statement<'sql>(
         &mut self,
         statement: &Statement<'sql>,
+        params: &[Value],
     ) -> Result<QueryOutput, DatabaseError<'sql>> {
         let output = if let Some(transaction) = self.active_txn.as_mut() {
-            let result = query::execute_in(transaction, statement);
+            let result = query::execute_in_with_params(transaction, statement, params);
             if !transaction.is_active() {
                 self.active_txn = None;
             }
             result
         } else {
-            query::execute(self.database, statement)
+            query::execute_with_params(self.database, statement, params)
         };
         Ok(output?)
     }

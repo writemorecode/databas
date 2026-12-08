@@ -21,9 +21,13 @@ use crate::sql_parser::parser::stmt::select::{Ordering, SelectQuery};
 
 const MAX_JOINS: usize = 10;
 
-pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, PlannerError> {
+pub fn compile(
+    database: &Database,
+    statement: &Statement<'_>,
+    params: &[Value],
+) -> Result<Plan, PlannerError> {
     match statement {
-        Statement::Select(query) => select(database, query).map(Plan::Select),
+        Statement::Select(query) => select(database, query, params).map(Plan::Select),
         Statement::Explain(inner) => {
             if !matches!(
                 **inner,
@@ -31,7 +35,7 @@ pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, P
             ) {
                 return Err(PlannerError::UnsupportedStatement { statement: inner.to_string() });
             }
-            Ok(Plan::Explain(crate::explain::describe(&compile(database, inner)?)))
+            Ok(Plan::Explain(crate::explain::describe(&compile(database, inner, params)?)))
         }
         Statement::CreateTable(query) => Ok(Plan::Schema(SchemaChange::CreateTable {
             name: query.table_name.to_owned(),
@@ -89,7 +93,7 @@ pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, P
                             values: row.0.len(),
                         });
                     }
-                    row.0.iter().map(insert_value).collect()
+                    row.0.iter().map(|expr| insert_value(expr, params)).collect()
                 })
                 .collect::<Result<_, _>>()?;
             Ok(Plan::Insert { table, columns, rows })
@@ -115,25 +119,29 @@ pub fn compile(database: &Database, statement: &Statement<'_>) -> Result<Plan, P
                     }
                     Ok(Assignment {
                         column: scope[0].column(slot, &table.row.columns[slot]),
-                        expression: bind_expr(&assignment.expression, &scope)?.fold(),
+                        expression: bind_expr(&assignment.expression, &scope, params)?.fold(),
                     })
                 })
                 .collect::<Result<_, _>>()?;
-            let predicate = bind_filter(query.where_clause.as_ref(), &scope)?;
+            let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
             let input = table_filter(&table, predicate);
             Ok(Plan::Mutate { table, input, mutation: Mutation::Update(assignments) })
         }
         Statement::Delete(query) => {
             let table = lookup_table(database, query.table)?;
             let scope = [Relation::base(&table, &table.name)];
-            let predicate = bind_filter(query.where_clause.as_ref(), &scope)?;
+            let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
             let input = table_filter(&table, predicate);
             Ok(Plan::Mutate { table, input, mutation: Mutation::Delete })
         }
     }
 }
 
-fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, PlannerError> {
+fn select(
+    database: &Database,
+    query: &SelectQuery<'_>,
+    params: &[Value],
+) -> Result<Select, PlannerError> {
     let joins = query.joins.len();
     if joins > MAX_JOINS {
         return Err(PlannerError::TooManyJoins { joins, max: MAX_JOINS });
@@ -161,15 +169,15 @@ fn select(database: &Database, query: &SelectQuery<'_>) -> Result<Select, Planne
             return Err(PlannerError::DuplicateTableQualifier { qualifier: qualifier.to_owned() });
         }
         scope.push(Relation { table, qualifier, start: width });
-        let condition = bind_filter(Some(&join.condition), &scope)?;
+        let condition = bind_filter(Some(&join.condition), &scope, params)?;
         empty |= condition.as_ref().is_some_and(is_false);
         conditions.push((width, condition));
         width += table.row.columns.len();
     }
-    let predicate = bind_filter(query.where_clause.as_ref(), &scope)?;
+    let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
     empty |= predicate.as_ref().is_some_and(is_false);
     let mut sort = bind_order(query, &scope)?;
-    let projection = bind_projection(&query.columns.0, &scope)?;
+    let projection = bind_projection(&query.columns.0, &scope, params)?;
     let columns = projection.iter().map(Expr::label).collect();
     if empty {
         return Ok(Select::empty(columns));
@@ -262,8 +270,9 @@ fn is_false(expr: &Expr) -> bool {
 fn bind_filter(
     expr: Option<&Expression<'_>>,
     scope: &[Relation<'_>],
+    params: &[Value],
 ) -> Result<Option<Expr>, PlannerError> {
-    let predicate = expr.map(|expr| bind_expr(expr, scope).map(Expr::fold)).transpose()?;
+    let predicate = expr.map(|expr| bind_expr(expr, scope, params).map(Expr::fold)).transpose()?;
     Ok(predicate.filter(|expr| !matches!(expr, Expr::Literal(Value::Boolean(true)))))
 }
 
@@ -290,6 +299,7 @@ fn bind_order(
 fn bind_projection(
     expressions: &[Expression<'_>],
     scope: &[Relation<'_>],
+    params: &[Value],
 ) -> Result<Vec<Expr>, PlannerError> {
     let mut projection = Vec::with_capacity(expressions.len());
     for expr in expressions {
@@ -309,25 +319,34 @@ fn bind_projection(
                 );
             }
         } else {
-            projection.push(bind_expr(expr, scope)?);
+            projection.push(bind_expr(expr, scope, params)?);
         }
     }
     Ok(projection)
 }
 
-fn bind_expr(expr: &Expression<'_>, scope: &[Relation<'_>]) -> Result<Expr, PlannerError> {
+fn bind_expr(
+    expr: &Expression<'_>,
+    scope: &[Relation<'_>],
+    params: &[Value],
+) -> Result<Expr, PlannerError> {
     match expr {
         Expression::Literal(literal) => Ok(Expr::Literal(literal_value(literal))),
+        Expression::Parameter(index) => {
+            let index = index.get();
+            let value = params.get(index - 1).ok_or(PlannerError::UnboundParameter { index })?;
+            Ok(Expr::Parameter { index, value: value.clone() })
+        }
         Expression::ColumnReference(reference) => {
             bind_reference(reference, scope).map(Expr::Column)
         }
         Expression::UnaryOp((op, expr)) => {
-            Ok(Expr::Unary { op: *op, expr: Box::new(bind_expr(expr, scope)?) })
+            Ok(Expr::Unary { op: *op, expr: Box::new(bind_expr(expr, scope, params)?) })
         }
         Expression::BinaryOp((left, op, right)) => Ok(Expr::Binary {
-            left: Box::new(bind_expr(left, scope)?),
+            left: Box::new(bind_expr(left, scope, params)?),
             op: *op,
-            right: Box::new(bind_expr(right, scope)?),
+            right: Box::new(bind_expr(right, scope, params)?),
         }),
         _ => Err(unsupported_expr(expr)),
     }
@@ -426,15 +445,17 @@ fn literal_value(literal: &Literal<'_>) -> Value {
     }
 }
 
-fn insert_value(expr: &Expression<'_>) -> Result<Value, PlannerError> {
-    if let Expression::Literal(literal) = expr {
-        return Ok(literal_value(literal));
-    }
-    // The parser represents a leading minus as an operator on a numeric literal.
-    if let Expression::UnaryOp((Op::Sub, operand)) = expr
-        && matches!(**operand, Expression::Literal(Literal::Number(_)))
-        && let Expr::Literal(value) = bind_expr(expr, &[])?.fold()
-    {
+fn insert_value(expr: &Expression<'_>, params: &[Value]) -> Result<Value, PlannerError> {
+    // INSERT accepts scalar inputs, including the parser's unary-minus form
+    // for signed numeric literals (and likewise for bound numeric parameters).
+    let scalar = match expr {
+        Expression::Literal(_) | Expression::Parameter(_) => true,
+        Expression::UnaryOp((Op::Sub, operand)) => {
+            matches!(**operand, Expression::Literal(Literal::Number(_)) | Expression::Parameter(_))
+        }
+        _ => false,
+    };
+    if scalar && let Expr::Literal(value) = bind_expr(expr, &[], params)?.fold() {
         return Ok(value);
     }
     Err(unsupported_expr(expr))

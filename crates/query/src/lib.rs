@@ -51,7 +51,17 @@ impl std::fmt::Display for QueryOutput {
 /// Executes one statement in an implicit transaction that ends before return.
 /// A failed mutation rolls back all its changes.
 pub fn execute(database: &Database, statement: &Statement<'_>) -> Result<QueryOutput, QueryError> {
-    let plan = bind::compile(database, statement)?;
+    execute_with_params(database, statement, &[])
+}
+
+/// Executes one statement with typed values indexed by its parameter positions.
+/// The SQL request owner is responsible for validating the complete parameter list.
+pub fn execute_with_params(
+    database: &Database,
+    statement: &Statement<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, QueryError> {
+    let plan = bind::compile(database, statement, params)?;
     database.transact(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
 }
 
@@ -62,6 +72,16 @@ pub fn execute_in(
     transaction: &mut ActiveTransaction<'_>,
     statement: &Statement<'_>,
 ) -> Result<QueryOutput, QueryError> {
-    let plan = bind::compile(transaction.database(), statement)?;
+    execute_in_with_params(transaction, statement, &[])
+}
+
+/// Executes one statement with typed values inside an existing transaction.
+/// The SQL request owner is responsible for validating the complete parameter list.
+pub fn execute_in_with_params(
+    transaction: &mut ActiveTransaction<'_>,
+    statement: &Statement<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, QueryError> {
+    let plan = bind::compile(transaction.database(), statement, params)?;
     transaction.statement(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
 }

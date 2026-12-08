@@ -21,6 +21,8 @@ pub(crate) const READY: u8 = 0x02;
 pub(crate) const QUERY: u8 = 0x03;
 // Requests the current connection's explicit transaction state (empty payload).
 pub(crate) const TRANSACTION_STATUS_REQUEST: u8 = 0x04;
+// u32 SQL byte length, UTF-8 SQL, then a value vector in ROW payload format.
+pub(crate) const PARAMETERIZED_QUERY: u8 = 0x05;
 pub(crate) const ROW: u8 = 0x10;
 pub(crate) const COMPLETE: u8 = 0x11;
 pub(crate) const ROW_DESCRIPTION: u8 = 0x12;
@@ -370,6 +372,39 @@ pub(crate) fn decode_row(payload: &[u8]) -> Result<Vec<Value>, ProtocolError> {
     Ok(values)
 }
 
+pub(crate) fn encode_parameterized_query(
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<u8>, ProtocolError> {
+    let prefix_len = size_of::<u32>().saturating_add(sql.len());
+    if prefix_len > MAX_PAYLOAD_LEN {
+        return Err(ProtocolError::FrameTooLarge { length: prefix_len });
+    }
+    let sql_len = u32::try_from(sql.len())
+        .map_err(|_out_of_range| ProtocolError::FrameTooLarge { length: prefix_len })?;
+    let values = encode_row(params)?;
+    let length = prefix_len + values.len();
+    if length > MAX_PAYLOAD_LEN {
+        return Err(ProtocolError::FrameTooLarge { length });
+    }
+    let mut payload = Vec::with_capacity(length);
+    payload.extend_from_slice(&sql_len.to_be_bytes());
+    payload.extend_from_slice(sql.as_bytes());
+    payload.extend_from_slice(&values);
+    Ok(payload)
+}
+
+pub(crate) fn decode_parameterized_query(
+    payload: &[u8],
+) -> Result<(&str, Vec<Value>), ProtocolError> {
+    let mut decoder = Decoder::new(payload);
+    let sql_len = decoder.u32()? as usize;
+    let sql = std::str::from_utf8(decoder.bytes(sql_len)?)
+        .map_err(|source| ProtocolError::InvalidUtf8 { context: "query is not UTF-8", source })?;
+    let params = decode_row(decoder.bytes(decoder.remaining())?)?;
+    Ok((sql, params))
+}
+
 struct Decoder<'a> {
     input: &'a [u8],
     position: usize,
@@ -439,6 +474,23 @@ mod tests {
         let encoded = encode_row(&values).unwrap();
 
         assert_eq!(decode_row(&encoded).unwrap(), values);
+    }
+
+    #[test]
+    fn parameterized_query_validates_sql_and_the_complete_value_vector() {
+        let sql = "SELECT 'é', $1, $2;";
+        let params = vec![Value::Null, Value::Integer(-42)];
+        let mut payload = encode_parameterized_query(sql, &params).unwrap();
+        assert_eq!(decode_parameterized_query(&payload).unwrap(), (sql, params));
+        for length in 0..payload.len() {
+            assert!(decode_parameterized_query(&payload[..length]).is_err());
+        }
+        payload.push(0);
+        assert!(decode_parameterized_query(&payload).is_err());
+        assert!(matches!(
+            decode_parameterized_query(&[0, 0, 0, 1, 0xff, 0, 0, 0, 0]),
+            Err(ProtocolError::InvalidUtf8 { .. })
+        ));
     }
 
     #[test]

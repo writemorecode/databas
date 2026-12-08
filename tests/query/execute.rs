@@ -19,9 +19,12 @@ pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
 
     let mut result = case.steps.iter().try_for_each(|step| {
         let result = match &step.action {
-            Action::Sql { session, sql, result } => {
+            Action::Sql { session, sql, params, result } => {
                 let session = sessions.entry(*session).or_insert_with(|| Session::new(&database));
-                let output = session.execute_sql(sql);
+                let output = match params {
+                    Some(params) => session.execute_sql_with_params(sql, params),
+                    None => session.execute_sql(sql),
+                };
                 match result {
                     SqlResult::Expect(expected) => compare(expected, output.as_ref()),
                     SqlResult::Save(name) => output
@@ -30,7 +33,13 @@ pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
                         })
                         .map_err(|error| format!("saving result {name}: {}", render_error(&error))),
                 }
-                .map_err(|error| format!("{sql}\n{error}"))
+                .map_err(|error| match params {
+                    Some(params) => {
+                        let values = params.iter().map(render_value).collect::<Vec<_>>().join(", ");
+                        format!("{sql}\nparams: [{values}]\n{error}")
+                    }
+                    None => format!("{sql}\n{error}"),
+                })
             }
             Action::Check { name, expected } => saved
                 .remove(name)
@@ -130,6 +139,7 @@ fn render_error(error: &DatabaseError<'_>) -> String {
         }
         DatabaseError::Storage(_) => "transaction error",
         DatabaseError::Session(_) => "session error",
+        DatabaseError::Parameters(_) => "parameter error",
         DatabaseError::Io(_) => "io error",
     };
     format!("{kind}\n{error}")

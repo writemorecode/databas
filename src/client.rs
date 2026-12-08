@@ -13,8 +13,8 @@ use thiserror::Error;
 use crate::protocol;
 use crate::protocol::{
     COMPLETE, COMPLETE_COMMAND_OK, COMPLETE_EXPLAIN, COMPLETE_ROWS, COMPLETE_ROWS_AFFECTED,
-    COMPLETE_SCHEMA_AFFECTED, ERROR, ErrorCode, Frame, QUERY, READY, ROW, ROW_DESCRIPTION, STARTUP,
-    TRANSACTION_STATUS, TRANSACTION_STATUS_REQUEST,
+    COMPLETE_SCHEMA_AFFECTED, ERROR, ErrorCode, Frame, PARAMETERIZED_QUERY, QUERY, READY, ROW,
+    ROW_DESCRIPTION, STARTUP, TRANSACTION_STATUS, TRANSACTION_STATUS_REQUEST,
 };
 use crate::relational::Value;
 
@@ -164,7 +164,27 @@ impl Client {
     /// or the server sends a malformed response. A server execution error does
     /// not close the connection, so the client may issue another query.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, ClientError> {
-        protocol::write_frame(&mut self.stream, QUERY, sql.as_bytes())?;
+        self.execute_request(QUERY, sql.as_bytes())
+    }
+
+    /// Executes SQL with typed values for `$1`, `$2`, etc. or `?` placeholders.
+    /// Numbered placeholders can be repeated; `?` takes the next position after
+    /// the highest one seen so far. Positions are shared across the request.
+    /// Nonempty parameter lists require a server that supports parameter binding.
+    pub fn execute_with_params(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryResult, ClientError> {
+        if params.is_empty() {
+            return self.execute(sql);
+        }
+        let payload = protocol::encode_parameterized_query(sql, params)?;
+        self.execute_request(PARAMETERIZED_QUERY, &payload)
+    }
+
+    fn execute_request(&mut self, kind: u8, payload: &[u8]) -> Result<QueryResult, ClientError> {
+        protocol::write_frame(&mut self.stream, kind, payload)?;
         let mut columns = None;
         let mut rows = Vec::new();
 

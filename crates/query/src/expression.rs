@@ -35,6 +35,9 @@ impl fmt::Display for Column {
 
 pub enum Expr {
     Literal(Value),
+    // Retain the placeholder in result labels, then fold to a typed literal
+    // before access-path selection or execution.
+    Parameter { index: usize, value: Value },
     Column(Column),
     Unary { op: Op, expr: Box<Expr> },
     Binary { left: Box<Expr>, op: Op, right: Box<Expr> },
@@ -50,7 +53,7 @@ impl Expr {
 
     fn data_type(&self) -> Option<DataType> {
         match self {
-            Self::Literal(value) => value_type(value),
+            Self::Literal(value) | Self::Parameter { value, .. } => value_type(value),
             Self::Column(column) => Some(column.data_type),
             Self::Unary { op: Op::Not, .. } => Some(DataType::Boolean),
             Self::Unary { expr, .. } => expr.data_type(),
@@ -65,6 +68,7 @@ impl Expr {
     // reaches them (e.g. not on an empty input or behind a short circuit).
     pub fn fold(self) -> Self {
         match self {
+            Self::Parameter { value, .. } => Self::Literal(value),
             Self::Unary { op, mut expr } => {
                 *expr = expr.fold();
                 if let Self::Literal(value) = &*expr
@@ -122,7 +126,7 @@ impl Expr {
 
     pub fn eval<'a>(&'a self, row: &'a [Value]) -> Result<Cow<'a, Value>, ExecutorError> {
         match self {
-            Self::Literal(value) => Ok(Cow::Borrowed(value)),
+            Self::Literal(value) | Self::Parameter { value, .. } => Ok(Cow::Borrowed(value)),
             Self::Column(column) => column.read(row).map(Cow::Borrowed),
             Self::Unary { op, expr } => unary(*op, expr.eval(row)?.as_ref()).map(Cow::Owned),
             Self::Binary { left, op, right } => {
@@ -136,6 +140,7 @@ impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(value) => write!(f, "{value}"),
+            Self::Parameter { index, .. } => write!(f, "${index}"),
             Self::Column(column) => write!(f, "{column}"),
             Self::Unary { op, expr } => write!(f, "{op}{expr}"),
             Self::Binary { left, op, right } => write!(f, "({left} {op} {right})"),

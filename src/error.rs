@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::query::{ExecutorError, PlannerError, QueryError};
 use crate::relational::error::RelationalError;
-use crate::session::SessionError;
+use crate::session::{ParameterError, SessionError};
 use crate::sql_parser::error::SQLError;
 
 #[derive(Debug, Error)]
@@ -19,6 +19,8 @@ pub enum DatabaseError<'a> {
     Executor(#[from] ExecutorError),
     #[error(transparent)]
     Session(#[from] SessionError),
+    #[error(transparent)]
+    Parameters(#[from] ParameterError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }

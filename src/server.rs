@@ -21,8 +21,8 @@ use crate::error::DatabaseError;
 use crate::protocol;
 use crate::protocol::{
     COMPLETE, COMPLETE_COMMAND_OK, COMPLETE_EXPLAIN, COMPLETE_ROWS, COMPLETE_ROWS_AFFECTED,
-    COMPLETE_SCHEMA_AFFECTED, ERROR, ErrorCode, QUERY, READY, ROW, ROW_DESCRIPTION, STARTUP,
-    TRANSACTION_STATUS, TRANSACTION_STATUS_REQUEST,
+    COMPLETE_SCHEMA_AFFECTED, ERROR, ErrorCode, PARAMETERIZED_QUERY, QUERY, READY, ROW,
+    ROW_DESCRIPTION, STARTUP, TRANSACTION_STATUS, TRANSACTION_STATUS_REQUEST,
 };
 use crate::query::{ExecutorError, PlannerError, QueryOutput};
 use crate::relational::Database;
@@ -365,14 +365,23 @@ fn handle_queries(
             }
             continue;
         }
-        if frame.kind != QUERY {
-            send_error(stream, ErrorCode::InvalidRequest, "expected a QUERY message")?;
-            continue;
-        }
-        let sql = match std::str::from_utf8(&frame.payload) {
-            Ok(sql) => sql,
-            Err(_) => {
-                send_error(stream, ErrorCode::InvalidRequest, "query is not UTF-8")?;
+        let (sql, params) = match frame.kind {
+            QUERY => match std::str::from_utf8(&frame.payload) {
+                Ok(sql) => (sql, Vec::new()),
+                Err(_) => {
+                    send_error(stream, ErrorCode::InvalidRequest, "query is not UTF-8")?;
+                    continue;
+                }
+            },
+            PARAMETERIZED_QUERY => match protocol::decode_parameterized_query(&frame.payload) {
+                Ok(request) => request,
+                Err(error) => {
+                    send_error(stream, ErrorCode::InvalidRequest, &error.to_string())?;
+                    continue;
+                }
+            },
+            _ => {
+                send_error(stream, ErrorCode::InvalidRequest, "expected a query message")?;
                 continue;
             }
         };
@@ -381,7 +390,7 @@ fn handle_queries(
         if shutdown.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        match session.execute_sql(sql) {
+        match session.execute_sql_with_params(sql, &params) {
             Ok(SessionOutput::Statement(output)) => send_output(stream, output)?,
             Ok(SessionOutput::CommandOk) => {
                 protocol::write_frame(stream, COMPLETE, &[COMPLETE_COMMAND_OK])?;
@@ -501,6 +510,7 @@ fn database_error_code(error: &DatabaseError<'_>) -> ErrorCode {
         DatabaseError::Planner(_) => ErrorCode::PlanningError,
         DatabaseError::Executor(error) => executor_error_code(error),
         DatabaseError::Session(_) => ErrorCode::TransactionError,
+        DatabaseError::Parameters(_) => ErrorCode::InvalidArgument,
         DatabaseError::Io(_) => ErrorCode::StorageIoError,
     }
 }
@@ -706,6 +716,53 @@ mod tests {
         };
         let values = rows.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(values, vec![vec![Value::String("two".to_owned())]]);
+    }
+
+    #[test]
+    fn client_binds_typed_params_without_changing_transaction_state_on_mismatch() {
+        let dir = tempdir().unwrap();
+        let database = Database::create(dir.path().join("params.db")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = Server::new(listener, database, "main").unwrap();
+        let server_thread = thread::spawn(move || server.serve_one().unwrap());
+        let mut client = Client::connect(address, "main").unwrap();
+        client.execute("CREATE TABLE items (id INT PRIMARY KEY, label TEXT NULLABLE);").unwrap();
+
+        let sql = "BEGIN; INSERT INTO items (id, label) VALUES ($1, $2); COMMIT;";
+        assert!(matches!(
+            client.execute_with_params(sql, &[Value::Integer(1)]),
+            Err(ClientError::Server(error)) if error.code() == ErrorCode::InvalidArgument
+                && error.message().contains("expected 2 parameter values, got 1")
+        ));
+        assert!(!client.has_active_transaction().unwrap());
+
+        assert_eq!(
+            client.execute_with_params(sql, &[Value::Integer(1), Value::Null]).unwrap(),
+            QueryResult::CommandOk
+        );
+        let label = Value::String("O'Brien; $1?\0é".to_owned());
+        assert_eq!(
+            client
+                .execute_with_params(
+                    "SELECT label, $2, $2 FROM items WHERE id = $1;",
+                    &[Value::Integer(1), label.clone()],
+                )
+                .unwrap(),
+            QueryResult::Rows {
+                columns: vec!["label".to_owned(), "$2".to_owned(), "$2".to_owned()],
+                rows: vec![vec![Value::Null, label.clone(), label]],
+            }
+        );
+        assert_eq!(
+            client.execute("SELECT id FROM items WHERE id == 1;").unwrap(),
+            QueryResult::Rows {
+                columns: vec!["id".to_owned()],
+                rows: vec![vec![Value::Integer(1)]]
+            }
+        );
+        drop(client);
+        server_thread.join().unwrap();
     }
 
     #[test]
