@@ -70,11 +70,20 @@ FROM orders AS o JOIN customers AS c ON o.customer_id = c.id
 ORDER BY o.id;
 ```
 
-Joins use nested loops. The inner scan can use a primary key or a single-column
-secondary index for a safe equality or range comparison in `ON`; otherwise it
-scans the table. The first pair can swap scan order to use an index on the
-first table without changing the column order. `EXPLAIN` shows the chosen access
-path. Use `ORDER BY` when result order matters.
+Joins use nested loops. The inner scan can use a primary or secondary key for
+safe comparisons in `ON`; otherwise it scans the table. The first pair can
+swap scan order to use an index on the first table without changing the column
+order.
+
+A table can declare an ordered composite primary key with `PRIMARY KEY (a, b)`
+or omit the declaration entirely. With no declared key, the engine allocates a
+hidden row ID, so identical visible rows can coexist. `CREATE UNIQUE INDEX`
+enforces uniqueness for key tuples without NULL components.
+
+`SELECT`, join probes, `UPDATE`, and `DELETE` can use equality on leading key
+columns followed by a range on the next column. Forward or reverse scans can
+also supply compatible `ORDER BY` terms. `EXPLAIN` shows the key, bounds, and
+scan direction. Use `ORDER BY` when result order matters.
 
 ### Typed SQL parameters
 

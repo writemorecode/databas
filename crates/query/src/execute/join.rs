@@ -1,10 +1,14 @@
 //! Lazy left-deep nested loops. Each stage holds only the current left row
 //! and its right cursor; LIMIT can stop without opening the remaining scans.
 
+use std::borrow::Cow;
+
 use super::{Result, filter, scan};
 use crate::expression::index_key;
-use crate::plan::{Join, JoinAccess, Probe};
-use crate::relational::{ScanDirection, Statement, TableKeyRange, Value};
+use crate::plan::{Join, JoinAccess, Probe, TupleProbe};
+use crate::relational::{
+    IndexTupleRange, IndexValueRange, Row, ScanDirection, Statement, TableKeyRange, Value,
+};
 
 type Rows<'a> = Box<dyn Iterator<Item = Result<Vec<Value>>> + 'a>;
 
@@ -33,7 +37,7 @@ fn nested_loop<'a>(
         let joined = left.and_then(|left| {
             let inner = open_inner(statement, join, &left)?;
             Ok(inner.map(move |right| {
-                let mut row = right?;
+                let mut row = right?.values;
                 // Allocate once for the concatenation and move the inner values.
                 let mut joined = Vec::with_capacity(left.len() + row.len());
                 if join.prepend_inner {
@@ -58,7 +62,7 @@ fn open_inner<'stmt, 'db>(
     statement: &'stmt Statement<'db>,
     join: &Join,
     left: &[Value],
-) -> Result<impl Iterator<Item = Result<Vec<Value>>> + use<'stmt, 'db>> {
+) -> Result<impl Iterator<Item = Result<Row>> + use<'stmt, 'db>> {
     let direction = ScanDirection::Forward;
     let table = &join.table;
     match &join.access {
@@ -68,9 +72,13 @@ fn open_inner<'stmt, 'db>(
                 return scan::open(statement, table, bounds, direction);
             }
         }
+        JoinAccess::PrimaryTuple(probe) => {
+            if let Some(range) = probe_range(probe, left) {
+                return scan::open(statement, table, scan::Bounds::PrimaryTuple(&range), direction);
+            }
+        }
         JoinAccess::Secondary { index, probe } => {
-            if let Some(key) = probe_key(probe, left) {
-                let range = probe.kind.index_range(&key);
+            if let Some(range) = probe_range(probe, left) {
                 return scan::open(statement, table, scan::Bounds::Index(index, &range), direction);
             }
         }
@@ -79,7 +87,20 @@ fn open_inner<'stmt, 'db>(
     scan::open(statement, table, scan::Bounds::Table(TableKeyRange::unbounded()), direction)
 }
 
-fn probe_key<'a>(probe: &'a Probe, left: &'a [Value]) -> Option<std::borrow::Cow<'a, Value>> {
+fn probe_range(probe: &TupleProbe, left: &[Value]) -> Option<IndexTupleRange> {
+    let equality = probe
+        .equality
+        .iter()
+        .map(|part| probe_key(part, left).map(Cow::into_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let mut next = IndexValueRange::default();
+    for part in &probe.next {
+        part.kind.constrain_next(&mut next, probe_key(part, left)?.into_owned()).ok()?;
+    }
+    Some(IndexTupleRange { equality, next })
+}
+
+fn probe_key<'a>(probe: &'a Probe, left: &'a [Value]) -> Option<Cow<'a, Value>> {
     // If a probe key cannot be read or encoded, let the original ON expression
     // handle it in evaluation order (and only if there are candidate pairs).
     index_key(probe.column.data_type, probe.key.eval(left).ok()?)

@@ -2,10 +2,13 @@
 
 use std::ops::Range;
 
-use super::{has_primary_key, indexes_column, key_comparison, visit_conjuncts};
+use super::{
+    Comparison, IndexPrefix, index_ordinals, index_prefix, key_comparison, primary_tuple_ordinals,
+    visit_conjuncts,
+};
 use crate::PlannerError;
 use crate::expression::{Column, Expr, index_accepts_type, value_type};
-use crate::plan::{JoinAccess, KeyComparison, Probe};
+use crate::plan::{JoinAccess, Probe, TupleProbe};
 use crate::relational::{DataType, Database, TableSchema, Value};
 use crate::sql_parser::parser::op::Op;
 
@@ -18,38 +21,52 @@ pub fn join_access(
     let Some(predicate) = predicate else { return Ok(JoinAccess::Full) };
     let inner = start..start + table.row.columns.len();
     let mut candidates = Vec::new();
-    visit_conjuncts(predicate, &mut |expr| collect_guard(expr, &inner, &mut candidates));
-    if candidates.is_empty() {
+    let infallible =
+        visit_conjuncts(predicate, &mut |expr| collect_guard(expr, &inner, &mut candidates));
+    // Probing the first SQL table as the inner would reorder pairs. Do not
+    // swap the join inputs if that can change the order of ON errors.
+    if candidates.is_empty() || (start == 0 && !infallible) {
         return Ok(JoinAccess::Full);
     }
 
-    // Prefer equality, and the primary key over a secondary index for the
-    // same kind of bound. An integer primary-key equality needs no catalog scan.
-    let primary = candidates
-        .iter()
-        .filter(|guard| guard.column.slot == start && has_primary_key(table))
-        .max_by_key(|guard| guard.kind.is_equality());
-    if let Some(guard) = primary
+    // Full primary-key equality needs no catalog scan. A clustered probe
+    // also preserves inner row order when the remaining ON predicate can fail.
+    let integer = table.integer_primary_key().and_then(|slot| {
+        candidates
+            .iter()
+            .filter(|guard| guard.column.slot == start + slot)
+            .max_by_key(|guard| guard.kind.is_equality())
+    });
+    if let Some(guard) = integer
         && guard.kind.is_equality()
     {
         return Ok(JoinAccess::Primary(guard.probe(&inner)));
     }
+    let primary = primary_tuple_ordinals(table)
+        .map(|keys| index_prefix(keys, start, &candidates))
+        .filter(|prefix| prefix.score() != (0, false));
+    let primary = match primary {
+        Some(prefix) if prefix.equality.len() == table.primary_key.len() || !infallible => {
+            return Ok(JoinAccess::PrimaryTuple(prefix.probe(&inner)));
+        }
+        primary => primary,
+    };
+    let primary_score = primary.as_ref().map_or_else(|| (0, integer.is_some()), IndexPrefix::score);
 
     let indexes = database.index_schemas_for_table(table)?;
-    let secondary = candidates
-        .iter()
-        .filter_map(|guard| {
-            let index = indexes
-                .iter()
-                .find(|index| indexes_column(index, table, guard.column.slot - start))?;
-            Some((index, guard))
+    let secondary = indexes
+        .into_iter()
+        .map(|index| {
+            let prefix = index_prefix(index_ordinals(&index), start, &candidates);
+            (index, prefix)
         })
-        .max_by_key(|(_, guard)| guard.kind.is_equality());
-    if let Some((index, guard)) = secondary
-        && (guard.kind.is_equality() || primary.is_none())
-    {
-        Ok(JoinAccess::Secondary { index: index.clone(), probe: guard.probe(&inner) })
-    } else if let Some(guard) = primary {
+        .filter(|(_, prefix)| prefix.score() > primary_score)
+        .max_by_key(|(_, prefix)| prefix.score());
+    if let Some((index, prefix)) = secondary {
+        Ok(JoinAccess::Secondary { index, probe: prefix.probe(&inner) })
+    } else if let Some(prefix) = primary {
+        Ok(JoinAccess::PrimaryTuple(prefix.probe(&inner)))
+    } else if let Some(guard) = integer {
         Ok(JoinAccess::Primary(guard.probe(&inner)))
     } else {
         Ok(JoinAccess::Full)
@@ -60,7 +77,11 @@ pub fn join_access(
 // terms must therefore be boolean and infallible even for skipped pairs.
 // A nullable comparison cannot itself be a bound: UNKNOWN must still
 // evaluate subsequent terms, which may fail.
-fn collect_guard<'a>(expr: &'a Expr, inner: &Range<usize>, out: &mut Vec<Guard<'a>>) -> bool {
+fn collect_guard<'a>(
+    expr: &'a Expr,
+    inner: &Range<usize>,
+    out: &mut Vec<Comparison<'a, Operand<'a>>>,
+) -> bool {
     let Expr::Binary { left, op, right } = expr else { return false };
     let Some((left, left_type)) = Operand::bind(left) else { return false };
     let Some((right, right_type)) = Operand::bind(right) else { return false };
@@ -78,20 +99,23 @@ fn collect_guard<'a>(expr: &'a Expr, inner: &Range<usize>, out: &mut Vec<Guard<'
     if let Some(kind) = key_comparison(*op, reversed)
         && index_accepts_type(column.data_type, key_type)
     {
-        out.push(Guard { column, key, kind });
+        out.push(Comparison { column, value: key, kind });
     }
     true
 }
 
-struct Guard<'a> {
-    column: &'a Column,
-    key: Operand<'a>,
-    kind: KeyComparison,
+impl IndexPrefix<&Comparison<'_, Operand<'_>>> {
+    fn probe(self, inner: &Range<usize>) -> TupleProbe {
+        let probes = |guards: Vec<&Comparison<'_, Operand<'_>>>| {
+            guards.into_iter().map(|guard| guard.probe(inner)).collect()
+        };
+        TupleProbe { equality: probes(self.equality), next: probes(self.next) }
+    }
 }
 
-impl Guard<'_> {
+impl Comparison<'_, Operand<'_>> {
     fn probe(&self, inner: &Range<usize>) -> Probe {
-        let key = match self.key {
+        let key = match self.value {
             Operand::Column(column) => {
                 let mut column = column.clone();
                 // The probe runs before the inner slots are inserted.

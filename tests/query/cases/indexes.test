@@ -193,3 +193,42 @@ sql
 expect rows
   ["id"]
   [1]
+
+case composite_bounds_do_not_jump_across_errors_or_hide_them_beyond_a_sorted_limit
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, team INT, score INT);
+  CREATE INDEX team_score ON items (team, score);
+  INSERT INTO items (id, team, score) VALUES (1, 7, 20), (2, 7, 10), (3, 8, 30);
+  CREATE TABLE teams (id INT PRIMARY KEY, team INT);
+  INSERT INTO teams (id, team) VALUES (1, 7);
+expect ok
+
+sql
+  SELECT id FROM items WHERE team == 7 AND 10 / (2 - id) > 0 AND score > 10 ORDER BY id;
+expect execution error
+  division by zero
+
+sql
+  SELECT id FROM items WHERE team == 7 AND score > 10 AND 10 / (2 - id) > 0;
+expect rows
+  ["id"]
+  [1]
+
+sql
+  SELECT id FROM items WHERE team == 7 AND score >= 10 AND 10 / (2 - id) > 0
+    ORDER BY score DESC LIMIT 1;
+expect execution error
+  division by zero
+
+sql
+  SELECT i.id FROM teams AS t JOIN items AS i
+    ON t.team == i.team AND 10 / (2 - i.id) > 0 AND i.score > 10 ORDER BY i.id;
+expect execution error
+  division by zero
+
+sql
+  SELECT i.id FROM teams AS t JOIN items AS i
+    ON t.team == i.team AND i.score > 10 AND 10 / (2 - i.id) > 0;
+expect rows
+  ["id"]
+  [1]

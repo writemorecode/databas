@@ -51,7 +51,7 @@ pub use error::{
     ConstraintError, CorruptionComponent, CorruptionError, CorruptionKind, InternalError,
     InvalidArgumentError, LimitExceededError, RelationalError, RelationalResult,
 };
-pub use index_range::{IndexValueBound, IndexValueRange};
+pub use index_range::{IndexTupleRange, IndexValueBound, IndexValueRange};
 pub use lock_manager::{LockError, LockMode, TableId};
 pub use schema::{
     ColumnSchema, DataType, IndexColumnSchema, IndexSchema, TableSchema, TupleSchema,

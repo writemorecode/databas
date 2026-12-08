@@ -1,0 +1,121 @@
+case composite_access_uses_exact_typed_parameters_and_preserves_null_errors
+sql
+  CREATE TABLE items (price DECIMAL(5,2), code CHAR(3), label TEXT, PRIMARY KEY (code, price));
+expect schema
+
+sql
+  INSERT INTO items (price, code, label) VALUES ($1, 'a', 'old'), ($2, 'a', 'old'), ($2, 'aa', 'old');
+params
+  2.00d
+  2.01d
+expect affected 3
+
+sql
+  CREATE INDEX by_label_price ON items (label, price);
+  CREATE TABLE limits (code TEXT, max_price INT);
+  INSERT INTO limits (code, max_price) VALUES ('a ', 2);
+expect affected 1
+
+sql
+  EXPLAIN SELECT price FROM items WHERE code = $1 AND price > $2;
+params
+  "a "
+  2.006d
+expect plan
+  Project expressions=[items.price]
+  `- Filter predicate=((items.code == a ) AND (items.price > 2.006))
+     `- PrimaryKeyRangeScan table=items columns=[code, price] prefix=[a ] next=[lower=2.006 exclusive] direction=ASC
+
+sql
+  SELECT price FROM items WHERE code = $1 AND price > $2;
+params
+  "a "
+  2.006d
+expect rows
+  ["price"]
+  [2.01d]
+
+sql
+  EXPLAIN UPDATE items SET label = $1 WHERE label = $2 AND price > $3;
+params
+  "new"
+  "old"
+  2.006d
+expect plan
+  Update table=items assignments=[items.label = new]
+  `- Filter predicate=((items.label == old) AND (items.price > 2.006))
+     `- SecondaryIndexScan table=items index=by_label_price columns=[label, price] prefix=[old] next=[lower=2.006 exclusive] direction=ASC
+
+sql
+  UPDATE items SET label = $1 WHERE label = $2 AND price > $3;
+params
+  "new"
+  "old"
+  2.006d
+expect affected 2
+
+sql
+  EXPLAIN SELECT i.price, i.label FROM limits AS l JOIN items AS i
+    ON i.code = l.code AND i.price <= l.max_price;
+expect plan
+  Project expressions=[i.price, i.label]
+  `- NestedLoopJoin type=inner table=items qualifier=i inner=PrimaryKeyRangeScan columns=[code, price] prefix=[i.code == l.code] next=[i.price <= l.max_price] on=((i.code == l.code) AND (i.price <= l.max_price))
+     `- FullTableScan table=limits
+
+sql
+  SELECT i.price, i.label FROM limits AS l JOIN items AS i
+    ON i.code = l.code AND i.price <= l.max_price;
+expect rows
+  ["price", "label"]
+  [2.00d, "old"]
+
+sql
+  EXPLAIN DELETE FROM items WHERE code = $1 AND price = $2 AND 1 / 0 > 0;
+params
+  "a"
+  null
+expect plan
+  Delete table=items
+  `- Filter predicate=(((items.code == a) AND (items.price == NULL)) AND ((1 / 0) > 0))
+     `- PrimaryKeyRangeScan table=items columns=[code, price] prefix=[a] next=[unbounded] direction=ASC
+
+sql
+  DELETE FROM items WHERE code = $1 AND price = $2 AND 1 / 0 > 0;
+params
+  "a"
+  null
+expect execution error
+  division by zero
+
+sql
+  EXPLAIN DELETE FROM items WHERE code = $1 AND price = $2;
+params
+  "a"
+  2
+expect plan
+  Delete table=items
+  `- Filter predicate=((items.code == a) AND (items.price == 2))
+     `- PrimaryKeyLookup table=items columns=[code, price] prefix=[a, 2] next=[unbounded] direction=ASC
+
+sql
+  DELETE FROM items WHERE code = $1 AND price = $2;
+params
+  "a"
+  2
+expect affected 1
+
+sql
+  SELECT price FROM items WHERE label = ?;
+params
+  "new"
+expect rows
+  ["price"]
+  [2.01d]
+  [2.01d]
+
+sql
+  SELECT price, code, label FROM items;
+expect rows
+  ["price", "code", "label"]
+  [2.01d, CHAR "a  ", "new"]
+  [2.01d, CHAR "aa ", "new"]

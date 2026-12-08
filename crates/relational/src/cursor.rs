@@ -14,8 +14,9 @@ pub struct Row {
 }
 
 /// Opaque identity of a stored row, valid only for the table incarnation it
-/// came from. Locators for rolled-back inserts must not be used.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// came from. Within a table, locators compare in clustered scan order.
+/// Locators for rolled-back inserts must not be used.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowLocator {
     pub(crate) table_id: CatalogId,
     pub(crate) key: Vec<u8>,

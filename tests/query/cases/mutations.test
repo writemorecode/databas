@@ -161,10 +161,40 @@ sql
 expect plan
   Project expressions=[items.id]
   `- Filter predicate=(items.label == old)
-     `- SecondaryIndexScan table=items index=items_label column=items.label range=[lower=old inclusive upper=old inclusive] direction=ASC
+     `- SecondaryIndexLookup table=items index=items_label columns=[label] prefix=[old] next=[unbounded] direction=ASC
 
 sql
   SELECT id FROM items WHERE label == 'old';
 expect rows
   ["id"]
   [1]
+
+case indexed_mutations_preserve_primary_row_error_order_and_rollback
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, team INT, score INT);
+  CREATE INDEX team_score ON items (team, score);
+  INSERT INTO items (id, team, score) VALUES (1, 7, 20), (2, 7, 10), (3, 8, 30);
+expect ok
+
+# id 1 fails the assignment; id 2 fails the predicate and sorts first in the index.
+sql
+  UPDATE items SET score = 'bad' WHERE team == 7 AND score >= 10 AND 10 / (2 - id) > 0;
+expect execution error
+  storage error: constraint violation: column score expects Integer, got text
+
+sql
+  UPDATE items SET score = score + 1 WHERE team == 7 AND score >= 10 AND 10 / (2 - id) > 0;
+expect execution error
+  division by zero
+
+sql
+  DELETE FROM items WHERE team == 7 AND 10 / (2 - id) > 0 AND score > 20;
+expect execution error
+  division by zero
+
+sql
+  SELECT * FROM items WHERE team == 7 ORDER BY score DESC;
+expect rows
+  ["id", "team", "score"]
+  [1, 7, 20]
+  [2, 7, 10]

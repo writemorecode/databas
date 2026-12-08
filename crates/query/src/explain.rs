@@ -5,7 +5,7 @@ use std::fmt::{self, Display};
 use crate::plan::{
     Access, Assignment, Join, JoinAccess, KeyComparison, Mutation, Plan, Probe, SortTerm, Source,
 };
-use crate::relational::TableKeyRange;
+use crate::relational::{IndexSchema, IndexTupleRange, TableKeyRange, TableSchema};
 use crate::sql_parser::parser::stmt::select::Ordering;
 
 pub fn describe(plan: &Plan) -> String {
@@ -48,20 +48,7 @@ impl Display for Pipeline<'_> {
                         for join in joins.iter().rev() {
                             line(format_args!("{}", NestedLoop(join)))?;
                         }
-                        match access {
-                            Access::Full => {
-                                line(format_args!("FullTableScan table={}", table.name))
-                            }
-                            Access::Primary { range, direction } => {
-                                line(format_args!("{}", Primary(&table.name, range, direction)))
-                            }
-                            Access::Secondary { index, column, range, direction } => {
-                                line(format_args!(
-                                    "SecondaryIndexScan table={} index={} column={column} range=[{range}] direction={direction}",
-                                    table.name, index.name,
-                                ))
-                            }
-                        }
+                        line(format_args!("{}", Scan(table, access)))
                     }
                 }
             }
@@ -78,11 +65,7 @@ impl Display for Pipeline<'_> {
                 if let Some(predicate) = &input.predicate {
                     line(format_args!("Filter predicate={predicate}"))?;
                 }
-                if input.range == TableKeyRange::unbounded() {
-                    line(format_args!("FullTableScan table={name}"))
-                } else {
-                    line(format_args!("{}", Primary(name, &input.range, &Ordering::Ascending)))
-                }
+                line(format_args!("{}", Scan(table, &input.access)))
             }
             // Binding only calls describe for SELECT, UPDATE and DELETE.
             _ => Err(fmt::Error),
@@ -110,13 +93,29 @@ impl Display for NestedLoop<'_> {
                 };
                 write!(f, " inner={name} probe=[{probe}]")?;
             }
+            JoinAccess::PrimaryTuple(probe) => {
+                let name = primary_tuple_name(probe.equality.len(), &join.table);
+                write!(
+                    f,
+                    " inner={name} columns=[{}] prefix=[{}] next=[{}]",
+                    PrimaryColumns(&join.table),
+                    List(&probe.equality),
+                    List(&probe.next)
+                )?;
+            }
             JoinAccess::Secondary { index, probe } => {
-                let name = if probe.kind.is_equality() {
+                let name = if probe.equality.len() == index.columns.len() {
                     "SecondaryIndexLookup"
                 } else {
                     "SecondaryIndexScan"
                 };
-                write!(f, " inner={name} index={} probe=[{probe}]", index.name)?;
+                write!(
+                    f,
+                    " inner={name} index={} prefix=[{}] next=[{}]",
+                    index.name,
+                    List(&probe.equality),
+                    List(&probe.next)
+                )?;
             }
         }
         if let Some(predicate) = &join.predicate {
@@ -139,6 +138,43 @@ impl Display for Probe {
     }
 }
 
+struct Scan<'a>(&'a TableSchema, &'a Access);
+
+impl Display for Scan<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(table, access) = self;
+        let name = table.name.as_str();
+        match access {
+            Access::Full => write!(f, "FullTableScan table={name}"),
+            Access::Primary { range, direction } => Primary(name, range, direction).fmt(f),
+            Access::PrimaryTuple { range, direction } => write!(
+                f,
+                "{} table={name} columns=[{}] prefix=[{}] next=[{}] direction={direction}",
+                primary_tuple_name(range.equality.len(), table),
+                PrimaryColumns(table),
+                List(&range.equality),
+                range.next
+            ),
+            Access::Secondary { index, range, direction } => {
+                Secondary(name, index, range, direction).fmt(f)
+            }
+        }
+    }
+}
+
+fn primary_tuple_name(equality: usize, table: &TableSchema) -> &'static str {
+    if equality == table.primary_key.len() { "PrimaryKeyLookup" } else { "PrimaryKeyRangeScan" }
+}
+
+struct PrimaryColumns<'a>(&'a TableSchema);
+
+impl Display for PrimaryColumns<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let table = self.0;
+        write_list(f, table.primary_key.iter().map(|&slot| table.row.columns[slot].name.as_str()))
+    }
+}
+
 struct Primary<'a>(&'a str, &'a TableKeyRange, &'a Ordering);
 
 impl Display for Primary<'_> {
@@ -148,18 +184,46 @@ impl Display for Primary<'_> {
     }
 }
 
+struct Secondary<'a>(&'a str, &'a IndexSchema, &'a IndexTupleRange, &'a Ordering);
+
+impl Display for Secondary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(table, index, range, direction) = self;
+        let name = if range.equality.len() == index.columns.len() {
+            "SecondaryIndexLookup"
+        } else {
+            "SecondaryIndexScan"
+        };
+        write!(f, "{name} table={table} index={} columns=[", index.name)?;
+        write_list(f, index.columns.iter().map(|key| key.column.name.as_str()))?;
+        write!(
+            f,
+            "] prefix=[{}] next=[{}] direction={direction}",
+            List(&range.equality),
+            range.next
+        )
+    }
+}
+
 struct List<'a, T>(&'a [T]);
 
 impl<T: Display> Display for List<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, item) in self.0.iter().enumerate() {
-            if i != 0 {
-                f.write_str(", ")?;
-            }
-            item.fmt(f)?;
-        }
-        Ok(())
+        write_list(f, self.0)
     }
+}
+
+fn write_list(
+    f: &mut fmt::Formatter<'_>,
+    items: impl IntoIterator<Item = impl Display>,
+) -> fmt::Result {
+    for (i, item) in items.into_iter().enumerate() {
+        if i != 0 {
+            f.write_str(", ")?;
+        }
+        item.fmt(f)?;
+    }
+    Ok(())
 }
 
 impl Display for Assignment {
