@@ -291,6 +291,44 @@ run `cargo test --test query -- --file tests/query/invalid/parameters.test`.
 It must fail at `tests/query/invalid/parameters.test:6` because the Unicode
 escape is not a scalar value.
 
+### TPC-C-derived stress benchmark
+
+Build the in-process runner in release mode. Load a fresh database for each
+comparison; `run` changes it during warm-up as well as measurement.
+
+```sh
+cargo build --locked --release --bin tpc-c
+bench=$(mktemp -d)
+target/release/tpc-c load "$bench/stress.db" --warehouses 1 --seed 42
+target/release/tpc-c run "$bench/stress.db" --threads 4 --warmup-seconds 5 --seconds 30 --seed 42
+```
+
+`load` creates the nine tables, fills them with seeded data, and checkpoints
+before returning. Larger loads can take a while and use substantial space for
+both the database and WAL. Add `--smoke` to `load` for a much smaller dataset
+that exercises the runner quickly, not for estimating full-size throughput.
+`run` infers the load scale and gives each thread its own in-process SQL session
+and seeded stream. Threads are assigned home warehouses round-robin; use at
+least as many threads as warehouses to exercise all of them as home warehouses.
+The seed reproduces each thread's inputs, not its scheduling or the outcomes of
+concurrent transactions.
+
+The report shows completed and committed New-Orders per minute, the attempted
+mix, approximate p50/p95/p99 latency for completed requests by profile,
+intentional rollbacks, deadlocks, and skipped Delivery districts. Warm-up and
+attempts finishing after the measurement window are excluded. Deadlocks are
+counted, not retried. Other errors abort the run rather than produce a rate for
+an incomplete window. Delivery runs synchronously so it measures the database
+work, not queue acknowledgement. There is no terminal pacing or periodic
+checkpoint during `run`; the WAL can grow with the run length.
+
+For bottleneck hunting, compare one worker against increasing thread counts
+with the same load seed and on the same filesystem. Rising latency and deadlocks
+while committed throughput falls are a signal to investigate lock contention.
+To sample CPU or inspect I/O, profile the `run` process directly, not the loader
+or `cargo`. Set `CARGO_PROFILE_RELEASE_DEBUG=1` when building if profiling needs
+symbols. These are local stress measurements, not official TPC-C scores.
+
 ### Database file format
 
 Format version 15 reserves a common recovery trailer on each 4,096-byte
