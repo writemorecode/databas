@@ -2,9 +2,9 @@
 
 use crate::expression::{Column, Expr};
 use crate::relational::{
-    IndexSchema, IndexTupleRange, IndexValueRange, LockMode, RelationalResult,
-    StatementTransactionMode, TableId, TableKey, TableKeyBound, TableKeyRange, TableSchema,
-    TupleSchema, Value,
+    ForeignKeyDefinition, IndexSchema, IndexTupleRange, IndexValueRange, LockMode,
+    RelationalResult, StatementTransactionMode, TableId, TableKey, TableKeyBound, TableKeyRange,
+    TableSchema, TupleSchema, Value,
 };
 use crate::sql_parser::parser::stmt::select::Ordering;
 
@@ -178,8 +178,18 @@ pub struct SortTerm {
 }
 
 pub enum SchemaChange {
-    CreateTable { name: String, schema: TupleSchema, primary_key: Option<Vec<String>> },
-    CreateIndex { name: String, table: String, columns: Vec<String>, unique: bool },
+    CreateTable {
+        name: String,
+        schema: TupleSchema,
+        primary_key: Option<Vec<String>>,
+        foreign_keys: Vec<ForeignKeyDefinition>,
+    },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
     DropTable(String),
     DropIndex(String),
 }

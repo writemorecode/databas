@@ -1,0 +1,283 @@
+//! Immediate foreign key checks over the same physical transaction as the write.
+
+use std::ops::Bound;
+use std::rc::Rc;
+
+use super::{ResolvedTable, Statement};
+use crate::catalog::{ForeignKey, TableMeta};
+use crate::keys::{encode_declared_key, prefix_bound};
+use crate::records::{RowChange, decode_record, index_row_key, invalid_record, row_bounds};
+use crate::storage::{Direction, KeyBounds};
+use crate::tuple::{ValueRef, encode_index};
+use crate::{
+    CatalogId, ConstraintError, InvalidArgumentError, RelationalError, RelationalResult, Value,
+};
+
+impl Statement<'_> {
+    pub(super) fn check_foreign_keys(
+        &self,
+        table: &ResolvedTable,
+        row_key: &[u8],
+        change: RowChange<'_>,
+    ) -> RelationalResult<()> {
+        let keys = self.foreign_keys()?;
+        let id = table.table.schema.table_id;
+        let replacement = match change {
+            RowChange::Insert(values) | RowChange::Update(values) => Some(values),
+            RowChange::Delete => None,
+        };
+        if let Some(values) = replacement {
+            // MATCH SIMPLE: any NULL component makes this child row exempt.
+            for key in keys.iter().filter(|key| key.child == id) {
+                let needle = tuple(&table.table, row_key, values, &key.child_columns)?;
+                if needle.contains(&&Value::Null) {
+                    continue;
+                }
+                let parent = self.related_table(key.parent)?;
+                let proposed = (key.parent == id).then_some((row_key, values));
+                if !self.parent_exists(&parent, key, &needle, proposed)? {
+                    return Err(RelationalError::Constraint(
+                        ConstraintError::ForeignKeyMissingParent {
+                            child: table.table.schema.name.clone(),
+                            parent: parent.table.schema.name.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        if matches!(change, RowChange::Insert(_)) {
+            return Ok(());
+        }
+        self.check_parent_change(table, row_key, replacement, keys)
+    }
+
+    fn check_parent_change(
+        &self,
+        parent: &ResolvedTable,
+        row_key: &[u8],
+        replacement: Option<&[Value]>,
+        keys: &[ForeignKey],
+    ) -> RelationalResult<()> {
+        let table = &parent.table;
+        let id = table.schema.table_id;
+        let mut inbound = keys
+            .iter()
+            .filter(|key| {
+                // A declared primary key cannot change on update.
+                key.parent == id
+                    && !(replacement.is_some() && key.matches_primary_key(&table.schema))
+            })
+            .peekable();
+        if inbound.peek().is_none() {
+            return Ok(());
+        }
+        let old = self
+            .catalog
+            .read_tree(table.root)?
+            .get(row_key)?
+            .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
+        let old = decode_record(&table.schema, &old)?;
+        for key in inbound {
+            if !key.matches_primary_key(&table.schema) {
+                self.unique_parent_index(parent, key)?;
+            }
+            let needle = tuple(table, row_key, &old.values, &key.parent_columns)?;
+            // No child can reference a parent tuple with a NULL component.
+            if needle.contains(&&Value::Null) {
+                continue;
+            }
+            if let Some(values) = replacement
+                && tuple_matches(table, row_key, values, &key.parent_columns, &needle)?
+            {
+                continue;
+            }
+            let child = self.related_table(key.child)?;
+            // Ignore the old version of this row on a self-reference. The
+            // outgoing check above already accounted for any replacement row.
+            let exclude = (key.child == id).then_some(row_key);
+            if self.child_exists(&child, &key.child_columns, &needle, exclude)? {
+                return Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced {
+                    child: child.table.schema.name.clone(),
+                    parent: table.schema.name.clone(),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn foreign_keys(&self) -> RelationalResult<&[ForeignKey]> {
+        if let Some(keys) = self.foreign_keys.get() {
+            return Ok(keys);
+        }
+        // Ordinary statements load their relationships at lock admission. A
+        // DDL statement owns the catalog gate and can also see its own DDL.
+        debug_assert!(self.ddl);
+        let keys = self.catalog.foreign_keys()?;
+        Ok(self.foreign_keys.get_or_init(|| keys))
+    }
+
+    fn related_table(&self, id: CatalogId) -> RelationalResult<Rc<ResolvedTable>> {
+        if let Some(table) = self.tables.borrow().get(&id.into()) {
+            return Ok(Rc::clone(table));
+        }
+        Ok(self.remember(self.catalog.table_by_id(id)?))
+    }
+
+    fn unique_parent_index<'t>(
+        &self,
+        parent: &'t ResolvedTable,
+        key: &ForeignKey,
+    ) -> RelationalResult<&'t crate::catalog::IndexMeta> {
+        self.indexes(parent)?
+            .iter()
+            .find(|index| key.matches_unique_index(index))
+            .ok_or_else(ForeignKey::missing_parent_key)
+    }
+
+    fn parent_exists(
+        &self,
+        parent: &ResolvedTable,
+        key: &ForeignKey,
+        needle: &[&Value],
+        proposed: Option<(&[u8], &[Value])>,
+    ) -> RelationalResult<bool> {
+        let table = &parent.table;
+        let primary = key.matches_primary_key(&table.schema);
+        let unique = if primary { None } else { Some(self.unique_parent_index(parent, key)?) };
+        if let Some((row_key, values)) = proposed
+            && tuple_matches(table, row_key, values, &key.parent_columns, needle)?
+        {
+            return Ok(true);
+        }
+        // On a self-update the stored row cannot satisfy the outgoing check
+        // if its proposed parent tuple did not match.
+        let exclude = proposed.map(|(row_key, _)| row_key);
+        let fields = needle.iter().map(|&value| ValueRef::from(value));
+        if let Some(index) = unique {
+            // A non-NULL unique tuple has no locator suffix.
+            let encoded = encode_index(needle.len(), fields.map(Ok))?;
+            let Some(entry) = self.catalog.read_tree(index.root)?.get(&encoded)? else {
+                return Ok(false);
+            };
+            return Ok(exclude != Some(index_row_key(&table.schema, &entry)?));
+        }
+        let encoded = encode_declared_key(fields)?;
+        Ok(exclude != Some(encoded.as_slice())
+            && self.catalog.read_tree(table.root)?.get(&encoded)?.is_some())
+    }
+
+    fn child_exists(
+        &self,
+        child: &ResolvedTable,
+        columns: &[usize],
+        needle: &[&Value],
+        exclude: Option<&[u8]>,
+    ) -> RelationalResult<bool> {
+        let table = &child.table;
+        let primary = &table.schema.primary_key;
+        if let Some(values) = prefix_values(primary.iter().copied(), columns, needle) {
+            let tree = self.catalog.read_tree(table.root)?;
+            if values.len() == primary.len() {
+                let encoded = encode_declared_key(values.into_iter().map(ValueRef::from))?;
+                return Ok(exclude != Some(encoded.as_slice()) && tree.get(&encoded)?.is_some());
+            }
+            let mut scan =
+                tree.scan(tuple_prefix_bounds(primary.len(), &values)?, Direction::Forward);
+            while let Some(record) = scan.next_record()? {
+                if exclude != Some(record.key()) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        for index in self.indexes(child)? {
+            let ordinals = index.schema.columns.iter().map(|column| column.source_column_ordinal);
+            if let Some(values) = prefix_values(ordinals, columns, needle) {
+                let bounds = tuple_prefix_bounds(index.schema.columns.len(), &values)?;
+                let mut scan = self.catalog.read_tree(index.root)?.scan(bounds, Direction::Forward);
+                while let Some(entry) = scan.next_record()? {
+                    if exclude != Some(index_row_key(&table.schema, &entry)?) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        // No index covers the child tuple as a leading prefix.
+        let bounds = row_bounds(&table.schema, Bound::Unbounded, Bound::Unbounded);
+        let mut scan = self.catalog.read_tree(table.root)?.scan(bounds, Direction::Forward);
+        while let Some(record) = scan.next_record()? {
+            let key = record.key();
+            if exclude == Some(key) {
+                continue;
+            }
+            let row = decode_record(&table.schema, &record)?;
+            if tuple_matches(table, key, &row.values, columns, needle)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The leading key columns must cover the whole child tuple; their order may
+/// differ from that of the foreign key. Other columns must come after them.
+fn prefix_values<'a>(
+    key_columns: impl Iterator<Item = usize>,
+    columns: &[usize],
+    needle: &[&'a Value],
+) -> Option<Vec<&'a Value>> {
+    let prefix: Vec<_> = key_columns.take(columns.len()).collect();
+    let mut values = vec![None; columns.len()];
+    for (&column, &value) in columns.iter().zip(needle) {
+        values[prefix.iter().position(|&slot| slot == column)?] = Some(value);
+    }
+    values.into_iter().collect()
+}
+
+fn tuple_prefix_bounds(arity: usize, values: &[&Value]) -> RelationalResult<KeyBounds> {
+    let prefix = encode_index(arity, values.iter().map(|&value| Ok(ValueRef::from(value))))?;
+    Ok(KeyBounds::new(
+        prefix_bound(prefix.clone(), true, true)?,
+        prefix_bound(prefix, true, false)?,
+    ))
+}
+
+fn tuple<'a>(
+    table: &TableMeta,
+    key: &[u8],
+    values: &'a [Value],
+    columns: &[usize],
+) -> RelationalResult<Vec<&'a Value>> {
+    columns.iter().map(|&ordinal| column(table, key, values, ordinal)).collect()
+}
+
+fn tuple_matches(
+    table: &TableMeta,
+    key: &[u8],
+    values: &[Value],
+    columns: &[usize],
+    needle: &[&Value],
+) -> RelationalResult<bool> {
+    for (&ordinal, &expected) in columns.iter().zip(needle) {
+        if column(table, key, values, ordinal)? != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn column<'a>(
+    table: &TableMeta,
+    key: &[u8],
+    values: &'a [Value],
+    ordinal: usize,
+) -> RelationalResult<&'a Value> {
+    values.get(ordinal).ok_or_else(|| {
+        invalid_record(
+            &table.schema,
+            key,
+            format!("foreign key column ordinal {ordinal} is missing"),
+        )
+    })
+}

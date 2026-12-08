@@ -28,6 +28,18 @@ pub fn decode_record(table: &TableSchema, record: &Record) -> RelationalResult<R
     Ok(Row { locator: RowLocator { table_id: table.table_id, key: key.to_vec() }, values })
 }
 
+pub fn index_row_key<'a>(table: &TableSchema, entry: &'a Record) -> RelationalResult<&'a [u8]> {
+    let key = entry.value();
+    if !is_row_key(table, key) {
+        return Err(RelationalError::Corruption(CorruptionError {
+            component: CorruptionComponent::IndexEntry,
+            page_id: None,
+            kind: CorruptionKind::InvalidIndexRowLocator,
+        }));
+    }
+    Ok(key)
+}
+
 pub fn allocate_row_id(catalog: Catalog<'_>, table: &TableMeta) -> RelationalResult<[u8; 8]> {
     let transaction = catalog.transaction()?;
     let invalid = || {

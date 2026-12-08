@@ -165,6 +165,40 @@ client that understands them. Older clients can still query results containing
 only the original value types. The existing integer primary-key rules are
 unchanged.
 
+### Foreign keys
+
+Use a table-level declaration such as `FOREIGN KEY (customer_id) REFERENCES
+customers (id)` inside `CREATE TABLE`. A non-NULL child key must reference a
+parent visible in the same transaction. A NULL in any component exempts the
+row; omitting a `NULLABLE` column on insert stores NULL. Checks are immediate
+and row ordered: self-references and references to
+rows already inserted by the transaction work, but forward references within
+one multi-row insert do not. Failed statements roll back their row and index
+changes. A referenced parent key cannot be removed, and a parent table cannot
+be dropped while another table declares a reference to it. There are no
+cascades or deferred constraints.
+
+The referenced columns must match the complete declared primary key or a
+unique secondary index, in key order. A self-reference declared by `CREATE
+TABLE` must use its primary key because no secondary indexes exist yet. An
+update to a referenced unique key is restricted like a delete; an unchanged
+key does not need a child check. `DROP INDEX` is blocked if a foreign key would
+lose its last matching parent key, even when the child table is empty.
+Parent checks use exact key lookups. Child checks use the leading columns of
+a primary key or secondary index when those columns cover the foreign-key
+tuple in any order; otherwise they scan the child table.
+
+Foreign-key metadata adds a read-only `sys_foreign_keys` catalog on first use,
+without changing the page or WAL format. Files without foreign keys need no
+migration unless a user table already uses that name; it must be moved or
+removed before creating foreign keys. **Do not write to an FK-enabled file
+with an older binary.** Older versions do not enforce these constraints
+fully, or at all. The new engine writes a catalog marker on first use (or on
+opening an unmarked FK catalog from the initial implementation). Earlier
+catalog readers reject the marker rather than silently ignoring constraints.
+The marker remains after the last foreign key is dropped. `FOREIGN` and
+`REFERENCES` are SQL keywords.
+
 ### Query execution tests
 
 Use the query fixtures for SQL execution coverage. Run them with

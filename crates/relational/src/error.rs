@@ -61,6 +61,12 @@ pub enum ConstraintError {
     },
     #[error("column {column} accepts at most {width} characters, got {length}")]
     CharLength { column: String, width: u16, length: usize },
+    #[error("foreign key on {child} references missing row in {parent}")]
+    ForeignKeyMissingParent { child: String, parent: String },
+    #[error("foreign key on {child} still references {parent}")]
+    ForeignKeyReferenced { child: String, parent: String },
+    #[error("foreign key on {child} requires unique index {index}")]
+    ForeignKeyRequiresIndex { child: String, index: String },
 }
 
 /// Invalid argument supplied to a storage or relational operation.
@@ -106,6 +112,10 @@ pub enum InvalidArgumentError {
     InvalidColumnType { column: String, data_type: crate::DataType },
     #[error("invalid primary key for table {table}: {reason}")]
     InvalidPrimaryKey { table: String, reason: String },
+    #[error("invalid foreign key for table {table}: {reason}")]
+    InvalidForeignKey { table: String, reason: String },
+    #[error("reserved system table name: {name}")]
+    ReservedTableName { name: String },
     #[error("cannot update primary key column {column} on table {table}")]
     PrimaryKeyUpdate { table: String, column: String },
 }

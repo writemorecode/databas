@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use super::foreign_keys;
 use crate::tuple::{ValueRef, encode_refs};
 use crate::{CatalogId, DataType, Decimal, PageId};
 
@@ -27,6 +28,10 @@ pub const SYS_COLUMNS_TABLE_ID: CatalogId = 3;
 const SYS_TABLES_NAME: &str = "sys_tables";
 const SYS_INDEXES_NAME: &str = "sys_indexes";
 const SYS_COLUMNS_NAME: &str = "sys_columns";
+
+// Only the reserved FK catalog row carries this field. Pre-FK engines
+// decode all table entries at open and reject a non-ordinal trailing field.
+const FOREIGN_KEY_MARKER: &str = "requires_foreign_keys";
 
 /// Kind of schema object described by a row in `sys_columns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +114,8 @@ pub struct TableCatalogRow {
     pub root_page_id: PageId,
     /// Private trailing fields for composite-key order. Legacy tuples omit them.
     pub primary_key_order: Vec<usize>,
+    /// Whether the reserved FK catalog row carries the old-writer guard.
+    pub foreign_key_marker: bool,
 }
 
 /// Decoded row from `sys_indexes`.
@@ -183,6 +190,10 @@ pub enum CatalogError {
     InvalidDataType { actual: i32 },
     /// A `sys_columns.object_kind` tag is not recognized.
     UnknownObjectKind { actual: i32 },
+    /// A foreign key column pair does not match the catalog format.
+    InvalidForeignKeyColumn,
+    /// The reserved foreign key catalog ID has an unexpected table entry.
+    InvalidForeignKeyCatalog,
 }
 
 impl fmt::Display for CatalogError {
@@ -198,6 +209,8 @@ impl fmt::Display for CatalogError {
             Self::UnknownObjectKind { actual } => {
                 write!(f, "invalid catalog object kind {actual}")
             }
+            Self::InvalidForeignKeyColumn => write!(f, "invalid foreign key column pair"),
+            Self::InvalidForeignKeyCatalog => write!(f, "invalid foreign key catalog entry"),
         }
     }
 }
@@ -215,6 +228,10 @@ impl TableCatalogRow {
             ValueRef::String(&self.name),
             ValueRef::UnsignedInteger(self.root_page_id),
         ];
+        if self.foreign_key_marker {
+            let [id, name, root] = values;
+            return encode_refs(&[id, name, root, ValueRef::String(FOREIGN_KEY_MARKER)]);
+        }
         if self.primary_key_order.is_empty() {
             return encode_refs(&values);
         }
@@ -227,10 +244,30 @@ impl TableCatalogRow {
 
     /// Decodes a `sys_tables` storage tuple with optional private fields.
     pub fn decode(tuple: &[ValueRef<'_>]) -> Result<Self, CatalogError> {
+        let table_id = expect_integer(tuple, 0)?;
+        let name = expect_string(tuple, 1)?.to_owned();
+        let root_page_id = expect_unsigned(tuple, 2)?;
+        if table_id == foreign_keys::TABLE_ID {
+            if name != foreign_keys::TABLE_NAME {
+                return Err(CatalogError::InvalidForeignKeyCatalog);
+            }
+            let foreign_key_marker = match &tuple[Self::VISIBLE_FIELDS..] {
+                [] => false, // Unmarked catalogs from the initial FK implementation.
+                [ValueRef::String(FOREIGN_KEY_MARKER)] => true,
+                _ => return Err(CatalogError::InvalidForeignKeyCatalog),
+            };
+            return Ok(Self {
+                table_id,
+                name,
+                root_page_id,
+                primary_key_order: Vec::new(),
+                foreign_key_marker,
+            });
+        }
         Ok(Self {
-            table_id: expect_integer(tuple, 0)?,
-            name: expect_string(tuple, 1)?.to_owned(),
-            root_page_id: expect_unsigned(tuple, 2)?,
+            table_id,
+            name,
+            root_page_id,
             primary_key_order: (Self::VISIBLE_FIELDS..tuple.len())
                 .map(|index| {
                     usize::try_from(expect_unsigned(tuple, index)?).map_err(|_out_of_range| {
@@ -238,6 +275,7 @@ impl TableCatalogRow {
                     })
                 })
                 .collect::<Result<_, _>>()?,
+            foreign_key_marker: false,
         })
     }
 }

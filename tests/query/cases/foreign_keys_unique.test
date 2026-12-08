@@ -1,0 +1,128 @@
+case composite_unique_foreign_keys_restrict_updates_with_and_without_a_child_prefix_index
+sql
+  CREATE TABLE parent (id INT PRIMARY KEY, code INT NULLABLE, region TEXT, label TEXT);
+  CREATE UNIQUE INDEX parent_key ON parent (region, code);
+  CREATE TABLE child (id INT PRIMARY KEY, pid INT NULLABLE, pregion TEXT NULLABLE, FOREIGN KEY (pregion, pid) REFERENCES parent (region, code));
+  CREATE INDEX child_key ON child (pid, pregion, id);
+  BEGIN;
+  INSERT INTO parent (id, code, region, label) VALUES (1, 10, 'east', 'unused'), (2, 20, 'east', 'used'), (3, 20, 'eastern', 'nearby');
+  INSERT INTO parent (id, region, label) VALUES (4, 'east', 'null'), (5, 'east', 'null too');
+  INSERT INTO child (id, pid, pregion) VALUES (1, 20, 'east'), (2, 20, 'east');
+  INSERT INTO child (id, pregion) VALUES (3, 'east');
+  UPDATE parent SET label = 'renamed', code = 20 WHERE id == 2;
+expect affected 1
+
+sql
+  INSERT INTO child (id, pid, pregion) VALUES (4, 10, 'eastern');
+expect execution error
+  storage error: constraint violation: foreign key on child references missing row in parent
+
+sql
+  UPDATE parent SET code = code + 100 WHERE id <= 2;
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent
+
+sql
+  SELECT id, code FROM parent WHERE id <= 2 ORDER BY id;
+expect rows
+  ["id", "code"]
+  [1, 10]
+  [2, 20]
+
+sql
+  INSERT INTO child (id, pid, pregion) VALUES (4, 110, 'east');
+expect execution error
+  storage error: constraint violation: foreign key on child references missing row in parent
+
+sql
+  INSERT INTO child (id, pid, pregion) VALUES (4, 10, 'east');
+  DELETE FROM parent WHERE id >= 3;
+expect affected 3
+
+sql
+  DROP INDEX child_key;
+  UPDATE parent SET code = 21 WHERE id == 2;
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent
+
+sql
+  DELETE FROM child WHERE id <= 2;
+  UPDATE parent SET code = 21 WHERE id == 2;
+  INSERT INTO child (id, pid, pregion) VALUES (5, 21, 'east');
+  COMMIT;
+expect command
+
+case drop_index_preserves_the_last_matching_unique_parent_key
+sql
+  CREATE TABLE parent (a INT, b TEXT, c INT);
+  CREATE UNIQUE INDEX key_ab ON parent (a, b);
+  CREATE UNIQUE INDEX key_ba ON parent (b, a);
+  CREATE UNIQUE INDEX key_abc ON parent (a, b, c);
+  CREATE INDEX nonunique_ab ON parent (a, b);
+expect schema
+
+sql
+  CREATE TABLE bad (x INT, FOREIGN KEY (x) REFERENCES parent (a));
+expect execution error
+  storage error: invalid argument: invalid foreign key for table bad: referenced columns must match the declared primary key or a unique index
+
+sql
+  CREATE TABLE child (x INT, y TEXT, FOREIGN KEY (x, y) REFERENCES parent (a, b));
+  DROP INDEX key_ab;
+expect execution error
+  storage error: constraint violation: foreign key on child requires unique index key_ab
+
+sql
+  CREATE UNIQUE INDEX alternate_ab ON parent (a, b);
+  BEGIN;
+  DROP INDEX key_ab;
+  DROP INDEX alternate_ab;
+expect execution error
+  storage error: constraint violation: foreign key on child requires unique index alternate_ab
+
+sql
+  ROLLBACK;
+  DROP INDEX alternate_ab;
+  INSERT INTO parent (a, b, c) VALUES (1, 'a', 2);
+  INSERT INTO child (x, y) VALUES (1, 'a');
+  CREATE UNIQUE INDEX replacement_ab ON parent (a, b);
+  DROP INDEX key_ab;
+  INSERT INTO child (x, y) VALUES (1, 'a');
+expect affected 1
+
+sql
+  DROP TABLE child;
+  DROP INDEX replacement_ab;
+expect schema
+
+case primary_key_can_back_a_reference_after_dropping_a_redundant_unique_index
+sql
+  CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b));
+  CREATE UNIQUE INDEX redundant ON parent (a, b);
+  CREATE TABLE child (x INT, y TEXT, FOREIGN KEY (x, y) REFERENCES parent (a, b), PRIMARY KEY (y, x, seq), seq INT);
+  DROP INDEX redundant;
+  INSERT INTO parent (a, b) VALUES (1, 'a'), (2, 'b');
+  INSERT INTO child (x, y, seq) VALUES (1, 'a', 1), (1, 'a', 2);
+  DELETE FROM parent WHERE a == 2;
+expect affected 1
+
+sql
+  DELETE FROM parent WHERE a == 1;
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent
+
+case child_restrict_uses_a_unique_tuple_without_a_locator_suffix
+sql
+  CREATE TABLE parent (code TEXT NULLABLE);
+  CREATE UNIQUE INDEX parent_code ON parent (code);
+  CREATE TABLE child (code TEXT NULLABLE, FOREIGN KEY (code) REFERENCES parent (code));
+  CREATE UNIQUE INDEX child_code ON child (code);
+  INSERT INTO parent (code) VALUES ('code'), ('code-longer');
+  INSERT INTO child (code) VALUES ('code-longer');
+  UPDATE parent SET code = 'new' WHERE code == 'code';
+expect affected 1
+
+sql
+  UPDATE parent SET code = 'newer' WHERE code == 'code-longer';
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent

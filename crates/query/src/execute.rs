@@ -35,13 +35,16 @@ pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
         }
         Plan::Schema(change) => {
             match change {
-                SchemaChange::CreateTable { name, schema, primary_key } => {
-                    if let Some(columns) = primary_key {
-                        let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
-                        statement.create_table_with_primary_key(&name, schema, &columns)?;
-                    } else {
-                        statement.create_table(&name, schema)?;
-                    }
+                SchemaChange::CreateTable { name, schema, primary_key, foreign_keys } => {
+                    let columns = primary_key
+                        .as_ref()
+                        .map(|columns| columns.iter().map(String::as_str).collect::<Vec<_>>());
+                    statement.create_table_with_keys(
+                        &name,
+                        schema,
+                        columns.as_deref(),
+                        &foreign_keys,
+                    )?;
                 }
                 SchemaChange::CreateIndex { name, table, columns, unique } => {
                     let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
