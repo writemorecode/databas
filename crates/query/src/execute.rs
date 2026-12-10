@@ -231,7 +231,7 @@ fn mutate(
             let count = rows.len();
             let mut replacements = Vec::with_capacity(assignments.len());
             for row in rows {
-                let Row { locator, mut values } = row?;
+                let Row { locator, values } = row?;
                 // Every assignment reads the original row, not the result of
                 // an earlier assignment in this SET list.
                 for assignment in &assignments {
@@ -244,12 +244,10 @@ fn mutate(
                             len: values.len(),
                         });
                     }
-                    replacements.push(value);
+                    replacements.push((column.slot, value));
                 }
-                for (assignment, value) in assignments.iter().zip(replacements.drain(..)) {
-                    values[assignment.column.slot] = value;
-                }
-                statement.update_row(table, &locator, &values)?;
+                statement.update_row_columns(table, &locator, &replacements)?;
+                replacements.clear();
             }
             count
         }

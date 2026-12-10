@@ -22,6 +22,15 @@ use crate::{
 
 mod foreign_keys;
 
+/// The only writes permitted inside a mutation statement. Update columns are
+/// zero-based row ordinals; primary key columns are never writable on update.
+#[derive(Debug)]
+pub enum MutationAccess {
+    Insert,
+    Update(Vec<usize>),
+    Delete,
+}
+
 struct ResolvedTable {
     table: TableMeta,
     indexes: OnceCell<Vec<IndexMeta>>,
@@ -35,6 +44,7 @@ pub struct Statement<'db> {
     catalog: Catalog<'db>,
     ddl: bool,
     access: BTreeMap<TableId, LockMode>,
+    mutation: Option<MutationAccess>,
     foreign_keys: OnceCell<Vec<ForeignKey>>,
     tables: RefCell<HashMap<TableId, Rc<ResolvedTable>>>,
 }
@@ -44,12 +54,14 @@ impl<'db> Statement<'db> {
         transaction: &'db Transaction,
         ddl: bool,
         access: BTreeMap<TableId, LockMode>,
+        mutation: Option<MutationAccess>,
         foreign_keys: Vec<ForeignKey>,
     ) -> Self {
         Self {
             catalog: Catalog::in_transaction(transaction),
             ddl,
             access,
+            mutation,
             foreign_keys: if ddl { OnceCell::new() } else { OnceCell::from(foreign_keys) },
             tables: RefCell::default(),
         }
@@ -298,7 +310,8 @@ impl<'db> Statement<'db> {
 
     /// Inserts a row using its declared primary key or a new transactional row ID.
     pub fn insert(&self, table: &TableSchema, values: &[Value]) -> RelationalResult<()> {
-        let table = self.authorize(table, LockMode::Exclusive)?;
+        let table =
+            self.authorize_mutation(table, |access| matches!(access, MutationAccess::Insert))?;
         let schema = &table.table.schema;
         let values = prepare_row(schema, values)?;
         let key = if schema.primary_key.is_empty() {
@@ -325,25 +338,65 @@ impl<'db> Statement<'db> {
     }
 
     /// Replaces a row found by a scan. Its row ID or declared key cannot change.
+    /// A mutation statement with limited update access must use
+    /// [`Self::update_row_columns`] instead.
     pub fn update_row(
         &self,
         table: &TableSchema,
         locator: &RowLocator,
         values: &[Value],
     ) -> RelationalResult<()> {
-        let table = self.authorize(table, LockMode::Exclusive)?;
+        let table = self.authorize_mutation(table, |_| false)?;
+        let key = locator_key(&table.table.schema, locator)?;
+        self.replace_row(&table, key, values)
+    }
+
+    /// Sets only the specified columns, taking all other values from the
+    /// current stored row. A mutation statement must have declared each slot.
+    pub fn update_row_columns(
+        &self,
+        table: &TableSchema,
+        locator: &RowLocator,
+        assignments: &[(usize, Value)],
+    ) -> RelationalResult<()> {
+        let table = self.authorize_mutation(table, |access| match access {
+            MutationAccess::Update(slots) => assignments
+                .iter()
+                .all(|(slot, _)| slots.contains(slot) && !table.primary_key.contains(slot)),
+            _ => false,
+        })?;
         let schema = &table.table.schema;
         let key = locator_key(schema, locator)?;
+        let mut row = self.read_row(&table, key)?;
+        for (slot, value) in assignments {
+            let target = row.values.get_mut(*slot).ok_or_else(|| write_not_declared(schema))?;
+            *target = value.clone();
+        }
+        self.replace_row(&table, key, &row.values)
+    }
+
+    fn read_row(&self, table: &ResolvedTable, key: &[u8]) -> RelationalResult<Row> {
+        let record = self
+            .catalog
+            .read_tree(table.table.root)?
+            .get(key)?
+            .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
+        decode_record(&table.table.schema, &record)
+    }
+
+    fn replace_row(
+        &self,
+        table: &ResolvedTable,
+        key: &[u8],
+        values: &[Value],
+    ) -> RelationalResult<()> {
+        let schema = &table.table.schema;
         let values = prepare_row(schema, values)?;
         if !schema.primary_key.is_empty() && declared_key(schema, &values)? != key {
             let slot = if let [slot] = schema.primary_key.as_slice() {
                 *slot
             } else {
-                let record =
-                    self.catalog.read_tree(table.table.root)?.get(key)?.ok_or(
-                        RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound),
-                    )?;
-                let old = decode_record(schema, &record)?;
+                let old = self.read_row(table, key)?;
                 schema
                     .primary_key
                     .iter()
@@ -356,12 +409,13 @@ impl<'db> Statement<'db> {
                 column: schema.row.columns[slot].name.clone(),
             }));
         }
-        self.change_row(&table, key, RowChange::Update(&values))
+        self.change_row(table, key, RowChange::Update(&values))
     }
 
     /// Deletes a row found by a scan.
     pub fn delete_row(&self, table: &TableSchema, locator: &RowLocator) -> RelationalResult<()> {
-        let table = self.authorize(table, LockMode::Exclusive)?;
+        let table =
+            self.authorize_mutation(table, |access| matches!(access, MutationAccess::Delete))?;
         let key = locator_key(&table.table.schema, locator)?;
         self.change_row(&table, key, RowChange::Delete)
     }
@@ -426,6 +480,18 @@ impl<'db> Statement<'db> {
         Ok(table)
     }
 
+    fn authorize_mutation(
+        &self,
+        schema: &TableSchema,
+        allows: impl FnOnce(&MutationAccess) -> bool,
+    ) -> RelationalResult<Rc<ResolvedTable>> {
+        let table = self.authorize(schema, LockMode::Exclusive)?;
+        if self.mutation.as_ref().is_some_and(|access| !allows(access)) {
+            return Err(write_not_declared(schema));
+        }
+        Ok(table)
+    }
+
     fn indexes<'t>(&self, table: &'t ResolvedTable) -> RelationalResult<&'t [IndexMeta]> {
         if let Some(indexes) = table.indexes.get() {
             return Ok(indexes);
@@ -435,6 +501,11 @@ impl<'db> Statement<'db> {
             move || indexes
         }))
     }
+}
+
+fn write_not_declared(table: &TableSchema) -> RelationalError {
+    LockError::AccessNotDeclared { table_id: table.table_id.into(), requested: LockMode::Exclusive }
+        .into()
 }
 
 fn require_integer_key(table: &TableSchema) -> RelationalResult<()> {

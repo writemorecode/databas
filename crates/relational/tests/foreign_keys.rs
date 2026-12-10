@@ -4,9 +4,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use databas_relational::{
-    ConstraintError, DataType, Database, ForeignKeyDefinition, LockError, LockMode,
+    ConstraintError, DataType, Database, ForeignKeyDefinition, LockError, LockMode, MutationAccess,
     RelationalError, RelationalResult, ScanDirection::Forward, Statement,
-    StatementTransactionMode as Mode, TableSchema, TupleSchema,
+    StatementTransactionMode as Mode, TableSchema, TupleSchema, Value,
 };
 
 mod support;
@@ -116,6 +116,46 @@ fn implicit_foreign_key_locks_do_not_grant_direct_access() -> RelationalResult<(
             if table_id == parent.table_id.into()
     ));
     Ok(())
+}
+
+#[test]
+fn limited_update_cannot_write_undeclared_columns_or_use_another_mutation() -> RelationalResult<()>
+{
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+    let (parent, child) = create_pair(db, ParentKey::UniqueIndex)?;
+    let values = row(7, "east");
+    db.transact(Mode::Ordinary, &locks(&parent, LockMode::Exclusive), |s| {
+        s.insert(&parent, &values)
+    })?;
+    db.transact(Mode::Ordinary, &locks(&child, LockMode::Exclusive), |s| {
+        s.insert(&child, &values)
+    })?;
+
+    let mut tx = db.begin(Mode::Ordinary)?;
+    tx.mutation_statement(child.table_id, MutationAccess::Update(vec![1]), |s| {
+        let target =
+            s.table_scan(&child, Default::default(), Forward)?.next().transpose()?.unwrap();
+        let locator = &target.locator;
+        let denied = [
+            s.insert(&child, &values),
+            s.delete_row(&child, locator),
+            s.update_row(&child, locator, &values),
+            s.update_row_columns(&child, locator, &[(0, Value::Integer(99))]),
+        ];
+        for result in denied {
+            assert!(matches!(
+                result,
+                Err(RelationalError::Lock(LockError::AccessNotDeclared { .. }))
+            ));
+        }
+        s.update_row_columns(&child, locator, &[(1, Value::Null)])?;
+        let actual =
+            s.table_scan(&child, Default::default(), Forward)?.next().transpose()?.unwrap();
+        assert_eq!(actual.values, [Value::Integer(7), Value::Null]);
+        Ok::<_, RelationalError>(())
+    })?;
+    tx.commit()
 }
 
 #[test]

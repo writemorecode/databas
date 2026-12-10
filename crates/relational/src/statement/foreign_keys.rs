@@ -3,15 +3,31 @@
 use std::ops::Bound;
 use std::rc::Rc;
 
-use super::{ResolvedTable, Statement};
+use super::{MutationAccess, ResolvedTable, Statement};
 use crate::catalog::{ForeignKey, TableMeta};
 use crate::keys::{encode_declared_key, prefix_bound};
 use crate::records::{RowChange, decode_record, index_row_key, invalid_record, row_bounds};
 use crate::storage::{Direction, KeyBounds};
 use crate::tuple::{ValueRef, encode_index};
-use crate::{
-    CatalogId, ConstraintError, InvalidArgumentError, RelationalError, RelationalResult, Value,
-};
+use crate::{CatalogId, ConstraintError, RelationalError, RelationalResult, Value};
+
+impl MutationAccess {
+    pub(crate) fn checks_child(&self, key: &ForeignKey) -> bool {
+        match self {
+            Self::Insert => true,
+            Self::Update(slots) => key.child_columns.iter().any(|slot| slots.contains(slot)),
+            Self::Delete => false,
+        }
+    }
+
+    pub(crate) fn checks_parent(&self, key: &ForeignKey) -> bool {
+        match self {
+            Self::Insert => false,
+            Self::Update(slots) => key.parent_columns.iter().any(|slot| slots.contains(slot)),
+            Self::Delete => true,
+        }
+    }
+}
 
 impl Statement<'_> {
     pub(super) fn check_foreign_keys(
@@ -28,7 +44,7 @@ impl Statement<'_> {
         };
         if let Some(values) = replacement {
             // MATCH SIMPLE: any NULL component makes this child row exempt.
-            for key in keys.iter().filter(|key| key.child == id) {
+            for key in keys.iter().filter(|key| self.checks_child(key, id)) {
                 let needle = tuple(&table.table, row_key, values, &key.child_columns)?;
                 if needle.contains(&&Value::Null) {
                     continue;
@@ -65,18 +81,14 @@ impl Statement<'_> {
             .filter(|key| {
                 // A declared primary key cannot change on update.
                 key.parent == id
+                    && self.mutation.as_ref().is_none_or(|access| access.checks_parent(key))
                     && !(replacement.is_some() && key.matches_primary_key(&table.schema))
             })
             .peekable();
         if inbound.peek().is_none() {
             return Ok(());
         }
-        let old = self
-            .catalog
-            .read_tree(table.root)?
-            .get(row_key)?
-            .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
-        let old = decode_record(&table.schema, &old)?;
+        let old = self.read_row(parent, row_key)?;
         for key in inbound {
             if !key.matches_primary_key(&table.schema) {
                 self.unique_parent_index(parent, key)?;
@@ -92,9 +104,12 @@ impl Statement<'_> {
                 continue;
             }
             let child = self.related_table(key.child)?;
-            // Ignore the old version of this row on a self-reference. The
-            // outgoing check above already accounted for any replacement row.
-            let exclude = (key.child == id).then_some(row_key);
+            // Ignore the old version of this row only if it is being deleted
+            // or its replacement was checked as a child. Otherwise its child
+            // tuple is unchanged and can still reference the old parent key.
+            let exclude = (key.child == id
+                && (replacement.is_none() || self.checks_child(key, id)))
+            .then_some(row_key);
             if self.child_exists(&child, &key.child_columns, &needle, exclude)? {
                 return Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced {
                     child: child.table.schema.name.clone(),
@@ -103,6 +118,10 @@ impl Statement<'_> {
             }
         }
         Ok(())
+    }
+
+    fn checks_child(&self, key: &ForeignKey, id: CatalogId) -> bool {
+        key.child == id && self.mutation.as_ref().is_none_or(|access| access.checks_child(key))
     }
 
     fn foreign_keys(&self) -> RelationalResult<&[ForeignKey]> {

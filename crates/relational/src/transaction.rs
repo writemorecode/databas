@@ -7,8 +7,8 @@ use crate::catalog::Catalog;
 use crate::error::{InternalError, InvariantViolation};
 use crate::storage::{Savepoint, Transaction, TransactionStatus, error::StorageResult};
 use crate::{
-    Database, LockMode, RelationalError, RelationalResult, Statement, StatementTransactionMode,
-    TableId, TxnId,
+    CatalogId, Database, LockMode, MutationAccess, RelationalError, RelationalResult, Statement,
+    StatementTransactionMode, TableId, TxnId,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +75,36 @@ impl<'db> ActiveTransaction<'db> {
         tables: &[(TableId, LockMode)],
         work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.run_statement(mode, tables, None, work)
+    }
+
+    /// Runs one ordinary statement that may read and perform only the declared
+    /// kind of mutation on one table. Limited updates must use
+    /// [`Statement::update_row_columns`] with declared, non-primary-key slots.
+    /// Only foreign keys that this mutation can affect add shared locks; those
+    /// locks do not grant the callback direct access to other tables.
+    /// Atomicity and lock lifetime are the same as in [`Self::statement`].
+    pub fn mutation_statement<T, E: From<RelationalError>>(
+        &mut self,
+        table: CatalogId,
+        mutation: MutationAccess,
+        work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.run_statement(
+            StatementTransactionMode::Ordinary,
+            &[(table.into(), LockMode::Exclusive)],
+            Some((table, mutation)),
+            work,
+        )
+    }
+
+    fn run_statement<T, E: From<RelationalError>>(
+        &mut self,
+        mode: StatementTransactionMode,
+        tables: &[(TableId, LockMode)],
+        mut mutation: Option<(CatalogId, MutationAccess)>,
+        work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.require_usable()?;
         let ddl = mode == StatementTransactionMode::Ddl;
         if ddl {
@@ -88,11 +118,21 @@ impl<'db> ActiveTransaction<'db> {
         // relationships cannot change between discovery and lock admission.
         let mut requests = access.clone();
         let foreign_keys = if !ddl && access.values().any(|mode| *mode == LockMode::Exclusive) {
-            let mut keys = Catalog::in_transaction(&self.physical).foreign_keys()?;
+            let catalog = Catalog::in_transaction(&self.physical);
+            let mut keys = catalog.foreign_keys()?;
+            if let Some((table, MutationAccess::Update(slots))) = &mut mutation
+                && keys.iter().any(|key| key.child == *table || key.parent == *table)
+            {
+                let schema = catalog.table_by_id(*table)?.schema;
+                slots.retain(|slot| !schema.primary_key.contains(slot));
+            }
+            let scope = mutation.as_ref().map(|(_, access)| access);
             keys.retain(|key| {
                 let (child, parent) = (key.child.into(), key.parent.into());
-                let write_child = access.get(&child) == Some(&LockMode::Exclusive);
-                let write_parent = access.get(&parent) == Some(&LockMode::Exclusive);
+                let write_child = access.get(&child) == Some(&LockMode::Exclusive)
+                    && scope.is_none_or(|access| access.checks_child(key));
+                let write_parent = access.get(&parent) == Some(&LockMode::Exclusive)
+                    && scope.is_none_or(|access| access.checks_parent(key));
                 if write_child {
                     requests.entry(parent).or_insert(LockMode::Shared);
                 }
@@ -113,7 +153,8 @@ impl<'db> ActiveTransaction<'db> {
         }
         let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
         let result = {
-            let mut statement = Statement::new(&self.physical, ddl, access, foreign_keys);
+            let mutation = mutation.map(|(_, access)| access);
+            let mut statement = Statement::new(&self.physical, ddl, access, mutation, foreign_keys);
             catch_unwind(AssertUnwindSafe(|| work(&mut statement)))
         };
         match result {

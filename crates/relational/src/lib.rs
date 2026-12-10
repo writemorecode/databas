@@ -57,7 +57,7 @@ pub use lock_manager::{LockError, LockMode, TableId, TableLockStats};
 pub use schema::{
     ColumnSchema, DataType, IndexColumnSchema, IndexSchema, TableSchema, TupleSchema,
 };
-pub use statement::Statement;
+pub use statement::{MutationAccess, Statement};
 pub use storage::{CheckpointOutcome, PageId, TxnId};
 pub use timestamp::{Timestamp, TimestampError};
 pub use transaction::ActiveTransaction;

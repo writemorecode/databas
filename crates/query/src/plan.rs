@@ -2,9 +2,9 @@
 
 use crate::expression::{Column, Expr};
 use crate::relational::{
-    ForeignKeyDefinition, IndexSchema, IndexTupleRange, IndexValueRange, LockMode,
-    RelationalResult, StatementTransactionMode, TableId, TableKey, TableKeyBound, TableKeyRange,
-    TableSchema, TupleSchema, Value,
+    CatalogId, ForeignKeyDefinition, IndexSchema, IndexTupleRange, IndexValueRange, LockMode,
+    MutationAccess, RelationalResult, StatementTransactionMode, TableId, TableKey, TableKeyBound,
+    TableKeyRange, TableSchema, TupleSchema, Value,
 };
 use crate::sql_parser::parser::stmt::select::Ordering;
 
@@ -37,10 +37,23 @@ impl Plan {
                     .map(|table| (table.table_id.into(), LockMode::Shared))
                     .collect()
             }
-            Self::Insert { table, .. } | Self::Mutate { table, .. } => {
-                vec![(table.table_id.into(), LockMode::Exclusive)]
-            }
             _ => Vec::new(),
+        }
+    }
+
+    pub fn mutation_access(&self) -> Option<(CatalogId, MutationAccess)> {
+        match self {
+            Self::Insert { table, .. } => Some((table.table_id, MutationAccess::Insert)),
+            Self::Mutate { table, mutation, .. } => {
+                let access = match mutation {
+                    Mutation::Delete => MutationAccess::Delete,
+                    Mutation::Update(assignments) => MutationAccess::Update(
+                        assignments.iter().map(|assignment| assignment.column.slot).collect(),
+                    ),
+                };
+                Some((table.table_id, access))
+            }
+            _ => None,
         }
     }
 }

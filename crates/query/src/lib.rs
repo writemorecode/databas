@@ -62,7 +62,15 @@ pub fn execute_with_params(
     params: &[Value],
 ) -> Result<QueryOutput, QueryError> {
     let plan = bind::compile(database, statement, params)?;
-    database.transact(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
+    let mut transaction = database.begin(plan.mode())?;
+    let result = execute_plan(&mut transaction, plan).and_then(|output| {
+        transaction.commit()?;
+        Ok(output)
+    });
+    if result.is_err() {
+        transaction.close()?;
+    }
+    result
 }
 
 /// Executes one statement inside an existing transaction. A failed mutation
@@ -83,5 +91,16 @@ pub fn execute_in_with_params(
     params: &[Value],
 ) -> Result<QueryOutput, QueryError> {
     let plan = bind::compile(transaction.database(), statement, params)?;
-    transaction.statement(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
+    execute_plan(transaction, plan)
+}
+
+fn execute_plan(
+    transaction: &mut ActiveTransaction<'_>,
+    plan: plan::Plan,
+) -> Result<QueryOutput, QueryError> {
+    if let Some((table, mutation)) = plan.mutation_access() {
+        transaction.mutation_statement(table, mutation, |access| Ok(execute::run(plan, access)?))
+    } else {
+        transaction.statement(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
+    }
 }
