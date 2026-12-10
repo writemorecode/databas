@@ -1,0 +1,161 @@
+case new_order_looks_up_item_and_stock_by_full_keys
+sql
+  CREATE TABLE item (i_id INT PRIMARY KEY, i_price DECIMAL(5,2));
+  CREATE TABLE stock (s_w_id INT, s_i_id INT, s_quantity INT, s_dist_01 CHAR(24), PRIMARY KEY (s_w_id, s_i_id));
+  INSERT INTO item (i_id, i_price) VALUES (10, 2.50), (20, 3.75);
+  INSERT INTO stock (s_w_id, s_i_id, s_quantity, s_dist_01) VALUES
+    (1, 10, 25, 'a'), (2, 10, 12, 'b'), (2, 20, 4, 'c');
+expect ok
+
+sql
+  EXPLAIN SELECT i.i_price, s.s_quantity, s.s_dist_01
+    FROM item AS i JOIN stock AS s ON s.s_i_id = i.i_id
+    WHERE i.i_id = $1 AND s.s_w_id = $2;
+params
+  10
+  2
+expect plan
+  Project expressions=[i.i_price, s.s_quantity, s.s_dist_01]
+  `- Filter predicate=((i.i_id == 10) AND (s.s_w_id == 2))
+     `- NestedLoopJoin type=inner table=stock qualifier=s inner=PrimaryKeyLookup columns=[s_w_id, s_i_id] prefix=[s.s_w_id == 2, s.s_i_id == i.i_id] next=[] on=(s.s_i_id == i.i_id)
+        `- PrimaryKeyRangeScan table=item range=[lower=10 inclusive upper=10 inclusive] direction=ASC
+
+sql
+  SELECT i.i_price, s.s_quantity, s.s_dist_01
+    FROM item AS i JOIN stock AS s ON s.s_i_id = i.i_id
+    WHERE i.i_id = $1 AND s.s_w_id = $2;
+params
+  10
+  2
+expect rows
+  ["i_price", "s_quantity", "s_dist_01"]
+  [2.50d, 12, CHAR "b                       "]
+
+sql
+  SELECT i.i_price, s.s_quantity, s.s_dist_01
+    FROM item AS i JOIN stock AS s ON s.s_i_id = i.i_id
+    WHERE i.i_id = $1 AND s.s_w_id = $2;
+params
+  99
+  2
+expect rows
+  ["i_price", "s_quantity", "s_dist_01"]
+
+# With no item point bound, retain the swap and don't apply item slots to stock.
+sql
+  EXPLAIN SELECT s.s_quantity FROM item AS i JOIN stock AS s ON s.s_i_id = i.i_id
+    WHERE i.i_id > 10 AND s.s_w_id = 2;
+expect plan
+  Project expressions=[s.s_quantity]
+  `- Filter predicate=((i.i_id > 10) AND (s.s_w_id == 2))
+     `- NestedLoopJoin type=inner table=item qualifier=i inner=PrimaryKeyLookup probe=[i.i_id == s.s_i_id] on=(s.s_i_id == i.i_id)
+        `- FullTableScan table=stock
+
+# An error before the warehouse guard must still be evaluated at warehouse 1.
+sql
+  SELECT i.i_price FROM item AS i JOIN stock AS s ON s.s_i_id = i.i_id
+    WHERE i.i_id = 10 AND 10 / (s.s_w_id - 1) > 0 AND s.s_w_id = 2;
+expect rows
+  ["i_price"]
+  error: division by zero
+  [2.50d]
+
+case stock_level_scans_the_district_order_window_and_probes_stock
+sql
+  CREATE TABLE order_line (ol_w_id INT, ol_d_id INT, ol_o_id INT, ol_number INT, ol_i_id INT,
+    PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number));
+  CREATE TABLE stock (s_w_id INT, s_i_id INT, s_quantity INT, PRIMARY KEY (s_w_id, s_i_id));
+  INSERT INTO order_line (ol_w_id, ol_d_id, ol_o_id, ol_number, ol_i_id) VALUES
+    (1, 2, 14, 1, 200), (1, 2, 15, 1, 100), (1, 2, 15, 2, 100), (1, 2, 16, 1, 300),
+    (1, 2, 17, 1, 200), (1, 3, 15, 1, 200), (2, 2, 16, 1, 200);
+  INSERT INTO stock (s_w_id, s_i_id, s_quantity) VALUES (1, 100, 8), (1, 200, 1), (1, 300, 10), (2, 200, 4);
+expect ok
+
+sql
+  EXPLAIN SELECT COUNT(DISTINCT ol.ol_i_id) FROM order_line AS ol JOIN stock AS s
+    ON s.s_w_id = ol.ol_w_id AND s.s_i_id = ol.ol_i_id
+    WHERE ol.ol_w_id = $1 AND ol.ol_d_id = $2
+    AND ol.ol_o_id >= $3 AND ol.ol_o_id < $4 AND s.s_quantity < $5;
+params
+  1
+  2
+  15
+  17
+  10
+expect plan
+  Project expressions=[group.COUNT(DISTINCT ol.ol_i_id)]
+  `- Aggregate keys=[] functions=[COUNT(DISTINCT ol.ol_i_id)]
+     `- Filter predicate=(((((ol.ol_w_id == 1) AND (ol.ol_d_id == 2)) AND (ol.ol_o_id >= 15)) AND (ol.ol_o_id < 17)) AND (s.s_quantity < 10))
+        `- NestedLoopJoin type=inner table=stock qualifier=s inner=PrimaryKeyLookup columns=[s_w_id, s_i_id] prefix=[s.s_w_id == ol.ol_w_id, s.s_i_id == ol.ol_i_id] next=[] on=((s.s_w_id == ol.ol_w_id) AND (s.s_i_id == ol.ol_i_id))
+           `- PrimaryKeyRangeScan table=order_line columns=[ol_w_id, ol_d_id, ol_o_id, ol_number] prefix=[1, 2] next=[lower=15 inclusive upper=17 exclusive] direction=ASC
+
+sql
+  SELECT COUNT(DISTINCT ol.ol_i_id) FROM order_line AS ol JOIN stock AS s
+    ON s.s_w_id = ol.ol_w_id AND s.s_i_id = ol.ol_i_id
+    WHERE ol.ol_w_id = $1 AND ol.ol_d_id = $2
+    AND ol.ol_o_id >= $3 AND ol.ol_o_id < $4 AND s.s_quantity < $5;
+params
+  1
+  2
+  15
+  17
+  10
+expect rows
+  ["COUNT(DISTINCT ol.ol_i_id)"]
+  [1]
+
+case bounded_join_keeps_on_and_where_errors_in_evaluation_order
+sql
+  CREATE TABLE items (id INT PRIMARY KEY, score INT, nullable_score INT NULLABLE);
+  CREATE TABLE stock (id INT PRIMARY KEY);
+  INSERT INTO items (id, score, nullable_score) VALUES (1, 10, 0), (2, 0, NULL), (3, 1, 0);
+  INSERT INTO stock (id) VALUES (1), (2), (3);
+expect ok
+
+sql
+  EXPLAIN SELECT i.id FROM items AS i JOIN stock AS s ON s.id = i.id AND 10 / i.score > 0
+    WHERE i.id = 1;
+expect plan
+  Project expressions=[i.id]
+  `- Filter predicate=(i.id == 1)
+     `- NestedLoopJoin type=inner table=stock qualifier=s inner=PrimaryKeyLookup probe=[s.id == i.id] on=((s.id == i.id) AND ((10 / i.score) > 0))
+        `- FullTableScan table=items
+
+sql
+  SELECT i.id FROM items AS i JOIN stock AS s ON s.id = i.id AND 10 / i.score > 0
+    WHERE i.id = 1;
+expect rows
+  ["id"]
+  [1]
+  error: division by zero
+
+# UNKNOWN on the left of AND does not short-circuit the division.
+sql
+  SELECT i.id FROM items AS i JOIN stock AS s ON s.id = i.id
+    WHERE i.nullable_score = 1 AND 10 / i.score > 0 AND i.id = 1;
+expect rows
+  ["id"]
+  error: division by zero
+
+# With the key comparison first, it is safe to skip the rows with score = 0.
+sql
+  SELECT i.id FROM items AS i JOIN stock AS s ON s.id = i.id
+    WHERE i.id = 1 AND 10 / i.score > 0;
+expect rows
+  ["id"]
+  [1]
+
+# A sorted LIMIT still observes errors in all rows within the bound.
+sql
+  SELECT i.id FROM items AS i JOIN stock AS s ON s.id = i.id
+    WHERE i.id < 3 AND 10 / i.score > 0 ORDER BY i.id LIMIT 1;
+expect execution error
+  division by zero
+
+# A type mismatch preceding an otherwise usable bound must not be hidden.
+sql
+  SELECT i.id FROM items AS i JOIN stock AS s ON s.id = i.id
+    WHERE i.id = '1' AND i.id = 99 LIMIT 1;
+expect rows
+  ["id"]
+  error: type mismatch in comparison Integer(1) == String("1"): expected right operand to be integer, got text

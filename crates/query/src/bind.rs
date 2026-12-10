@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::PlannerError;
-use crate::access::{ScanChoice, join_access, mutation_input, select_access};
+use crate::access::{ScanChoice, bound_join_outer, join_access, mutation_input, select_access};
 use crate::expression::{Column, Expr, value_type};
 use crate::plan::{
     Access, Assignment, Join, JoinAccess, Mutation, Plan, SchemaChange, Select, SortTerm, Source,
@@ -251,8 +251,10 @@ fn select(
                 })
             })
             .collect::<Result<Vec<_>, PlannerError>>()?;
-        // WHERE belongs after all ON predicates: moving it to the outer scan
-        // could skip errors that would otherwise be evaluated by a join.
+        let mut outer_access = match joins.as_mut_slice() {
+            [join] => bound_join_outer(database, &table, join, predicate.as_ref())?,
+            _ => Access::Full,
+        };
         if let Some(first) = joins.first_mut() {
             // Only the first pair has a single table on both sides. If the
             // right table has no probe, try using the left table as the inner.
@@ -265,9 +267,11 @@ fn select(
                     first.qualifier = reference.qualifier().to_owned();
                     first.access = access;
                     first.prepend_inner = true;
+                    // Bounds were built for slots on the original left table.
+                    outer_access = Access::Full;
                 }
             }
-            (Source::From { table, access: Access::Full, joins }, predicate, false)
+            (Source::From { table, access: outer_access, joins }, predicate, false)
         } else {
             let order = if grouped { &[][..] } else { sort.as_slice() };
             match select_access(database, &table, predicate, order)? {

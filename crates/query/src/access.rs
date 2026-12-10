@@ -12,8 +12,10 @@ use crate::relational::{
 use crate::sql_parser::parser::op::Op;
 use crate::sql_parser::parser::stmt::select::Ordering;
 
+mod outer;
 mod probe;
 
+pub use outer::bound_join_outer;
 pub use probe::join_access;
 
 pub struct ScanChoice {

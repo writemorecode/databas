@@ -73,6 +73,27 @@ pub fn join_access(
     }
 }
 
+/// Complete a clustered tuple lookup with leading WHERE guards, leaving both
+/// filters in place. WHERE cannot contribute bounds unless all of ON is safe.
+pub(super) fn tuple_lookup_after_on(
+    table: &TableSchema,
+    start: usize,
+    on: Option<&Expr>,
+    predicate: &Expr,
+) -> Option<JoinAccess> {
+    let keys = primary_tuple_ordinals(table)?;
+    let inner = start..start + table.row.columns.len();
+    let mut candidates = Vec::new();
+    let mut collect = |expr| collect_guard(expr, &inner, &mut candidates);
+    if on.is_some_and(|on| !visit_conjuncts(on, &mut collect)) {
+        return None;
+    }
+    visit_conjuncts(predicate, &mut collect);
+    let prefix = index_prefix(keys, start, &candidates);
+    (prefix.equality.len() == table.primary_key.len())
+        .then(|| JoinAccess::PrimaryTuple(prefix.probe(&inner)))
+}
+
 // A probe skips pairs where its comparison would be false. Earlier AND
 // terms must therefore be boolean and infallible even for skipped pairs.
 // A nullable comparison cannot itself be a bound: UNKNOWN must still
@@ -82,26 +103,36 @@ fn collect_guard<'a>(
     inner: &Range<usize>,
     out: &mut Vec<Comparison<'a, Operand<'a>>>,
 ) -> bool {
-    let Expr::Binary { left, op, right } = expr else { return false };
-    let Some((left, left_type)) = Operand::bind(left) else { return false };
-    let Some((right, right_type)) = Operand::bind(right) else { return false };
-    if !(index_accepts_type(left_type, right_type) || index_accepts_type(right_type, left_type))
-        || (key_comparison(*op, false).is_none() && *op != Op::NotEquals)
-    {
+    let Some((op, (left, left_type), (right, right_type))) = comparison_operands(expr) else {
         return false;
-    }
+    };
     let (column, key, key_type, reversed) =
         match (left.inner_column(inner), right.inner_column(inner)) {
             (Some(column), None) => (column, right, right_type, false),
             (None, Some(column)) => (column, left, left_type, true),
             _ => return true,
         };
-    if let Some(kind) = key_comparison(*op, reversed)
+    if let Some(kind) = key_comparison(op, reversed)
         && index_accepts_type(column.data_type, key_type)
     {
         out.push(Comparison { column, value: key, kind });
     }
     true
+}
+
+pub(super) fn infallible_comparison(expr: &Expr) -> bool {
+    comparison_operands(expr).is_some()
+}
+
+type TypedOperand<'a> = (Operand<'a>, DataType);
+
+fn comparison_operands(expr: &Expr) -> Option<(Op, TypedOperand<'_>, TypedOperand<'_>)> {
+    let Expr::Binary { left, op, right } = expr else { return None };
+    let left = Operand::bind(left)?;
+    let right = Operand::bind(right)?;
+    ((key_comparison(*op, false).is_some() || *op == Op::NotEquals)
+        && (index_accepts_type(left.1, right.1) || index_accepts_type(right.1, left.1)))
+    .then_some((*op, left, right))
 }
 
 impl IndexPrefix<&Comparison<'_, Operand<'_>>> {

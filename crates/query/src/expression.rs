@@ -35,7 +35,7 @@ impl fmt::Display for Column {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Expr {
     Literal(Value),
     // Retain the placeholder in result labels, then fold to a typed literal
