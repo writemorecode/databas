@@ -192,6 +192,18 @@ fn payment(session: &mut Session<'_>, rng: &mut Rng, scale: Scale, home: i32) ->
     let amount_cents = i64::from(rng.int(100, 500_000));
 
     sql::transaction(session, move |session| {
+        let amount = sql::money(amount_cents)?;
+        // Take write locks before reading the unchanged names for history.
+        sql::execute(
+            session,
+            "UPDATE warehouse SET w_ytd = w_ytd + $1 WHERE w_id = $2;",
+            &[amount.clone(), Value::Integer(home)],
+        )?;
+        sql::execute(
+            session,
+            "UPDATE district SET d_ytd = d_ytd + $1 WHERE d_w_id = $2 AND d_id = $3;",
+            &[amount.clone(), Value::Integer(home), Value::Integer(district)],
+        )?;
         let warehouse = one_row(
             sql::rows(
                 session,
@@ -210,6 +222,7 @@ fn payment(session: &mut Session<'_>, rng: &mut Rng, scale: Scale, home: i32) ->
             "Payment district",
         )?;
         let district_name = text_at(&district_row, 0, "Payment district name")?.to_owned();
+        // Customer selection and bad-credit data still require a read before the update.
         let customer = select_customer(
             session,
             customer_warehouse,
@@ -225,18 +238,6 @@ fn payment(session: &mut Session<'_>, rng: &mut Rng, scale: Scale, home: i32) ->
         decimal_at(&customer, 3, "Payment customer balance")?;
         decimal_at(&customer, 4, "Payment customer year-to-date")?;
         integer_at(&customer, 5, "Payment customer payment count")?;
-        let amount = sql::money(amount_cents)?;
-
-        sql::execute(
-            session,
-            "UPDATE warehouse SET w_ytd = w_ytd + $1 WHERE w_id = $2;",
-            &[amount.clone(), Value::Integer(home)],
-        )?;
-        sql::execute(
-            session,
-            "UPDATE district SET d_ytd = d_ytd + $1 WHERE d_w_id = $2 AND d_id = $3;",
-            &[amount.clone(), Value::Integer(home), Value::Integer(district)],
-        )?;
         if credit.trim_end() == "BC" {
             let prefix = format!(
                 "{customer_id} {customer_district} {customer_warehouse} {district} {home} {amount_cents} | "
