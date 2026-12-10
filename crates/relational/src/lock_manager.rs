@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -30,6 +31,22 @@ impl LockMode {
     fn conflicts(self, other: Self) -> bool {
         self == Self::Exclusive || other == Self::Exclusive
     }
+}
+
+/// Wait and deadlock totals for one table, requested mode, and acquisition kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableLockStats {
+    pub table_id: TableId,
+    pub requested: LockMode,
+    /// A request to strengthen an already held lock, rather than acquire a new one.
+    pub upgrade: bool,
+    /// Requests that entered the wait loop and returned with the lock.
+    pub waits: u64,
+    /// Time from entering the wait loop until returning with the lock, including wakeup.
+    pub total_wait: Duration,
+    pub max_wait: Duration,
+    /// Requests rejected by deadlock detection before sleeping; not included in waits.
+    pub deadlocks: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -79,12 +96,24 @@ impl TableLocks {
     }
 }
 
+type LockStatsKey = (TableId, LockMode, bool);
+
+#[derive(Default)]
+struct WaitTotals {
+    waits: u64,
+    total_wait: Duration,
+    max_wait: Duration,
+    deadlocks: u64,
+}
+
 #[derive(Default)]
 struct State {
     transactions: HashMap<TxnId, TransactionLocks>,
     tables: HashMap<TableId, TableLocks>,
     ddl_owner: Option<TxnId>,
     stopped: bool,
+    stats: Option<BTreeMap<LockStatsKey, WaitTotals>>,
+    stats_epoch: u64,
 }
 
 #[derive(Default)]
@@ -93,6 +122,30 @@ pub struct LockManager(Mutex<State>);
 impl LockManager {
     fn state(&self) -> Result<MutexGuard<'_, State>, LockError> {
         self.0.lock().map_err(|_poisoned| LockError::Poisoned)
+    }
+
+    pub fn start_stats(&self) -> Result<(), LockError> {
+        let mut state = self.state()?;
+        state.stats_epoch = state.stats_epoch.wrapping_add(1);
+        state.stats = Some(BTreeMap::new());
+        Ok(())
+    }
+
+    pub fn take_stats(&self) -> Result<Vec<TableLockStats>, LockError> {
+        let stats = self.state()?.stats.take();
+        Ok(stats
+            .into_iter()
+            .flatten()
+            .map(|((table_id, requested, upgrade), totals)| TableLockStats {
+                table_id,
+                requested,
+                upgrade,
+                waits: totals.waits,
+                total_wait: totals.total_wait,
+                max_wait: totals.max_wait,
+                deadlocks: totals.deadlocks,
+            })
+            .collect())
     }
 
     pub fn begin(&self, txn_id: TxnId, ddl: bool) -> Result<(), LockError> {
@@ -131,7 +184,8 @@ impl LockManager {
         let mut state = self.state()?;
         state.check_running(txn_id)?;
         let transaction = state.transaction(txn_id)?;
-        if transaction.held.get(&table_id).is_some_and(|&held| held >= mode) {
+        let held = transaction.held.get(&table_id).copied();
+        if held.is_some_and(|held| held >= mode) {
             return Ok(());
         }
         debug_assert!(transaction.waiting.is_none()); // One synchronous owner per transaction.
@@ -150,13 +204,27 @@ impl LockManager {
             debug_assert_eq!(removed.map(|request| request.transaction), Some(txn_id));
             state.transaction_mut(txn_id)?.waiting = None;
             cycle?;
+            if let Some(stats) = &mut state.stats {
+                stats.entry((table_id, mode, held.is_some())).or_default().deadlocks += 1;
+            }
             return Err(LockError::Deadlock { txn_id });
         }
 
+        let sample = state.stats.as_ref().map(|_| (state.stats_epoch, Instant::now()));
         loop {
             state = changed.wait(state).map_err(|_poisoned| LockError::Poisoned)?;
             state.check_running(txn_id)?;
             if state.transaction(txn_id)?.waiting.is_none() {
+                if let Some((epoch, start)) = sample
+                    && state.stats_epoch == epoch
+                    && let Some(stats) = &mut state.stats
+                {
+                    let elapsed = start.elapsed();
+                    let totals = stats.entry((table_id, mode, held.is_some())).or_default();
+                    totals.waits += 1;
+                    totals.total_wait = totals.total_wait.saturating_add(elapsed);
+                    totals.max_wait = totals.max_wait.max(elapsed);
+                }
                 return Ok(());
             }
         }
@@ -275,5 +343,166 @@ impl State {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+
+    use crate::{
+        ColumnSchema, DataType, Database, RelationalError, RelationalResult,
+        StatementTransactionMode as Mode, TupleSchema,
+    };
+
+    use super::*;
+
+    fn create_table(db: &Database, name: &str) -> RelationalResult<TableId> {
+        let table = db.transact(Mode::Ddl, &[], |statement| {
+            statement.create_table(
+                name,
+                TupleSchema {
+                    columns: vec![ColumnSchema {
+                        name: "id".into(),
+                        data_type: DataType::Integer,
+                        nullable: false,
+                        primary_key: true,
+                    }],
+                },
+            )
+        })?;
+        Ok(table.table_id.into())
+    }
+
+    #[test]
+    fn wait_stats_are_opt_in_and_only_include_waits_from_the_current_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = &Database::create(dir.path().join("db")).unwrap();
+        let first = create_table(db, "first").unwrap();
+        let second = create_table(db, "second").unwrap();
+        let run = |table, mode, restart| {
+            thread::scope(|scope| {
+                let mut writer = db.begin(Mode::Ordinary).unwrap();
+                writer
+                    .statement::<_, RelationalError>(
+                        Mode::Ordinary,
+                        &[(table, LockMode::Exclusive)],
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                let worker = scope.spawn(move || {
+                    db.transact::<_, RelationalError>(Mode::Ordinary, &[(table, mode)], |_| Ok(()))
+                });
+                // Observe enqueueing only to synchronize release, not to assert stats.
+                let until = Instant::now() + Duration::from_secs(5);
+                while !db
+                    .locks
+                    .state()
+                    .unwrap()
+                    .tables
+                    .get(&table)
+                    .is_some_and(|t| !t.queue.is_empty())
+                {
+                    if Instant::now() >= until {
+                        db.stop().unwrap();
+                        panic!("request never queued");
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if restart {
+                    db.start_table_lock_stats().unwrap();
+                }
+                writer.commit().unwrap();
+                worker.join().unwrap().unwrap();
+            });
+        };
+
+        run(first, LockMode::Shared, false);
+        assert!(db.take_table_lock_stats().unwrap().is_empty());
+
+        db.start_table_lock_stats().unwrap();
+        run(first, LockMode::Shared, true);
+        assert!(db.take_table_lock_stats().unwrap().is_empty());
+
+        db.start_table_lock_stats().unwrap();
+        run(first, LockMode::Shared, false);
+        run(first, LockMode::Shared, false);
+        run(second, LockMode::Exclusive, false);
+        let stats = db.take_table_lock_stats().unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(
+            (stats[0].table_id, stats[0].requested, stats[0].waits),
+            (first, LockMode::Shared, 2)
+        );
+        assert_eq!(
+            (stats[1].table_id, stats[1].requested, stats[1].waits),
+            (second, LockMode::Exclusive, 1)
+        );
+        for row in &stats {
+            assert!(!row.upgrade);
+            assert_eq!(row.deadlocks, 0);
+            assert!(row.max_wait > Duration::ZERO);
+            assert!(row.total_wait >= row.max_wait);
+            assert!(row.total_wait <= row.max_wait * u32::try_from(row.waits).unwrap());
+        }
+        assert!(db.take_table_lock_stats().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrade_deadlock_is_counted_separately_from_the_granted_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = &Database::create(dir.path().join("db")).unwrap();
+        let table = create_table(db, "items").unwrap();
+        db.start_table_lock_stats().unwrap();
+        let ready = Barrier::new(2);
+        let upgrade = || -> RelationalResult<()> {
+            let prepared = (|| {
+                let mut txn = db.begin(Mode::Ordinary)?;
+                txn.statement::<_, RelationalError>(
+                    Mode::Ordinary,
+                    &[(table, LockMode::Shared)],
+                    |_| Ok(()),
+                )?;
+                Ok::<_, RelationalError>(txn)
+            })();
+            ready.wait();
+            let mut txn = prepared?;
+            txn.statement::<_, RelationalError>(
+                Mode::Ordinary,
+                &[(table, LockMode::Exclusive)],
+                |_| Ok(()),
+            )?;
+            txn.commit()
+        };
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            for _ in 0..2 {
+                let send = send.clone();
+                let upgrade = &upgrade;
+                scope.spawn(move || {
+                    let _ = send.send(upgrade());
+                });
+            }
+            drop(send);
+            let results =
+                (0..2).map(|_| receive.recv_timeout(Duration::from_secs(5))).collect::<Vec<_>>();
+            if results.iter().any(Result::is_err) {
+                db.stop().unwrap();
+            }
+            let mut deadlocks = 0;
+            for result in results {
+                match result.unwrap() {
+                    Err(RelationalError::Lock(LockError::Deadlock { .. })) => deadlocks += 1,
+                    other => other.unwrap(),
+                }
+            }
+            assert_eq!(deadlocks, 1);
+        });
+        let stats = db.take_table_lock_stats().unwrap();
+        let [row] = stats.as_slice() else { panic!("expected one stats row, got {stats:?}") };
+        assert_eq!((row.table_id, row.requested, row.upgrade), (table, LockMode::Exclusive, true));
+        assert_eq!((row.waits, row.deadlocks), (1, 1));
+        assert_eq!(row.total_wait, row.max_wait);
     }
 }

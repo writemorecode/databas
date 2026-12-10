@@ -14,7 +14,7 @@ mod run;
 mod sql;
 mod workload;
 
-const USAGE: &str = "Usage:\n  tpc-c load PATH [--warehouses N] [--seed N] [--smoke]\n  tpc-c run PATH [--threads N] [--seconds N] [--warmup-seconds N] [--seed N]";
+const USAGE: &str = "Usage:\n  tpc-c load PATH [--warehouses N] [--seed N] [--smoke]\n  tpc-c run PATH [--threads N] [--seconds N] [--warmup-seconds N] [--seed N] [--lock-stats]";
 const DEFAULT_SEED: u64 = 42;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +229,7 @@ fn run_command(path: &std::path::Path, mut args: impl Iterator<Item = OsString>)
         warmup: Duration::from_secs(5),
         duration: Duration::from_secs(30),
         seed: DEFAULT_SEED,
+        lock_stats: false,
     };
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -240,6 +241,7 @@ fn run_command(path: &std::path::Path, mut args: impl Iterator<Item = OsString>)
                 options.warmup = Duration::from_secs(number(&mut args, "--warmup-seconds")?)
             }
             Some("--seed") => options.seed = number(&mut args, "--seed")?,
+            Some("--lock-stats") => options.lock_stats = true,
             _ => return Err(BenchError::new(format!("unexpected run option: {flag:?}\n{USAGE}"))),
         }
     }

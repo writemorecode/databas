@@ -1,6 +1,10 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{Kind, Outcome};
+use databas::relational::{Database, LockMode, TableId, TableLockStats};
+
+use super::{BenchError, Kind, Outcome, Result};
 
 // Sixteen buckets per power of two bound memory regardless of run length.
 // Report each selected bucket's upper edge, not a purported exact percentile.
@@ -148,6 +152,56 @@ pub fn print(profiles: &[Profile; Kind::COUNT], elapsed: Duration, drain: Durati
         "Delivery: {} requests with skips, {} districts skipped",
         delivery.deliveries_with_skips, delivery.skipped_districts
     );
+}
+
+pub fn print_lock_stats(db: &Database, stats: &[TableLockStats]) -> Result<()> {
+    println!("\nTable-lock stats (measurement including drain; warm-up excluded)");
+    println!("Waits count blocked acquisitions that obtained the lock; deadlocks did not sleep.");
+    if stats.is_empty() {
+        println!("No waits or deadlocks recorded.");
+        return Ok(());
+    }
+
+    let mut names = BTreeMap::<TableId, String>::new();
+    for name in [
+        "warehouse",
+        "district",
+        "customer",
+        "history",
+        "item",
+        "stock",
+        "orders",
+        "new_order",
+        "order_line",
+    ] {
+        let schema = db.table_schema_by_name(name).map_err(|error| {
+            BenchError::new(format!("resolve table {name} for lock stats: {error}"))
+        })?;
+        names.insert(schema.table_id.into(), schema.name);
+    }
+    println!(
+        "{:12} {:10} {:8} {:>10} {:>14} {:>12} {:>10}",
+        "Table", "Requested", "Kind", "Waits", "Total wait ms", "Max wait ms", "Deadlocks"
+    );
+    for row in stats {
+        let name = names.get(&row.table_id).map_or_else(
+            || Cow::Owned(format!("{:?}", row.table_id)),
+            |name| Cow::Borrowed(name.as_str()),
+        );
+        let requested = match row.requested {
+            LockMode::Shared => "Shared",
+            LockMode::Exclusive => "Exclusive",
+        };
+        println!(
+            "{name:12} {requested:10} {:8} {:10} {:14.3} {:12.3} {:10}",
+            if row.upgrade { "upgrade" } else { "fresh" },
+            row.waits,
+            row.total_wait.as_secs_f64() * 1000.0,
+            row.max_wait.as_secs_f64() * 1000.0,
+            row.deadlocks
+        );
+    }
+    Ok(())
 }
 
 fn millis(latency: &Latency, percentile: u64) -> String {

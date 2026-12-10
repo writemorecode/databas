@@ -5,7 +5,7 @@ use crate::lock_manager::LockManager;
 use crate::storage::Storage;
 use crate::{
     ActiveTransaction, CheckpointOutcome, IndexSchema, LockMode, RelationalError, RelationalResult,
-    Statement, TableId, TableSchema,
+    Statement, TableId, TableLockStats, TableSchema,
 };
 
 /// Open handle for one database file.
@@ -56,6 +56,20 @@ impl Database {
     /// Permanently disables new lock requests and wakes pending waits.
     pub fn stop(&self) -> RelationalResult<()> {
         Ok(self.locks.stop()?)
+    }
+
+    /// Enables table-lock wait instrumentation for this handle, clearing any previous totals.
+    /// Requests already waiting are not sampled in the new interval.
+    pub fn start_table_lock_stats(&self) -> RelationalResult<()> {
+        Ok(self.locks.start_stats()?)
+    }
+
+    /// Disables instrumentation and returns totals since the last start, ordered by
+    /// table ID, requested mode, and fresh before upgrade. Only completed waits
+    /// and immediate deadlock rejections are counted, not uncontended acquisitions,
+    /// canceled requests, or requests still waiting when this is called.
+    pub fn take_table_lock_stats(&self) -> RelationalResult<Vec<TableLockStats>> {
+        Ok(self.locks.take_stats()?)
     }
 
     /// Reads catalog metadata for planning without acquiring a table lock.

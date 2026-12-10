@@ -16,6 +16,7 @@ pub struct Options {
     pub warmup: Duration,
     pub duration: Duration,
     pub seed: u64,
+    pub lock_stats: bool,
 }
 
 pub fn run(path: &Path, options: &Options) -> Result<()> {
@@ -45,6 +46,10 @@ pub fn run(path: &Path, options: &Options) -> Result<()> {
         }
     }
     println!("Measuring for {}s", options.duration.as_secs());
+    if options.lock_stats {
+        db.start_table_lock_stats()
+            .map_err(|error| BenchError::new(format!("enable table-lock stats: {error}")))?;
+    }
     let measured = phase(&db, scale, options, options.duration, options.seed)?;
     if let Some(error) = measured.failure {
         return Err(BenchError::new(format!(
@@ -52,6 +57,12 @@ pub fn run(path: &Path, options: &Options) -> Result<()> {
         )));
     }
     metrics::print(&measured.profiles, options.duration, measured.drain);
+    if options.lock_stats {
+        let stats = db
+            .take_table_lock_stats()
+            .map_err(|error| BenchError::new(format!("collect table-lock stats: {error}")))?;
+        metrics::print_lock_stats(&db, &stats)?;
+    }
     Ok(())
 }
 
