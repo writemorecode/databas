@@ -97,19 +97,19 @@ sql
     (1, 1, 20, 1, 101, 1, NULL, 1, 2.35, 'HOME'), (1, 1, 20, 2, 102, 1, NULL, 3, 1.65, 'HOME');
 expect affected 2
 
-# New-Order: reserve the district number and insert a five-line order.
+# New-Order: take the district write lock before reading the number it reserves.
 sql
   BEGIN;
-  SELECT d_next_o_id, d_tax FROM district WHERE d_w_id = $1 AND d_id = $2;
+  UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = $1 AND d_id = $2;
+  SELECT d_next_o_id - 1, d_tax FROM district WHERE d_w_id = $1 AND d_id = $2;
 params
   1
   1
 expect rows
-  ["d_next_o_id", "d_tax"]
+  ["(district.d_next_o_id - 1)", "d_tax"]
   [21, 0.0300d]
 
 sql
-  UPDATE district SET d_next_o_id = d_next_o_id + 1 WHERE d_w_id = 1 AND d_id = 1;
   INSERT INTO orders (o_w_id, o_d_id, o_id, o_c_id, o_entry_d, o_ol_cnt, o_all_local) VALUES (1, 1, 21, 4, $1, 5, 0);
   INSERT INTO new_order (no_w_id, no_d_id, no_o_id) VALUES (1, 1, 21);
 params
@@ -221,9 +221,20 @@ expect rows
   [1, 105, 29, 1, 1, 0]
   [2, 102, 100, 3, 1, 1]
 
-# Remote Payment: the paying warehouse and district differ from the customer's.
+# Remote Payment: update the paying totals before reading the unchanged names for History.
 sql
   BEGIN;
+  UPDATE warehouse SET w_ytd = w_ytd + $1 WHERE w_id = 2;
+  UPDATE district SET d_ytd = d_ytd + $1 WHERE d_w_id = 2 AND d_id = 1;
+  SELECT w.w_name, d.d_name FROM warehouse AS w JOIN district AS d ON d.d_w_id = w.w_id
+    WHERE w.w_id = 2 AND d.d_id = 1;
+params
+  25.75d
+expect rows
+  ["w_name", "d_name"]
+  ["Remote", "Remote One"]
+
+sql
   SELECT COUNT(*) FROM customer WHERE c_w_id = $1 AND c_d_id = $2 AND c_last = $3;
 params
   1
@@ -246,8 +257,6 @@ expect rows
   [4, "Bea", CHAR "GC"]
 
 sql
-  UPDATE warehouse SET w_ytd = w_ytd + $1 WHERE w_id = 2;
-  UPDATE district SET d_ytd = d_ytd + $1 WHERE d_w_id = 2 AND d_id = 1;
   UPDATE customer SET c_balance = c_balance - $1, c_ytd_payment = c_ytd_payment + $1,
     c_payment_cnt = c_payment_cnt + 1 WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 4;
   INSERT INTO history (h_c_w_id, h_c_d_id, h_c_id, h_w_id, h_d_id, h_date, h_amount, h_data)

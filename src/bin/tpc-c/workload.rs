@@ -53,10 +53,17 @@ fn new_order(session: &mut Session<'_>, rng: &mut Rng, scale: Scale, home: i32) 
         )?;
         let warehouse_tax = decimal_at(&warehouse, 0, "New-Order warehouse tax")?;
 
+        // Take the district write lock before reading the number it reserves.
+        sql::execute(
+            session,
+            "UPDATE district SET d_next_o_id = d_next_o_id + 1 \
+             WHERE d_w_id = $1 AND d_id = $2;",
+            &[Value::Integer(home), Value::Integer(district)],
+        )?;
         let district_row = one_row(
             sql::rows(
                 session,
-                "SELECT d_next_o_id, d_tax FROM district WHERE d_w_id = $1 AND d_id = $2;",
+                "SELECT d_next_o_id - 1, d_tax FROM district WHERE d_w_id = $1 AND d_id = $2;",
                 &[Value::Integer(home), Value::Integer(district)],
             )?,
             "New-Order district",
@@ -77,12 +84,6 @@ fn new_order(session: &mut Session<'_>, rng: &mut Rng, scale: Scale, home: i32) 
         text_at(&customer_row, 1, "New-Order customer last name")?;
         text_at(&customer_row, 2, "New-Order customer credit")?;
 
-        sql::execute(
-            session,
-            "UPDATE district SET d_next_o_id = d_next_o_id + 1 \
-             WHERE d_w_id = $1 AND d_id = $2;",
-            &[Value::Integer(home), Value::Integer(district)],
-        )?;
         sql::execute(
             session,
             "INSERT INTO orders \
