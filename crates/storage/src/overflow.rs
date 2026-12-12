@@ -5,22 +5,19 @@ use std::{cmp::Ordering, ops::ControlFlow};
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
-use crate::page::format;
+use crate::page::format::{self, PageHeader};
 use crate::page_cache::PageCache;
 use crate::types::PAGE_CONTENT_END;
 use crate::{PAGE_SIZE, PageId, TxnId};
 
 // Overflow chains use the data-page kind/version tags and next-page field.
 const KIND: u8 = 3;
-pub const HEADER_SIZE: usize = format::SHARED_HEADER_SIZE;
+pub const HEADER_SIZE: usize = size_of::<PageHeader>();
 pub const OVERFLOW_PAYLOAD_SIZE: usize = PAGE_CONTENT_END - HEADER_SIZE;
 
 pub fn initialize(bytes: &mut [u8; PAGE_SIZE]) {
     bytes.fill(0);
-    bytes[format::KIND_OFFSET] = KIND;
-    bytes[format::VERSION_OFFSET] = format::FORMAT_VERSION;
-    format::write_optional_u64(bytes, format::PREV_PAGE_ID_OFFSET, None);
-    format::write_optional_u64(bytes, format::NEXT_PAGE_ID_OFFSET, None);
+    *PageHeader::view_mut(bytes) = PageHeader::new_overflow(KIND);
 }
 
 /// Validate type/version before following a chain or interpreting its payload.
@@ -33,24 +30,23 @@ pub fn next_page_id(page_id: PageId, bytes: &[u8; PAGE_SIZE]) -> StorageResult<O
             kind,
         })
     };
-    if bytes[format::KIND_OFFSET] != KIND {
+    let header = PageHeader::view(bytes);
+    if header.kind != KIND {
         return Err(error(CorruptionKind::InvalidPageKind {
             expected: "overflow",
-            actual: bytes[format::KIND_OFFSET],
+            actual: header.kind,
         }));
     }
-    if bytes[format::VERSION_OFFSET] != format::FORMAT_VERSION {
+    if header.version != format::FORMAT_VERSION {
         return Err(error(CorruptionKind::InvalidPageVersion {
             expected: format::FORMAT_VERSION,
-            actual: bytes[format::VERSION_OFFSET],
+            actual: header.version,
         }));
     }
-    if bytes[format::SLOT_COUNT_OFFSET..format::PREV_PAGE_ID_OFFSET].iter().any(|b| *b != 0)
-        || format::read_optional_u64(bytes, format::PREV_PAGE_ID_OFFSET).is_some()
-    {
+    if !header.has_zero_slot_metadata() || header.prev_page_id().is_some() {
         return Err(error(CorruptionKind::InvalidOverflowHeader));
     }
-    Ok(format::read_optional_u64(bytes, format::NEXT_PAGE_ID_OFFSET))
+    Ok(header.next_page_id())
 }
 
 enum Chain<T> {
@@ -199,7 +195,7 @@ pub fn write_chain_from_slices(
             let previous_pin = page_cache.fetch_page(previous_page_id)?;
             previous_pin.edit_body(txn_id, |bytes| {
                 next_page_id(previous_page_id, bytes)?;
-                format::write_optional_u64(bytes, format::NEXT_PAGE_ID_OFFSET, Some(page_id));
+                PageHeader::view_mut(bytes).set_next_page_id(Some(page_id));
                 Ok(())
             })?;
         }

@@ -15,8 +15,7 @@ use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::page::format::{
-    INTERIOR_CELL_PREFIX_SIZE, KIND_OFFSET, LEAF_CELL_PREFIX_SIZE,
-    MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, PageKind,
+    INTERIOR_CELL_PREFIX_SIZE, LEAF_CELL_PREFIX_SIZE, MAX_INLINE_OVERFLOW_PAYLOAD_BYTES, PageKind,
 };
 use crate::page::{Interior, Leaf, PageError, RawInterior, RawLeaf, Read, SearchResult, Write};
 use crate::page_cache::{PageCache, PinGuard};

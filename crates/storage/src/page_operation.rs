@@ -72,12 +72,13 @@ impl LeafPayload {
 
 impl LeafOperation {
     pub fn apply(&self, bytes: &mut [u8; PAGE_SIZE]) -> PageResult<()> {
-        let actual = bytes[format::KIND_OFFSET];
+        let header = format::PageHeader::view(bytes);
+        let actual = header.kind;
         let expected = format::PageKind::RawLeaf;
         if actual != expected as u8 {
             return Err(PageError::InvalidPageKind { expected, actual });
         }
-        let actual = bytes[format::VERSION_OFFSET];
+        let actual = header.version;
         if actual != format::FORMAT_VERSION {
             return Err(PageError::InvalidPageVersion { expected: format::FORMAT_VERSION, actual });
         }

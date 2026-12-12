@@ -1,18 +1,16 @@
 use std::ops::Range;
 
+use zerocopy::byteorder::little_endian::U16;
+
+use crate::disk_format;
 use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
     CellCorruption, PageError, PageResult,
-    cell::CellHeader,
+    cell::{CellHeader, read_prefix},
     core::{Leaf, Page, PageAccess, PageAccessMut},
-    format::{self, CELL_LENGTH_SIZE, CELL_OVERFLOW_PAGE_ID_SIZE, LEAF_CELL_PREFIX_SIZE},
+    format::{self, CellPrefix, LEAF_CELL_PREFIX_SIZE, LeafCellPrefix},
 };
-
-const KEY_LENGTH_SIZE: usize = 2;
-const FIRST_OVERFLOW_PAGE_ID_OFFSET: usize = CELL_LENGTH_SIZE;
-const KEY_LENGTH_OFFSET: usize = FIRST_OVERFLOW_PAGE_ID_OFFSET + CELL_OVERFLOW_PAGE_ID_SIZE;
-const VALUE_LENGTH_OFFSET: usize = KEY_LENGTH_OFFSET + KEY_LENGTH_SIZE;
 
 pub struct LeafCell {
     pub key_len: usize,
@@ -23,9 +21,10 @@ pub struct LeafCell {
 
 impl LeafCell {
     fn decode(bytes: &[u8; PAGE_SIZE], slot: SlotId, offset: usize) -> PageResult<Self> {
-        let header = CellHeader::decode(bytes, slot, offset, LEAF_CELL_PREFIX_SIZE)?;
-        let key_len = format::read_u16(bytes, offset + KEY_LENGTH_OFFSET) as usize;
-        let value_len = format::read_u16(bytes, offset + VALUE_LENGTH_OFFSET) as usize;
+        let prefix: &LeafCellPrefix = read_prefix(bytes, slot, offset)?;
+        let header = CellHeader::decode(&prefix.cell, slot, offset + LEAF_CELL_PREFIX_SIZE)?;
+        let key_len = usize::from(prefix.key_len.get());
+        let value_len = usize::from(prefix.value_len.get());
         if key_len + value_len != header.payload_len {
             return Err(PageError::CorruptCell {
                 slot_index: slot,
@@ -58,14 +57,11 @@ pub fn write_cell_with_payload(
     first_overflow_page_id: Option<PageId>,
     inline_payload: &[u8],
 ) {
-    format::write_u16(bytes, cell_offset, payload_len);
-    format::write_optional_u64(
-        bytes,
-        cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET,
-        first_overflow_page_id,
-    );
-    format::write_u16(bytes, cell_offset + KEY_LENGTH_OFFSET, key_len);
-    format::write_u16(bytes, cell_offset + VALUE_LENGTH_OFFSET, value_len);
+    *disk_format::prefix_mut(&mut bytes[cell_offset..]) = LeafCellPrefix {
+        cell: CellPrefix::new(payload_len, first_overflow_page_id),
+        key_len: U16::new(key_len),
+        value_len: U16::new(value_len),
+    };
     let payload_start = cell_offset + LEAF_CELL_PREFIX_SIZE;
     bytes[payload_start..payload_start + inline_payload.len()].copy_from_slice(inline_payload);
 }

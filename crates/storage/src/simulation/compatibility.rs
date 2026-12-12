@@ -213,7 +213,7 @@ pub(super) fn check_malformed_pages() -> RunResult<()> {
     use crate::{
         PAGE_SIZE, Transaction,
         error::CorruptionKind,
-        page::{RawLeaf, Read, format},
+        page::{RawLeaf, Read},
     };
 
     let fs = MemoryFs::default();
@@ -231,10 +231,14 @@ pub(super) fn check_malformed_pages() -> RunResult<()> {
         .ok_or_else(|| RunError::Mismatch("missing overflow setup".into()))?;
     drop(storage);
 
+    // Corrupt the historical byte positions independently of the layout types.
+    const KIND_OFFSET: usize = 0;
+    const FIRST_SLOT_OFFSET: usize = 26;
+    const SLOT_COUNT_OFFSET: usize = 2;
     for (page, offset, byte) in [
-        (root.into(), format::KIND_OFFSET, u8::MAX),
-        (root.into(), format::LEAF_HEADER_SIZE, 0),
-        (overflow, format::SLOT_COUNT_OFFSET, 1),
+        (root.into(), KIND_OFFSET, u8::MAX),
+        (root.into(), FIRST_SLOT_OFFSET, 0),
+        (overflow, SLOT_COUNT_OFFSET, 1),
     ] {
         let device = FileSystem::Memory(fs.fork_for_recovery());
         let mut disk = LockedFile::open(&device, path, OpenMode::Existing)
@@ -244,8 +248,8 @@ pub(super) fn check_malformed_pages() -> RunResult<()> {
             .map_err(StorageError::from)?;
         let mut image = [0; PAGE_SIZE];
         disk.read_page(page, &mut image).map_err(StorageError::from)?;
-        if offset == format::LEAF_HEADER_SIZE {
-            format::write_u16(&mut image, offset, 0);
+        if offset == FIRST_SLOT_OFFSET {
+            image[offset..offset + 2].fill(0);
         } else {
             image[offset] = byte;
         }
@@ -259,8 +263,8 @@ pub(super) fn check_malformed_pages() -> RunResult<()> {
             return Err(RunError::Mismatch(format!("accepted malformed page {page}: {result:?}")));
         };
         let expected = match offset {
-            format::KIND_OFFSET => matches!(error.kind, CorruptionKind::UnknownPageKind { .. }),
-            format::LEAF_HEADER_SIZE => matches!(error.kind, CorruptionKind::SlotOffsetOutOfBounds),
+            KIND_OFFSET => matches!(error.kind, CorruptionKind::UnknownPageKind { .. }),
+            FIRST_SLOT_OFFSET => matches!(error.kind, CorruptionKind::SlotOffsetOutOfBounds),
             _ => matches!(error.kind, CorruptionKind::InvalidOverflowHeader),
         };
         if !expected || error.page_id != Some(page) {

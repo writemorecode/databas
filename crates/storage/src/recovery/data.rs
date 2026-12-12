@@ -7,6 +7,7 @@ use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::log_manager::{LogManagerError, LogRecordKind as Kind, RecoveryLogRecord};
+use crate::page::format::{FORMAT_VERSION, PageHeader};
 use crate::page_allocator::PageAllocator;
 use crate::page_patch::PagePatch;
 use crate::page_recovery::{PageInitKind, PageRecovery};
@@ -148,11 +149,12 @@ pub(super) fn validate_data(
     image: &[u8; PAGE_SIZE],
 ) -> StorageResult<PageRecovery> {
     let recovery = PageRecovery::read(image);
+    let header = PageHeader::view(image);
     if PageAllocator::is_metadata(page_id)
         || recovery.incarnation == 0
         || recovery.lsn < recovery.incarnation
-        || PageInitKind::from_tag(image[crate::page::format::KIND_OFFSET]).is_none()
-        || image[crate::page::format::VERSION_OFFSET] != crate::page::format::FORMAT_VERSION
+        || PageInitKind::from_tag(header.kind).is_none()
+        || header.version != FORMAT_VERSION
         || image[crate::types::PAGE_CHECKSUM_OFFSET..].iter().any(|byte| *byte != 0)
     {
         return Err(invalid_metadata(page_id, recovery));

@@ -12,7 +12,7 @@ use crate::{
         memory::{Effect, Fault, MemoryFs, Operation},
     },
     log_manager::{LogRecordKind, read_recovery_log},
-    page::format::{KIND_OFFSET, PageKind},
+    page::format::{PageHeader, PageKind},
     page_allocator::PageAllocator,
 };
 
@@ -226,7 +226,7 @@ fn read_layout(fs: &MemoryFs, root: TreeId) -> RunResult<(u8, usize)> {
     let actual = (0..disk.page_count())
         .filter(|&id| !PageAllocator::is_metadata(id) && allocator.is_allocated(id))
         .count();
-    Ok((page[KIND_OFFSET], actual))
+    Ok((PageHeader::view(&page).kind, actual))
 }
 
 fn sweep_recovery_cuts(

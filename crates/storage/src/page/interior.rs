@@ -1,21 +1,16 @@
 use std::ops::Range;
 
+use zerocopy::byteorder::little_endian::{U16, U64};
+
+use crate::disk_format;
 use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
     CellCorruption, PageError, PageResult,
-    cell::CellHeader,
+    cell::{CellHeader, read_prefix},
     core::{Interior, Page, PageAccess, PageAccessMut},
-    format::{
-        self, CELL_LENGTH_SIZE, CELL_OVERFLOW_PAGE_ID_SIZE, INTERIOR_CELL_PREFIX_SIZE,
-        RIGHTMOST_CHILD_OFFSET,
-    },
+    format::{self, CellPrefix, INTERIOR_CELL_PREFIX_SIZE, InteriorCellPrefix, InteriorPageHeader},
 };
-
-const PAGE_ID_SIZE: usize = 8;
-const FIRST_OVERFLOW_PAGE_ID_OFFSET: usize = CELL_LENGTH_SIZE;
-const LEFT_CHILD_OFFSET: usize = FIRST_OVERFLOW_PAGE_ID_OFFSET + CELL_OVERFLOW_PAGE_ID_SIZE;
-const KEY_LENGTH_OFFSET: usize = LEFT_CHILD_OFFSET + PAGE_ID_SIZE;
 
 pub struct InteriorCell {
     pub left_child: PageId,
@@ -26,8 +21,9 @@ pub struct InteriorCell {
 
 impl InteriorCell {
     fn decode(bytes: &[u8; PAGE_SIZE], slot: SlotId, offset: usize) -> PageResult<Self> {
-        let header = CellHeader::decode(bytes, slot, offset, INTERIOR_CELL_PREFIX_SIZE)?;
-        let key_len = format::read_u16(bytes, offset + KEY_LENGTH_OFFSET) as usize;
+        let prefix: &InteriorCellPrefix = read_prefix(bytes, slot, offset)?;
+        let header = CellHeader::decode(&prefix.cell, slot, offset + INTERIOR_CELL_PREFIX_SIZE)?;
+        let key_len = usize::from(prefix.key_len.get());
         if key_len != header.payload_len {
             return Err(PageError::CorruptCell {
                 slot_index: slot,
@@ -35,7 +31,7 @@ impl InteriorCell {
             });
         }
         Ok(Self {
-            left_child: format::read_u64(bytes, offset + LEFT_CHILD_OFFSET),
+            left_child: prefix.left_child.get(),
             key_len,
             first_overflow_page_id: header.first_overflow_page_id,
             inline_range: header.inline_range,
@@ -59,14 +55,11 @@ pub fn write_cell_with_payload(
     first_overflow_page_id: Option<PageId>,
     inline_payload: &[u8],
 ) {
-    format::write_u16(bytes, cell_offset, key_len);
-    format::write_optional_u64(
-        bytes,
-        cell_offset + FIRST_OVERFLOW_PAGE_ID_OFFSET,
-        first_overflow_page_id,
-    );
-    format::write_u64(bytes, cell_offset + LEFT_CHILD_OFFSET, left_child);
-    format::write_u16(bytes, cell_offset + KEY_LENGTH_OFFSET, key_len);
+    *disk_format::prefix_mut(&mut bytes[cell_offset..]) = InteriorCellPrefix {
+        cell: CellPrefix::new(key_len, first_overflow_page_id),
+        left_child: U64::new(left_child),
+        key_len: U16::new(key_len),
+    };
     let payload_start = cell_offset + INTERIOR_CELL_PREFIX_SIZE;
     bytes[payload_start..payload_start + inline_payload.len()].copy_from_slice(inline_payload);
 }
@@ -77,7 +70,7 @@ where
 {
     /// Returns the page id stored in the rightmost-child header field.
     pub(crate) fn rightmost_child(&self) -> PageId {
-        format::read_u64(self.bytes(), RIGHTMOST_CHILD_OFFSET)
+        disk_format::prefix::<InteriorPageHeader>(self.bytes()).rightmost_child.get()
     }
 
     pub(crate) fn cell(&self, slot: SlotId) -> PageResult<InteriorCell> {

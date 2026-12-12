@@ -9,7 +9,7 @@ use crate::{
     overflow,
     page::{
         RawInterior, RawLeaf, Read,
-        format::{KIND_OFFSET, PageKind},
+        format::{PageHeader, PageKind},
     },
 };
 
@@ -49,7 +49,7 @@ fn verify_tree(storage: &Storage, root: PageId, owned: &mut HashSet<PageId>) -> 
     while let Some(Child { id, mut lower, upper, depth }) = pending.pop() {
         let bytes = claim(storage, owned, id)?;
         crate::page::validate_btree_page(&bytes).map_err(StorageError::from)?;
-        let (previous, next) = match PageKind::from_raw(bytes[KIND_OFFSET]) {
+        let (previous, next) = match PageKind::from_raw(PageHeader::view(&bytes).kind) {
             Some(PageKind::RawLeaf) => {
                 let leaf = RawLeaf::<Read<'_>>::open(&bytes).map_err(StorageError::from)?;
                 if *leaf_depth.get_or_insert(depth) != depth

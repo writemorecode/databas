@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::page::{InteriorCell, LeafCell};
+use crate::page::{InteriorCell, LeafCell, format::PageHeader};
 
 use super::Separator;
 use super::payload::cell_corruption;
@@ -10,7 +10,6 @@ use super::root::{expect_page_kind, read_page_kind};
 use super::{
     ChildSlotRef, CorruptionKind, Interior, Leaf, PAGE_SIZE, PageError, PageId, PageKind,
     PathFrame, PendingSplit, RawInterior, Read, SeparatedChild, StorageResult, TreeWriter, Write,
-    page,
 };
 
 enum Change {
@@ -565,10 +564,8 @@ impl TreeWriter {
         let pin = self.page_cache.fetch_page(id)?;
         let guard = pin.read()?;
         expect_page_kind(guard.page(), id, kind, "B+-tree sibling")?;
-        Ok((
-            page::format::read_optional_u64(guard.page(), page::format::PREV_PAGE_ID_OFFSET),
-            page::format::read_optional_u64(guard.page(), page::format::NEXT_PAGE_ID_OFFSET),
-        ))
+        let header = PageHeader::view(guard.page());
+        Ok((header.prev_page_id(), header.next_page_id()))
     }
 
     pub(super) fn set_previous(
@@ -577,19 +574,18 @@ impl TreeWriter {
         kind: PageKind,
         previous: Option<PageId>,
     ) -> StorageResult<()> {
-        self.set_link(page, kind, page::format::PREV_PAGE_ID_OFFSET, previous)
+        self.edit_links(page, kind, |header| header.set_prev_page_id(previous))
     }
 
-    fn set_link(
+    fn edit_links(
         &self,
         id: PageId,
         kind: PageKind,
-        offset: usize,
-        target: Option<PageId>,
+        edit: impl FnOnce(&mut PageHeader),
     ) -> StorageResult<()> {
         self.page_cache.fetch_page(id)?.edit_body(self.txn_id, |bytes| {
             expect_page_kind(bytes, id, kind, "B+-tree sibling")?;
-            page::format::write_optional_u64(bytes, offset, target);
+            edit(PageHeader::view_mut(bytes));
             Ok(())
         })
     }
@@ -597,7 +593,7 @@ impl TreeWriter {
     fn unlink_page(&self, id: PageId, kind: PageKind) -> StorageResult<()> {
         let (previous, next) = self.links(id, kind)?;
         if let Some(previous) = previous {
-            self.set_link(previous, kind, page::format::NEXT_PAGE_ID_OFFSET, next)?;
+            self.edit_links(previous, kind, |header| header.set_next_page_id(next))?;
         }
         if let Some(next) = next {
             self.set_previous(next, kind, previous)?;
@@ -621,8 +617,9 @@ impl TreeWriter {
                 interior.rightmost_child()
             };
             let mut image = *self.page_cache.fetch_page(child)?.read()?.page();
-            page::format::write_optional_u64(&mut image, page::format::PREV_PAGE_ID_OFFSET, None);
-            page::format::write_optional_u64(&mut image, page::format::NEXT_PAGE_ID_OFFSET, None);
+            let header = PageHeader::view_mut(&mut image);
+            header.set_prev_page_id(None);
+            header.set_next_page_id(None);
             pin.replace_body(self.txn_id, &image)?;
             self.page_cache.dealloc_page(self.txn_id, child)?;
         }

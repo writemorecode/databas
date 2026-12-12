@@ -1,14 +1,14 @@
 use core::marker::PhantomData;
 
+use crate::disk_format;
 use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
     error::{PageCorruption, PageError, PageResult},
     format::{
-        self, CELL_LENGTH_SIZE, CONTENT_START_OFFSET, FIRST_FREEBLOCK_OFFSET, FORMAT_VERSION,
-        FRAGMENTED_FREE_BYTES_OFFSET, FREEBLOCK_HEADER_SIZE, KIND_OFFSET,
-        MAX_FRAGMENTED_FREE_BYTES, NEXT_PAGE_ID_OFFSET, PREV_PAGE_ID_OFFSET, SLOT_COUNT_OFFSET,
-        USABLE_SPACE_END, USABLE_SPACE_END_U16, VERSION_OFFSET,
+        self, CELL_LENGTH_SIZE, FORMAT_VERSION, FREEBLOCK_HEADER_SIZE, FreeblockHeader,
+        InteriorPageHeader, MAX_FRAGMENTED_FREE_BYTES, PageHeader, USABLE_SPACE_END,
+        USABLE_SPACE_END_U16,
     },
 };
 
@@ -155,7 +155,8 @@ fn read_freeblock(
         return Err(PageError::MalformedPage(PageCorruption::FreeblockOffsetOutOfBounds));
     }
 
-    let size = format::read_u16(bytes, offset + 2);
+    let header: &FreeblockHeader = disk_format::prefix(&bytes[offset..]);
+    let size = header.size.get();
     if (size as usize) < FREEBLOCK_HEADER_SIZE {
         return Err(PageError::MalformedPage(PageCorruption::FreeblockTooSmall));
     }
@@ -163,7 +164,7 @@ fn read_freeblock(
         return Err(PageError::MalformedPage(PageCorruption::FreeblockOutOfBounds));
     }
 
-    Ok(Freeblock { offset: encoded_offset, size, next: format::read_optional_u16(bytes, offset) })
+    Ok(Freeblock { offset: encoded_offset, size, next: header.next() })
 }
 
 impl<A, N> Page<A, N> {
@@ -182,30 +183,33 @@ where
         self.access.bytes()
     }
 
-    /// Returns the statically known encoded kind of this page.
+    fn header(&self) -> &PageHeader {
+        PageHeader::view(self.bytes())
+    }
+
     /// Returns the number of live slots in the slot directory.
     pub(crate) fn slot_count(&self) -> u16 {
-        format::read_u16(self.bytes(), SLOT_COUNT_OFFSET)
+        self.header().slot_count.get()
     }
 
     /// Returns the start offset of the packed cell-content region.
     fn content_start(&self) -> u16 {
-        format::read_u16(self.bytes(), CONTENT_START_OFFSET)
+        self.header().content_start.get()
     }
 
     /// Returns the first freeblock on the page, if one exists.
     fn first_freeblock(&self) -> Option<u16> {
-        format::read_optional_u16(self.bytes(), FIRST_FREEBLOCK_OFFSET)
+        self.header().first_freeblock()
     }
 
     /// Returns the previous sibling page id on the same tree level, if present.
     pub(crate) fn prev_page_id(&self) -> Option<PageId> {
-        format::read_optional_u64(self.bytes(), PREV_PAGE_ID_OFFSET)
+        self.header().prev_page_id()
     }
 
     /// Returns the next sibling page id on the same tree level, if present.
     pub(crate) fn next_page_id(&self) -> Option<PageId> {
-        format::read_optional_u64(self.bytes(), NEXT_PAGE_ID_OFFSET)
+        self.header().next_page_id()
     }
 
     /// Returns the contiguous free space between the slot directory and cell content.
@@ -214,7 +218,7 @@ where
     }
 
     fn fragmented_free_bytes(&self) -> u16 {
-        format::read_u16(self.bytes(), FRAGMENTED_FREE_BYTES_OFFSET)
+        self.header().fragmented_free_bytes.get()
     }
 
     fn freeblocks(&self) -> FreeblockIter<'_> {
@@ -272,7 +276,7 @@ where
     pub(crate) fn slot_offset(&self, slot_index: SlotId) -> PageResult<u16> {
         self.validate_slot_index(slot_index)?;
         let offset = format::slot_entry_offset(N::KIND.header_size(), slot_index);
-        let cell = format::read_u16(self.bytes(), offset);
+        let cell = format::read_slot(self.bytes(), offset);
         if cell < self.content_start() || usize::from(cell) >= USABLE_SPACE_END {
             return Err(PageError::MalformedPage(PageCorruption::SlotOffsetOutOfBounds));
         }
@@ -302,30 +306,34 @@ where
         self.access.bytes_mut()
     }
 
+    fn header_mut(&mut self) -> &mut PageHeader {
+        PageHeader::view_mut(self.bytes_mut())
+    }
+
     fn set_slot_count(&mut self, slot_count: u16) {
-        format::write_u16(self.bytes_mut(), SLOT_COUNT_OFFSET, slot_count);
+        self.header_mut().slot_count.set(slot_count);
     }
 
     fn set_content_start(&mut self, content_start: u16) {
-        format::write_u16(self.bytes_mut(), CONTENT_START_OFFSET, content_start);
+        self.header_mut().content_start.set(content_start);
     }
 
     fn set_first_freeblock(&mut self, first_freeblock: Option<u16>) {
-        format::write_optional_u16(self.bytes_mut(), FIRST_FREEBLOCK_OFFSET, first_freeblock);
+        self.header_mut().set_first_freeblock(first_freeblock);
     }
 
     /// Updates the previous sibling page id stored in the page header.
     pub(crate) fn set_prev_page_id(&mut self, page_id: Option<PageId>) {
-        format::write_optional_u64(self.bytes_mut(), PREV_PAGE_ID_OFFSET, page_id);
+        self.header_mut().set_prev_page_id(page_id);
     }
 
     /// Updates the next sibling page id stored in the page header.
     pub(crate) fn set_next_page_id(&mut self, page_id: Option<PageId>) {
-        format::write_optional_u64(self.bytes_mut(), NEXT_PAGE_ID_OFFSET, page_id);
+        self.header_mut().set_next_page_id(page_id);
     }
 
     fn set_fragmented_free_bytes(&mut self, fragmented_free_bytes: u16) {
-        format::write_u16(self.bytes_mut(), FRAGMENTED_FREE_BYTES_OFFSET, fragmented_free_bytes);
+        self.header_mut().fragmented_free_bytes.set(fragmented_free_bytes);
     }
 
     pub(crate) fn insert_slot(&mut self, slot_index: SlotId, cell_offset: u16) -> PageResult<()> {
@@ -340,7 +348,7 @@ where
         let tail_end = format::slot_entry_offset(header_size, slot_count);
 
         self.bytes_mut().copy_within(tail_start..tail_end, tail_start + format::SLOT_ENTRY_SIZE);
-        format::write_u16(self.bytes_mut(), insert_at, cell_offset);
+        format::write_slot(self.bytes_mut(), insert_at, cell_offset);
         self.set_slot_count(slot_count + 1);
         Ok(())
     }
@@ -350,7 +358,7 @@ where
         let slot_count = self.slot_count();
         let header_size = N::KIND.header_size();
         let remove_at = format::slot_entry_offset(header_size, slot_index);
-        let removed = format::read_u16(self.bytes(), remove_at);
+        let removed = format::read_slot(self.bytes(), remove_at);
         let tail_start = remove_at + format::SLOT_ENTRY_SIZE;
         let tail_end = format::slot_entry_offset(header_size, slot_count);
 
@@ -375,15 +383,16 @@ where
             cursor -= cell_len;
             packed[cursor..cursor + cell_len]
                 .copy_from_slice(&bytes[cell_offset..cell_offset + cell_len]);
-            format::write_u16(
+            format::write_slot(
                 &mut packed,
                 format::slot_entry_offset(header_size, slot_index),
                 encode_page_u16(cursor)?,
             );
         }
-        format::write_u16(&mut packed, CONTENT_START_OFFSET, encode_page_u16(cursor)?);
-        format::write_optional_u16(&mut packed, FIRST_FREEBLOCK_OFFSET, None);
-        format::write_u16(&mut packed, FRAGMENTED_FREE_BYTES_OFFSET, 0);
+        let header = PageHeader::view_mut(&mut packed);
+        header.content_start.set(encode_page_u16(cursor)?);
+        header.set_first_freeblock(None);
+        header.fragmented_free_bytes.set(0);
 
         // Compaction changes the layout, not the allocation incarnation or LSN.
         self.bytes_mut()[..USABLE_SPACE_END].copy_from_slice(&packed[..USABLE_SPACE_END]);
@@ -464,14 +473,17 @@ where
     }
 
     fn write_freeblock(&mut self, offset: u16, next: Option<u16>, size: u16) {
-        format::write_optional_u16(self.bytes_mut(), offset as usize, next);
-        format::write_u16(self.bytes_mut(), offset as usize + 2, size);
+        *disk_format::prefix_mut(&mut self.bytes_mut()[usize::from(offset)..]) =
+            FreeblockHeader::new(size, next);
     }
 
     fn set_chain_link(&mut self, previous: Option<Freeblock>, next: Option<u16>) {
         match previous {
             Some(previous) => {
-                format::write_optional_u16(self.bytes_mut(), previous.offset as usize, next)
+                disk_format::prefix_mut::<FreeblockHeader>(
+                    &mut self.bytes_mut()[usize::from(previous.offset)..],
+                )
+                .set_next(next);
             }
             None => self.set_first_freeblock(next),
         }
@@ -609,14 +621,7 @@ where
 
     pub(crate) fn initialize(bytes: &'a mut [u8; PAGE_SIZE]) -> Self {
         bytes.fill(0);
-        bytes[KIND_OFFSET] = N::KIND as u8;
-        bytes[VERSION_OFFSET] = FORMAT_VERSION;
-        format::write_u16(bytes, SLOT_COUNT_OFFSET, 0);
-        format::write_u16(bytes, CONTENT_START_OFFSET, USABLE_SPACE_END_U16);
-        format::write_optional_u16(bytes, FIRST_FREEBLOCK_OFFSET, None);
-        format::write_u16(bytes, FRAGMENTED_FREE_BYTES_OFFSET, 0);
-        format::write_optional_u64(bytes, PREV_PAGE_ID_OFFSET, None);
-        format::write_optional_u64(bytes, NEXT_PAGE_ID_OFFSET, None);
+        *PageHeader::view_mut(bytes) = PageHeader::new(N::KIND);
         Self::new(Write { bytes })
     }
 }
@@ -628,7 +633,9 @@ impl<'a> Page<Write<'a>, Interior> {
         page_id: PageId,
     ) -> Self {
         let mut page = Self::initialize(bytes);
-        format::write_u64(page.bytes_mut(), format::RIGHTMOST_CHILD_OFFSET, page_id);
+        disk_format::prefix_mut::<InteriorPageHeader>(page.bytes_mut())
+            .rightmost_child
+            .set(page_id);
         page
     }
 }
@@ -646,26 +653,24 @@ fn cell_len_at(
 }
 
 pub fn validate_btree_page(bytes: &[u8; PAGE_SIZE]) -> PageResult<()> {
-    let Some(actual_kind) = format::PageKind::from_raw(bytes[KIND_OFFSET]) else {
-        return Err(PageError::UnknownPageKind { actual: bytes[KIND_OFFSET] });
-    };
+    let actual = PageHeader::view(bytes).kind;
+    let actual_kind =
+        format::PageKind::from_raw(actual).ok_or(PageError::UnknownPageKind { actual })?;
     validate_page(bytes, actual_kind)
 }
 
 fn validate_header(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> PageResult<()> {
-    let Some(actual_kind) = format::PageKind::from_raw(bytes[KIND_OFFSET]) else {
-        return Err(PageError::UnknownPageKind { actual: bytes[KIND_OFFSET] });
-    };
+    let header = PageHeader::view(bytes);
+    let actual = header.kind;
+    let actual_kind =
+        format::PageKind::from_raw(actual).ok_or(PageError::UnknownPageKind { actual })?;
     if actual_kind != expected_kind {
-        return Err(PageError::InvalidPageKind {
-            expected: expected_kind,
-            actual: bytes[KIND_OFFSET],
-        });
+        return Err(PageError::InvalidPageKind { expected: expected_kind, actual });
     }
-    if bytes[VERSION_OFFSET] != FORMAT_VERSION {
+    if header.version != FORMAT_VERSION {
         return Err(PageError::InvalidPageVersion {
             expected: FORMAT_VERSION,
-            actual: bytes[VERSION_OFFSET],
+            actual: header.version,
         });
     }
     if bytes[crate::types::PAGE_CHECKSUM_OFFSET..].iter().any(|byte| *byte != 0) {
@@ -673,15 +678,13 @@ fn validate_header(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> 
     }
 
     let header_size = expected_kind.header_size();
-    let encoded_slot_count = format::read_u16(bytes, SLOT_COUNT_OFFSET);
-    let slot_count = usize::from(encoded_slot_count);
+    let slot_count = usize::from(header.slot_count.get());
     let slot_directory_end = header_size + slot_count * format::SLOT_ENTRY_SIZE;
     if slot_directory_end > USABLE_SPACE_END {
         return Err(PageError::MalformedPage(PageCorruption::SlotDirectoryExceedsUsableSpace));
     }
 
-    let encoded_content_start = format::read_u16(bytes, CONTENT_START_OFFSET);
-    let content_start = usize::from(encoded_content_start);
+    let content_start = usize::from(header.content_start.get());
     if !(slot_directory_end..=USABLE_SPACE_END).contains(&content_start) {
         return Err(PageError::MalformedPage(if content_start > USABLE_SPACE_END {
             PageCorruption::ContentStartOutOfBounds
@@ -689,7 +692,7 @@ fn validate_header(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> 
             PageCorruption::SlotDirectoryOverlapsContent
         }));
     }
-    if format::read_u16(bytes, FRAGMENTED_FREE_BYTES_OFFSET) > MAX_FRAGMENTED_FREE_BYTES {
+    if header.fragmented_free_bytes.get() > MAX_FRAGMENTED_FREE_BYTES {
         return Err(PageError::MalformedPage(PageCorruption::FragmentedFreeBytesTooLarge));
     }
 
@@ -699,11 +702,12 @@ fn validate_header(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> 
 fn validate_page(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> PageResult<()> {
     validate_header(bytes, expected_kind)?;
     let header_size = expected_kind.header_size();
-    let encoded_slot_count = format::read_u16(bytes, SLOT_COUNT_OFFSET);
-    let encoded_content_start = format::read_u16(bytes, CONTENT_START_OFFSET);
+    let header = PageHeader::view(bytes);
+    let encoded_slot_count = header.slot_count.get();
+    let encoded_content_start = header.content_start.get();
     let content_start = usize::from(encoded_content_start);
 
-    let first_freeblock = format::read_optional_u16(bytes, FIRST_FREEBLOCK_OFFSET);
+    let first_freeblock = header.first_freeblock();
     let mut occupied = [false; USABLE_SPACE_END];
     for freeblock in FreeblockIter::new(bytes, encoded_content_start, first_freeblock) {
         let freeblock = freeblock?;
@@ -716,8 +720,10 @@ fn validate_page(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> Pa
     }
 
     for slot_index in 0..encoded_slot_count {
-        let slot_offset =
-            format::read_u16(bytes, format::slot_entry_offset(header_size, slot_index)) as usize;
+        let slot_offset = usize::from(format::read_slot(
+            bytes,
+            format::slot_entry_offset(header_size, slot_index),
+        ));
         if slot_offset < content_start || slot_offset >= USABLE_SPACE_END {
             return Err(PageError::MalformedPage(PageCorruption::SlotOffsetOutOfBounds));
         }

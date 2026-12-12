@@ -1,4 +1,4 @@
-use crate::page::LeafCell;
+use crate::page::{LeafCell, format::PageHeader};
 
 use crate::error::{InternalError, InvariantViolation};
 
@@ -6,7 +6,7 @@ use super::payload::cell_corruption;
 use super::root::read_page_kind;
 use super::{
     CorruptionKind, LeafSplitCell, PAGE_SIZE, PageError, PageId, PageKind, PendingSplit, PinGuard,
-    RawInterior, RawLeaf, Read, Separator, StorageError, StorageResult, TreeWriter, Write, page,
+    RawInterior, RawLeaf, Read, Separator, StorageError, StorageResult, TreeWriter, Write,
 };
 
 impl TreeWriter {
@@ -194,12 +194,9 @@ impl TreeWriter {
         let kind = read_page_kind(left_pin.read()?.page(), left_page_id)?;
         self.set_previous(right_page_id, kind, Some(left_page_id))?;
         left_pin.edit_body(self.txn_id, |bytes| {
-            page::format::write_optional_u64(bytes, page::format::PREV_PAGE_ID_OFFSET, None);
-            page::format::write_optional_u64(
-                bytes,
-                page::format::NEXT_PAGE_ID_OFFSET,
-                Some(right_page_id),
-            );
+            let header = PageHeader::view_mut(bytes);
+            header.set_prev_page_id(None);
+            header.set_next_page_id(Some(right_page_id));
             Ok(())
         })?;
         Ok(())
