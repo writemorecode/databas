@@ -1,11 +1,25 @@
 //! Compact, checked byte runs within one page incarnation. These transitional
 //! records leave the recovery trailer under the recovery layer's control.
 
+use zerocopy::byteorder::little_endian::U16;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
 use crate::PAGE_SIZE;
 use crate::types::{PAGE_CONTENT_END, PAGE_CONTENT_END_U16};
 
-const RUN_HEADER: usize = 4;
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct RunHeader {
+    start: U16,
+    len: U16,
+}
+
+const RUN_HEADER: usize = size_of::<RunHeader>();
 const MAX_PATCH_BYTES: usize = PAGE_CONTENT_END + RUN_HEADER;
+const _: () = {
+    assert!(RUN_HEADER == 4);
+    assert!(std::mem::offset_of!(RunHeader, len) == 2);
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagePatch(Box<[u8]>);
@@ -28,10 +42,10 @@ impl PagePatch {
             while let Some(i) = changed.next_if(|&i| usize::from(i - end) <= RUN_HEADER) {
                 end = i + 1;
             }
+            let header = RunHeader { start: U16::new(start), len: U16::new(end - start) };
             let range = usize::from(start)..usize::from(end);
             for (output, page) in [(&mut redo, after), (&mut undo, before)] {
-                output.extend_from_slice(&start.to_le_bytes());
-                output.extend_from_slice(&(end - start).to_le_bytes());
+                output.extend_from_slice(header.as_bytes());
                 output.extend_from_slice(&page[range.clone()]);
             }
         }
@@ -73,10 +87,10 @@ impl PagePatch {
     fn visit(mut bytes: &[u8], mut run: impl FnMut(usize, &[u8])) -> Result<(), InvalidPagePatch> {
         let mut previous_end = 0;
         while !bytes.is_empty() {
-            let ([a, b, c, d], rest) =
-                bytes.split_first_chunk::<RUN_HEADER>().ok_or(InvalidPagePatch)?;
-            let start = usize::from(u16::from_le_bytes([*a, *b]));
-            let len = usize::from(u16::from_le_bytes([*c, *d]));
+            let (header, rest) =
+                RunHeader::ref_from_prefix(bytes).map_err(|_size| InvalidPagePatch)?;
+            let start = usize::from(header.start.get());
+            let len = usize::from(header.len.get());
             if len == 0 || start < previous_end || start + len > PAGE_CONTENT_END {
                 return Err(InvalidPagePatch);
             }

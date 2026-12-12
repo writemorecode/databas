@@ -12,7 +12,7 @@ use crate::{
     disk_manager::LockedFile,
     error::{StorageError, StorageResult},
     filesystem::{FileSystem, OpenMode, memory::MemoryFs},
-    log_manager::WAL_FILE_HEADER_LEN,
+    log_manager::{LogManagerError, WAL_FILE_HEADER_LEN},
 };
 
 use super::{RunError, RunResult};
@@ -50,6 +50,20 @@ pub(super) fn check_incompatible_opens() -> RunResult<()> {
         overwrite(&fs, &wal, incompatible)?;
         require_rejection(&fs, target, OpenMode::Existing)?;
     }
+    // An older WAL may consist of just the stable prefix. The version check
+    // must win over a short read of the rest of the current header.
+    overwrite(&fs, &wal, &old_header[..10])?;
+    let error = rejected_open(&fs, target, OpenMode::Existing)?;
+    if !matches!(
+        &error,
+        StorageError::Io(io) if matches!(
+            io.get_ref().and_then(|source| source.downcast_ref::<LogManagerError>()),
+            Some(LogManagerError::UnsupportedVersion { actual: 8, .. })
+        )
+    ) {
+        return Err(RunError::Mismatch(format!("wrong error for short older WAL: {error}")));
+    }
+
     // Conversely, a foreign doublewrite must not cause an otherwise
     // recoverable WAL tail to be truncated.
     let mut torn_wal = original_wal;
@@ -124,6 +138,10 @@ fn open(fs: &FileSystem, path: &Path, mode: OpenMode) -> StorageResult<Storage> 
 }
 
 fn require_rejection(fs: &FileSystem, path: &Path, mode: OpenMode) -> RunResult<()> {
+    rejected_open(fs, path, mode).map(drop)
+}
+
+fn rejected_open(fs: &FileSystem, path: &Path, mode: OpenMode) -> RunResult<StorageError> {
     let snapshot = || -> StorageResult<Vec<_>> {
         [
             path.to_owned(),
@@ -136,13 +154,13 @@ fn require_rejection(fs: &FileSystem, path: &Path, mode: OpenMode) -> RunResult<
         .collect()
     };
     let before = snapshot()?;
-    if open(fs, path, mode).is_ok() || snapshot()? != before {
-        return Err(RunError::Mismatch(format!(
+    match open(fs, path, mode) {
+        Err(error) if snapshot()? == before => Ok(error),
+        _ => Err(RunError::Mismatch(format!(
             "incompatible {mode:?} of {} accepted or modified files",
             path.display()
-        )));
+        ))),
     }
-    Ok(())
 }
 
 fn bytes(fs: &FileSystem, path: &Path) -> StorageResult<Vec<u8>> {

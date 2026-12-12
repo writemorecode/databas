@@ -29,6 +29,8 @@ const _: () = {
     assert!(std::mem::offset_of!(WalFrameHeader, payload_len) == 22);
     assert!(FOOTER_LEN == 20);
     assert!(std::mem::offset_of!(WalFrameFooter, payload_crc32) == 16);
+    assert!(size_of::<WalRecordHeader>() == 9);
+    assert!(std::mem::offset_of!(WalRecordHeader, kind) == 8);
 };
 pub(super) const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
@@ -157,13 +159,29 @@ impl WalFrameHeader {
     }
 }
 
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct WalRecordHeader {
+    prev_lsn: U64,
+    kind: u8,
+}
+
 struct FramePayload<'a>(&'a [u8]);
 
 impl<'a> FramePayload<'a> {
     fn read_record(&mut self) -> Result<DecodedRecord, LogManagerError> {
         use LogRecordKind as Kind;
-        let prev_lsn = u64::from_le_bytes(self.read_array()?);
-        let kind = match self.read_array::<1>()?[0] {
+        let (header, rest) = WalRecordHeader::ref_from_prefix(self.0).map_err(|_size| {
+            // Preserve which field was truncated.
+            let lsn_len = size_of::<U64>();
+            if self.0.len() < lsn_len {
+                LogManagerError::TruncatedFrame { needed: lsn_len, remaining: self.0.len() }
+            } else {
+                LogManagerError::TruncatedFrame { needed: 1, remaining: 0 }
+            }
+        })?;
+        self.0 = rest;
+        let kind = match header.kind {
             KIND_BEGIN => Kind::Begin,
             KIND_COMMIT => Kind::Commit,
             KIND_ROLLBACK => Kind::Rollback,
@@ -218,7 +236,7 @@ impl<'a> FramePayload<'a> {
             }
             kind => return Err(LogManagerError::UnknownRecordKind { kind }),
         };
-        Ok((prev_lsn, kind))
+        Ok((header.prev_lsn.get(), kind))
     }
 
     fn read_logical_undo(&mut self) -> Result<LogRecordKind, LogManagerError> {
@@ -346,8 +364,7 @@ fn encode_records(
     mut emit: impl FnMut(&[u8]) -> Result<(), LogManagerError>,
 ) -> Result<(), LogManagerError> {
     for record in records {
-        emit(&record.prev_lsn.to_le_bytes())?;
-        encode_record(&mut emit, record.kind)?;
+        encode_record(&mut emit, record)?;
     }
     Ok(())
 }
@@ -401,14 +418,15 @@ fn write_frame_footer<W: Write>(
 
 fn encode_record(
     emit: &mut impl FnMut(&[u8]) -> Result<(), LogManagerError>,
-    kind: &LogRecordKind,
+    record: &LogRecord<'_>,
 ) -> Result<(), LogManagerError> {
-    match kind {
-        LogRecordKind::Begin => emit(&[KIND_BEGIN])?,
-        LogRecordKind::Commit => emit(&[KIND_COMMIT])?,
-        LogRecordKind::Rollback => emit(&[KIND_ROLLBACK])?,
+    let header = |kind| WalRecordHeader { prev_lsn: U64::new(record.prev_lsn), kind };
+    match record.kind {
+        LogRecordKind::Begin => emit(header(KIND_BEGIN).as_bytes())?,
+        LogRecordKind::Commit => emit(header(KIND_COMMIT).as_bytes())?,
+        LogRecordKind::Rollback => emit(header(KIND_ROLLBACK).as_bytes())?,
         LogRecordKind::PageUpdate { page_id, incarnation, before_lsn, redo, undo } => {
-            emit(&[KIND_PAGE_UPDATE])?;
+            emit(header(KIND_PAGE_UPDATE).as_bytes())?;
             emit(&(*page_id).to_le_bytes())?;
             emit(&(*incarnation).to_le_bytes())?;
             emit(&(*before_lsn).to_le_bytes())?;
@@ -416,14 +434,14 @@ fn encode_record(
             encode_patch(emit, undo)?;
         }
         LogRecordKind::PageCompensation { page_id, incarnation, redo, undo_next_lsn } => {
-            emit(&[KIND_PAGE_COMPENSATION])?;
+            emit(header(KIND_PAGE_COMPENSATION).as_bytes())?;
             emit(&(*page_id).to_le_bytes())?;
             emit(&(*incarnation).to_le_bytes())?;
             emit(&(*undo_next_lsn).to_le_bytes())?;
             encode_patch(emit, redo)?;
         }
         LogRecordKind::AllocationCompensation { page_id, allocated, undo_next_lsn } => {
-            emit(&[KIND_ALLOCATION_COMPENSATION])?;
+            emit(header(KIND_ALLOCATION_COMPENSATION).as_bytes())?;
             emit(&(*page_id).to_le_bytes())?;
             emit(&(*undo_next_lsn).to_le_bytes())?;
             emit(&[u8::from(*allocated)])?;
@@ -431,7 +449,7 @@ fn encode_record(
         LogRecordKind::LogicalEdit { undo, undo_next_lsn } => {
             let (tag, value) = inverse_payload(&undo.action);
             let (key_len, value_len) = logical_lengths(undo, value)?;
-            emit(&[KIND_LOGICAL_EDIT])?;
+            emit(header(KIND_LOGICAL_EDIT).as_bytes())?;
             emit(&(*undo_next_lsn).to_le_bytes())?;
             emit(&(undo.root).to_le_bytes())?;
             emit(&(undo.incarnation).to_le_bytes())?;
@@ -442,16 +460,16 @@ fn encode_record(
             emit(value)?;
         }
         LogRecordKind::SkipUndo { undo_next_lsn } => {
-            emit(&[KIND_SKIP_UNDO])?;
+            emit(header(KIND_SKIP_UNDO).as_bytes())?;
             emit(&(*undo_next_lsn).to_le_bytes())?;
         }
         LogRecordKind::PageInit { page_id, kind } => {
-            emit(&[KIND_PAGE_INIT])?;
+            emit(header(KIND_PAGE_INIT).as_bytes())?;
             emit(&(*page_id).to_le_bytes())?;
             emit(&[*kind as u8])?;
         }
         LogRecordKind::PageDealloc { page_id } => {
-            emit(&[KIND_PAGE_DEALLOC])?;
+            emit(header(KIND_PAGE_DEALLOC).as_bytes())?;
             emit(&(*page_id).to_le_bytes())?;
         }
     }
