@@ -1,24 +1,35 @@
 //! WAL transaction-frame encoding and validation.
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use crc::{CRC_32_ISO_HDLC, Crc};
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::disk_format;
 use crate::logical_undo::{Inverse, LogicalUndo};
 use crate::page::format::NO_OVERFLOW_PAGE_ID;
 use crate::page_operation::{LeafOperation, LeafPayload, PageOperation};
 use crate::page_patch::{InvalidPagePatch, PagePatch};
 use crate::page_recovery::PageInitKind;
 
-use super::{LogManagerError, LogRecord, LogRecordKind, Lsn, TxnId};
+use super::{LogManagerError, LogRecord, LogRecordKind, Lsn, TxnId, WalHeaderPrefix};
 
 pub(super) type DecodedRecord = (Lsn, LogRecordKind);
 
 const HEADER_MAGIC: [u8; 8] = *b"DBWALHDR";
 const FOOTER_MAGIC: [u8; 8] = *b"DBWALFTR";
 const WAL_FORMAT_VERSION: u16 = 9;
-pub(super) const HEADER_LEN: usize = 8 + 2 + 8 + 4 + 8;
-const FOOTER_LEN: usize = 8 + 8 + 4;
+pub(super) const HEADER_LEN: usize = size_of::<WalFrameHeader>();
+const FOOTER_LEN: usize = size_of::<WalFrameFooter>();
+const _: () = {
+    assert!(HEADER_LEN == 30);
+    assert!(std::mem::offset_of!(WalFrameHeader, txn_id) == 10);
+    assert!(std::mem::offset_of!(WalFrameHeader, record_count) == 18);
+    assert!(std::mem::offset_of!(WalFrameHeader, payload_len) == 22);
+    assert!(FOOTER_LEN == 20);
+    assert!(std::mem::offset_of!(WalFrameFooter, payload_crc32) == 16);
+};
 pub(super) const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
 const KIND_BEGIN: u8 = 1;
@@ -75,37 +86,38 @@ pub(super) fn serialize_transaction<W: Write>(
     Ok(())
 }
 
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
 pub(super) struct WalFrameHeader {
-    pub(super) txn_id: TxnId,
-    record_count: u32,
-    payload_len: u64,
+    prefix: WalHeaderPrefix,
+    txn_id: U64,
+    record_count: U32,
+    payload_len: U64,
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct WalFrameFooter {
+    magic: [u8; 8],
+    txn_id: U64,
+    payload_crc32: U32,
 }
 
 impl WalFrameHeader {
-    pub(super) fn parse(bytes: &[u8; HEADER_LEN]) -> Result<Self, LogManagerError> {
-        let mut bytes = bytes.as_slice();
-        let magic = read_array(&mut bytes)?;
-        if magic != HEADER_MAGIC {
-            return Err(LogManagerError::InvalidHeaderMagic { actual: magic });
-        }
-        let version = u16::from_le_bytes(read_array(&mut bytes)?);
-        if version != WAL_FORMAT_VERSION {
-            return Err(LogManagerError::UnsupportedVersion {
-                expected: WAL_FORMAT_VERSION,
-                actual: version,
-            });
-        }
-        Ok(Self {
-            txn_id: u64::from_le_bytes(read_array(&mut bytes)?),
-            record_count: u32::from_le_bytes(read_array(&mut bytes)?),
-            payload_len: u64::from_le_bytes(read_array(&mut bytes)?),
-        })
+    pub(super) fn parse(bytes: &[u8; HEADER_LEN]) -> Result<&Self, LogManagerError> {
+        let header: &Self = disk_format::prefix(bytes);
+        header.prefix.validate(HEADER_MAGIC, WAL_FORMAT_VERSION)?;
+        Ok(header)
+    }
+
+    pub(super) fn txn_id(&self) -> TxnId {
+        self.txn_id.get()
     }
 
     fn payload_len(&self) -> Result<usize, LogManagerError> {
-        usize::try_from(self.payload_len).map_err(|_out_of_range| {
-            LogManagerError::PayloadLengthTooLarge { payload_len: self.payload_len }
-        })
+        let payload_len = self.payload_len.get();
+        usize::try_from(payload_len)
+            .map_err(|_out_of_range| LogManagerError::PayloadLengthTooLarge { payload_len })
     }
 
     pub(super) fn frame_len(&self) -> Result<usize, LogManagerError> {
@@ -130,17 +142,17 @@ impl WalFrameHeader {
         while !payload.0.is_empty() {
             records.push(payload.read_record()?);
         }
-        if u32::try_from(records.len()) != Ok(self.record_count) {
+        let record_count = self.record_count.get();
+        if u32::try_from(records.len()) != Ok(record_count) {
             return Err(LogManagerError::RecordCountMismatch {
-                expected: self.record_count,
+                expected: record_count,
                 actual: records.len(),
             });
         }
-        let footer = footer.try_into().map_err(|_length| LogManagerError::TruncatedFrame {
-            needed: FOOTER_LEN,
-            remaining: footer.len(),
+        let footer = WalFrameFooter::ref_from_bytes(footer).map_err(|_length| {
+            LogManagerError::TruncatedFrame { needed: FOOTER_LEN, remaining: footer.len() }
         })?;
-        validate_footer(footer, self.txn_id, CRC32.checksum(bytes))?;
+        footer.validate(self.txn_id(), CRC32.checksum(bytes))?;
         Ok(records)
     }
 }
@@ -291,37 +303,27 @@ impl<'a> FramePayload<'a> {
     }
 }
 
-fn read_array<const N: usize>(mut reader: impl Read) -> std::io::Result<[u8; N]> {
-    let mut bytes = [0; N];
-    reader.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-
-fn validate_footer(
-    footer_bytes: &[u8; FOOTER_LEN],
-    txn_id: TxnId,
-    actual_crc: u32,
-) -> Result<(), LogManagerError> {
-    let mut bytes = footer_bytes.as_slice();
-    let magic = read_array(&mut bytes)?;
-    if magic != FOOTER_MAGIC {
-        return Err(LogManagerError::InvalidFooterMagic { actual: magic });
+impl WalFrameFooter {
+    fn validate(&self, txn_id: TxnId, actual_crc: u32) -> Result<(), LogManagerError> {
+        if self.magic != FOOTER_MAGIC {
+            return Err(LogManagerError::InvalidFooterMagic { actual: self.magic });
+        }
+        let footer_txn_id = self.txn_id.get();
+        if footer_txn_id != txn_id {
+            return Err(LogManagerError::FooterTxnIdMismatch {
+                expected: txn_id,
+                actual: footer_txn_id,
+            });
+        }
+        let expected_crc = self.payload_crc32.get();
+        if actual_crc != expected_crc {
+            return Err(LogManagerError::ChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+        Ok(())
     }
-    let footer_txn_id = u64::from_le_bytes(read_array(&mut bytes)?);
-    if footer_txn_id != txn_id {
-        return Err(LogManagerError::FooterTxnIdMismatch {
-            expected: txn_id,
-            actual: footer_txn_id,
-        });
-    }
-    let expected_crc = u32::from_le_bytes(read_array(&mut bytes)?);
-    if actual_crc != expected_crc {
-        return Err(LogManagerError::ChecksumMismatch {
-            expected: expected_crc,
-            actual: actual_crc,
-        });
-    }
-    Ok(())
 }
 
 pub(super) fn validate_record_txn_ids(
@@ -375,11 +377,13 @@ fn write_frame_header<W: Write>(
     entry_count: u32,
     payload_len: u64,
 ) -> std::io::Result<()> {
-    writer.write_all(&HEADER_MAGIC)?;
-    writer.write_all(&WAL_FORMAT_VERSION.to_le_bytes())?;
-    writer.write_all(&txn_id.to_le_bytes())?;
-    writer.write_all(&entry_count.to_le_bytes())?;
-    writer.write_all(&payload_len.to_le_bytes())
+    let header = WalFrameHeader {
+        prefix: WalHeaderPrefix { magic: HEADER_MAGIC, version: U16::new(WAL_FORMAT_VERSION) },
+        txn_id: U64::new(txn_id),
+        record_count: U32::new(entry_count),
+        payload_len: U64::new(payload_len),
+    };
+    writer.write_all(header.as_bytes())
 }
 
 fn write_frame_footer<W: Write>(
@@ -387,9 +391,12 @@ fn write_frame_footer<W: Write>(
     txn_id: TxnId,
     payload_crc32: u32,
 ) -> std::io::Result<()> {
-    writer.write_all(&FOOTER_MAGIC)?;
-    writer.write_all(&txn_id.to_le_bytes())?;
-    writer.write_all(&payload_crc32.to_le_bytes())
+    let footer = WalFrameFooter {
+        magic: FOOTER_MAGIC,
+        txn_id: U64::new(txn_id),
+        payload_crc32: U32::new(payload_crc32),
+    };
+    writer.write_all(footer.as_bytes())
 }
 
 fn encode_record(

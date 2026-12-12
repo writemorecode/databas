@@ -10,6 +10,7 @@ simulation = []
 [dependencies]
 crc = "3.4.0"
 thiserror = "2.0.18"
+zerocopy = { version = "0.8.56", features = ["derive"] }
 
 [lints]
 workspace = true

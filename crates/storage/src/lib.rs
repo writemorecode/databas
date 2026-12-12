@@ -8,6 +8,7 @@
 mod bitset;
 mod btree;
 mod database_header;
+mod disk_format;
 mod disk_manager;
 mod doublewrite;
 mod engine;

@@ -29,11 +29,14 @@ use std::{
 };
 
 use thiserror::Error;
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 #[allow(clippy::redundant_pub_crate)] // Lsn is intentionally crate-private.
 pub(crate) use crate::Lsn;
 use crate::PageId;
 pub use crate::TxnId;
+use crate::disk_format;
 use crate::filesystem::{File, FileSystem, OpenMode};
 use crate::logical_undo::LogicalUndo;
 use crate::page_operation::PageOperation;
@@ -51,8 +54,51 @@ pub const ZERO_LSN: Lsn = 0;
 const WAL_WRITE_BUFFER_LEN: usize = 64 * 1024;
 const WAL_FILE_HEADER_MAGIC: [u8; 8] = *b"DBWALHDR";
 const WAL_FILE_HEADER_VERSION: u16 = 9;
-pub const WAL_FILE_HEADER_LEN: usize = 56;
-const WAL_FILE_HEADER_CHECKSUM_RANGE: std::ops::Range<usize> = 10..14;
+pub const WAL_FILE_HEADER_LEN: usize = size_of::<WalFileHeaderDisk>();
+const _: () = {
+    assert!(size_of::<WalHeaderPrefix>() == 10);
+    assert!(std::mem::offset_of!(WalHeaderPrefix, version) == 8);
+    assert!(WAL_FILE_HEADER_LEN == 56);
+    assert!(std::mem::offset_of!(WalFileHeaderDisk, checksum) == 10);
+    assert!(std::mem::offset_of!(WalFileHeaderDisk, last_assigned_lsn) == 16);
+    assert!(std::mem::offset_of!(WalFileHeaderDisk, max_txn_id) == 24);
+    assert!(std::mem::offset_of!(WalFileHeaderDisk, redo_from) == 32);
+    assert!(std::mem::offset_of!(WalFileHeaderDisk, database_identity) == 40);
+};
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct WalHeaderPrefix {
+    magic: [u8; 8],
+    version: U16,
+}
+
+impl WalHeaderPrefix {
+    fn validate(&self, magic: [u8; 8], version: u16) -> Result<(), LogManagerError> {
+        if self.magic != magic {
+            return Err(LogManagerError::InvalidHeaderMagic { actual: self.magic });
+        }
+        if self.version.get() != version {
+            return Err(LogManagerError::UnsupportedVersion {
+                expected: version,
+                actual: self.version.get(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct WalFileHeaderDisk {
+    prefix: WalHeaderPrefix,
+    checksum: U32,
+    reserved: [u8; 2],
+    last_assigned_lsn: U64,
+    max_txn_id: U64,
+    redo_from: U64,
+    database_identity: [u8; 16],
+}
 
 trait DurableWrite: Write {
     fn sync_all(&mut self) -> std::io::Result<()>;
@@ -258,65 +304,51 @@ fn read_wal_file_header(
     wal_file: &mut File,
     database_identity: [u8; 16],
 ) -> Result<WalFileHeader, LogManagerError> {
-    let mut header = [0; WAL_FILE_HEADER_LEN];
+    let mut bytes = [0; WAL_FILE_HEADER_LEN];
     wal_file.seek(SeekFrom::Start(0))?;
     // Read the stable prefix first: an older header can be shorter.
-    wal_file.read_exact(&mut header[..10])?;
+    let (prefix, rest) = bytes.split_at_mut(size_of::<WalHeaderPrefix>());
+    wal_file.read_exact(prefix)?;
+    disk_format::prefix::<WalHeaderPrefix>(prefix)
+        .validate(WAL_FILE_HEADER_MAGIC, WAL_FILE_HEADER_VERSION)?;
+    wal_file.read_exact(rest)?;
 
-    let mut magic = [0; 8];
-    magic.copy_from_slice(&header[..8]);
-    if magic != WAL_FILE_HEADER_MAGIC {
-        return Err(LogManagerError::InvalidHeaderMagic { actual: magic });
-    }
-
-    let mut version_bytes = [0; 2];
-    version_bytes.copy_from_slice(&header[8..10]);
-    let version = u16::from_le_bytes(version_bytes);
-    if version != WAL_FILE_HEADER_VERSION {
-        return Err(LogManagerError::UnsupportedVersion {
-            expected: WAL_FILE_HEADER_VERSION,
-            actual: version,
-        });
-    }
-
-    wal_file.read_exact(&mut header[10..])?;
-    let mut checksum_bytes = [0; 4];
-    checksum_bytes.copy_from_slice(&header[WAL_FILE_HEADER_CHECKSUM_RANGE]);
-    let expected = u32::from_le_bytes(checksum_bytes);
-    header[WAL_FILE_HEADER_CHECKSUM_RANGE].fill(0);
-    let actual = CRC32.checksum(&header);
+    let header: &mut WalFileHeaderDisk = disk_format::prefix_mut(&mut bytes);
+    let expected = header.checksum.get();
+    header.checksum.set(0);
+    let actual = CRC32.checksum(header.as_bytes());
     if actual != expected {
         return Err(LogManagerError::FileHeaderChecksumMismatch { expected, actual });
     }
 
-    if header[40..] != database_identity {
+    if header.database_identity != database_identity {
         return Err(LogManagerError::ForeignDatabase);
     }
 
-    let mut last_assigned_lsn_bytes = [0; 8];
-    last_assigned_lsn_bytes.copy_from_slice(&header[16..24]);
-    let last_assigned_lsn = u64::from_le_bytes(last_assigned_lsn_bytes);
-    let mut max_txn_id_bytes = [0; 8];
-    max_txn_id_bytes.copy_from_slice(&header[24..32]);
-    let max_txn_id = u64::from_le_bytes(max_txn_id_bytes);
-    let mut redo_from_bytes = [0; 8];
-    redo_from_bytes.copy_from_slice(&header[32..40]);
-    let redo_from = u64::from_le_bytes(redo_from_bytes);
-    Ok(WalFileHeader { database_identity, last_assigned_lsn, max_txn_id, redo_from })
+    Ok(WalFileHeader {
+        database_identity,
+        last_assigned_lsn: header.last_assigned_lsn.get(),
+        max_txn_id: header.max_txn_id.get(),
+        redo_from: header.redo_from.get(),
+    })
 }
 
 fn write_wal_file_header(wal_file: &mut File, wal: WalFileHeader) -> Result<(), LogManagerError> {
-    let mut header = [0; WAL_FILE_HEADER_LEN];
-    header[0..8].copy_from_slice(&WAL_FILE_HEADER_MAGIC);
-    header[8..10].copy_from_slice(&WAL_FILE_HEADER_VERSION.to_le_bytes());
-    header[16..24].copy_from_slice(&wal.last_assigned_lsn.to_le_bytes());
-    header[24..32].copy_from_slice(&wal.max_txn_id.to_le_bytes());
-    header[32..40].copy_from_slice(&wal.redo_from.to_le_bytes());
-    header[40..].copy_from_slice(&wal.database_identity);
-    let checksum = CRC32.checksum(&header);
-    header[WAL_FILE_HEADER_CHECKSUM_RANGE].copy_from_slice(&checksum.to_le_bytes());
+    let mut header = WalFileHeaderDisk {
+        prefix: WalHeaderPrefix {
+            magic: WAL_FILE_HEADER_MAGIC,
+            version: U16::new(WAL_FILE_HEADER_VERSION),
+        },
+        checksum: U32::new(0),
+        reserved: [0; 2],
+        last_assigned_lsn: U64::new(wal.last_assigned_lsn),
+        max_txn_id: U64::new(wal.max_txn_id),
+        redo_from: U64::new(wal.redo_from),
+        database_identity: wal.database_identity,
+    };
+    header.checksum.set(CRC32.checksum(header.as_bytes()));
     wal_file.seek(SeekFrom::Start(0))?;
-    wal_file.write_all(&header)?;
+    wal_file.write_all(header.as_bytes())?;
     Ok(())
 }
 
@@ -571,12 +603,12 @@ fn read_log(
             }
             Err(error) => return Err(error),
         };
-        max_txn_id = max_txn_id.max(header.txn_id);
+        max_txn_id = max_txn_id.max(header.txn_id());
         for (prev_lsn, kind) in kinds {
             next_lsn = next_lsn.checked_add(1).ok_or(LogManagerError::LsnExhausted)?;
             records.push(RecoveryLogRecord {
                 lsn: next_lsn,
-                txn_id: header.txn_id,
+                txn_id: header.txn_id(),
                 prev_lsn,
                 kind,
             });
