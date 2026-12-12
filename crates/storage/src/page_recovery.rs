@@ -1,13 +1,46 @@
 //! Recovery metadata is independent of page contents and survives a rebuild.
 
+use std::mem::offset_of;
+
+use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+use crate::disk_format;
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::page::{RawInterior, RawLeaf, Write, format};
-use crate::types::{PAGE_CHECKSUM_OFFSET, PAGE_CONTENT_END};
+use crate::types::PAGE_CONTENT_END;
 use crate::{Lsn, PAGE_SIZE, PageId};
 
 /// Fixed trailer shared by data pages, allocation bitmaps and page zero.
+/// The disk layer owns the checksum; in-memory page images keep it zero.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+pub struct PageTrailer {
+    incarnation: U64,
+    lsn: U64,
+    pub checksum: U32,
+}
+
+const _: () = {
+    assert!(size_of::<PageTrailer>() == 20);
+    assert!(offset_of!(PageTrailer, lsn) == 8);
+    assert!(PageTrailer::CHECKSUM_OFFSET == 4092);
+};
+
+impl PageTrailer {
+    pub const CHECKSUM_OFFSET: usize = PAGE_CONTENT_END + offset_of!(Self, checksum);
+
+    pub fn view(bytes: &[u8; PAGE_SIZE]) -> &Self {
+        disk_format::prefix(&bytes[PAGE_CONTENT_END..])
+    }
+
+    pub fn view_mut(bytes: &mut [u8; PAGE_SIZE]) -> &mut Self {
+        disk_format::prefix_mut(&mut bytes[PAGE_CONTENT_END..])
+    }
+}
+
 /// Data-page incarnations are their PageInit LSN. Zero is reserved for
 /// fixed-address metadata pages and uninitialized file space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,10 +51,8 @@ pub struct PageRecovery {
 
 impl PageRecovery {
     pub fn read(bytes: &[u8; PAGE_SIZE]) -> Self {
-        Self {
-            incarnation: format::read_u64(bytes, PAGE_CONTENT_END),
-            lsn: format::read_u64(bytes, PAGE_CHECKSUM_OFFSET - size_of::<Lsn>()),
-        }
+        let trailer = PageTrailer::view(bytes);
+        Self { incarnation: trailer.incarnation.get(), lsn: trailer.lsn.get() }
     }
 
     pub fn live_incarnation(self, page: PageId) -> StorageResult<std::num::NonZeroU64> {
@@ -38,12 +69,13 @@ impl PageRecovery {
     }
 
     pub fn write(self, bytes: &mut [u8; PAGE_SIZE]) {
-        format::write_u64(bytes, PAGE_CONTENT_END, self.incarnation);
-        format::write_u64(bytes, PAGE_CHECKSUM_OFFSET - size_of::<Lsn>(), self.lsn);
+        let trailer = PageTrailer::view_mut(bytes);
+        trailer.incarnation.set(self.incarnation);
+        trailer.lsn.set(self.lsn);
     }
 
     pub fn stamp_lsn(bytes: &mut [u8; PAGE_SIZE], lsn: Lsn) {
-        Self { lsn, ..Self::read(bytes) }.write(bytes);
+        PageTrailer::view_mut(bytes).lsn.set(lsn);
     }
 
     pub fn require_incarnation(self, page_id: PageId, expected: Lsn) -> StorageResult<()> {

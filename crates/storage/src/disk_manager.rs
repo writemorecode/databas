@@ -11,8 +11,7 @@ use crate::database_header::{DATABASE_HEADER_PAGE_ID, DatabaseHeader, missing_he
 use crate::doublewrite::{Doublewrite, StagedDoublewrite, write_home};
 use crate::error::StorageResult;
 use crate::filesystem::{File, FileSystem, OpenMode};
-use crate::page_recovery::PageRecovery;
-use crate::types::PAGE_CHECKSUM_OFFSET;
+use crate::page_recovery::{PageRecovery, PageTrailer};
 use crate::{PAGE_SIZE, PageId};
 
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
@@ -196,7 +195,7 @@ impl PageFile {
         self.check_extent(page_id)?;
         read_home(&mut self.file, page_id, buf)?;
         verify_checksum(page_id, buf)?;
-        buf[PAGE_CHECKSUM_OFFSET..].fill(0);
+        PageTrailer::view_mut(buf).checksum.set(0);
         Ok(())
     }
 
@@ -214,10 +213,10 @@ impl PageFile {
         buf: &[u8; PAGE_SIZE],
     ) -> DiskManagerResult<()> {
         self.check_extent(page_id)?;
-        debug_assert!(buf[PAGE_CHECKSUM_OFFSET..].iter().all(|&byte| byte == 0));
+        debug_assert_eq!(PageTrailer::view(buf).checksum.get(), 0);
         let mut page = *buf;
         let checksum = checksum(page_id, &page);
-        page[PAGE_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        PageTrailer::view_mut(&mut page).checksum.set(checksum);
 
         Ok(self.protection.write_page(&mut self.file, page_id, &page)?)
     }
@@ -232,17 +231,12 @@ fn read_home(file: &mut File, page: PageId, buffer: &mut [u8; PAGE_SIZE]) -> Dis
 fn checksum(page_id: PageId, page: &[u8; PAGE_SIZE]) -> u32 {
     let mut digest = CRC32.digest();
     digest.update(&page_id.to_le_bytes());
-    digest.update(&page[..PAGE_CHECKSUM_OFFSET]);
+    digest.update(&page[..PageTrailer::CHECKSUM_OFFSET]);
     digest.finalize()
 }
 
 fn verify_checksum(page_id: PageId, buf: &[u8; PAGE_SIZE]) -> DiskManagerResult<()> {
-    let expected = u32::from_le_bytes([
-        buf[PAGE_CHECKSUM_OFFSET],
-        buf[PAGE_CHECKSUM_OFFSET + 1],
-        buf[PAGE_CHECKSUM_OFFSET + 2],
-        buf[PAGE_CHECKSUM_OFFSET + 3],
-    ]);
+    let expected = PageTrailer::view(buf).checksum.get();
     let actual = checksum(page_id, buf);
     if expected != actual {
         return Err(DiskManagerError::ChecksumMismatch { page_id, expected, actual });

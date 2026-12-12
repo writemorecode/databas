@@ -1,7 +1,11 @@
 //! Maps physical page IDs to persisted extent bitmaps and owns their page format.
 
+use zerocopy::byteorder::little_endian::U64;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
 use crate::bitset::BitSet;
 use crate::database_header::DatabaseHeader;
+use crate::disk_format;
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
@@ -9,10 +13,22 @@ use crate::page_recovery::PageRecovery;
 use crate::types::PAGE_CONTENT_END;
 use crate::{Lsn, PAGE_SIZE, PageId};
 
-pub const BITMAP_OFFSET: usize = 16;
+pub const BITMAP_OFFSET: usize = size_of::<BitmapHeader>();
 const BITMAP_BITS: usize = (PAGE_CONTENT_END - BITMAP_OFFSET) * 8;
 pub const PAGES_PER_EXTENT: u64 = BITMAP_BITS as u64;
 const BITMAP_MAGIC: &[u8; 8] = b"DBBITMAP";
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct BitmapHeader {
+    magic: [u8; 8],
+    page_id: U64,
+}
+
+const _: () = {
+    assert!(BITMAP_OFFSET == 16);
+    assert!(std::mem::offset_of!(BitmapHeader, page_id) == 8);
+};
 
 pub(super) struct AllocationBitmap {
     pages: Vec<[u8; PAGE_SIZE]>,
@@ -55,8 +71,8 @@ impl AllocationBitmap {
             return DatabaseHeader::encode_page();
         }
         let mut bytes = [0; PAGE_SIZE];
-        bytes[..8].copy_from_slice(BITMAP_MAGIC);
-        bytes[8..16].copy_from_slice(&page_id.to_le_bytes());
+        *disk_format::prefix_mut(&mut bytes) =
+            BitmapHeader { magic: *BITMAP_MAGIC, page_id: U64::new(page_id) };
         BitSet::new(&mut bytes[BITMAP_OFFSET..PAGE_CONTENT_END]).set(0, true);
         bytes
     }
@@ -72,8 +88,11 @@ impl AllocationBitmap {
         }
         if page_id == 0 {
             DatabaseHeader::validate_page(&bytes)?;
-        } else if &bytes[..8] != BITMAP_MAGIC || bytes[8..16] != page_id.to_le_bytes() {
-            return Err(invalid_bitmap(page_id));
+        } else {
+            let header: &BitmapHeader = disk_format::prefix(&bytes);
+            if &header.magic != BITMAP_MAGIC || header.page_id.get() != page_id {
+                return Err(invalid_bitmap(page_id));
+            }
         }
         if PageRecovery::read(&bytes).incarnation != 0
             || !BitSet::new(&bytes[BITMAP_OFFSET..PAGE_CONTENT_END]).contains(0)

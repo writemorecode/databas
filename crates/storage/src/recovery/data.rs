@@ -10,7 +10,7 @@ use crate::log_manager::{LogManagerError, LogRecordKind as Kind, RecoveryLogReco
 use crate::page::format::{FORMAT_VERSION, PageHeader};
 use crate::page_allocator::PageAllocator;
 use crate::page_patch::PagePatch;
-use crate::page_recovery::{PageInitKind, PageRecovery};
+use crate::page_recovery::{PageInitKind, PageRecovery, PageTrailer};
 use crate::{Lsn, PAGE_SIZE, PageId};
 
 pub(super) struct DataRedo<'a> {
@@ -155,7 +155,7 @@ pub(super) fn validate_data(
         || recovery.lsn < recovery.incarnation
         || PageInitKind::from_tag(header.kind).is_none()
         || header.version != FORMAT_VERSION
-        || image[crate::types::PAGE_CHECKSUM_OFFSET..].iter().any(|byte| *byte != 0)
+        || PageTrailer::view(image).checksum.get() != 0
     {
         return Err(invalid_metadata(page_id, recovery));
     }

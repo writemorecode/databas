@@ -16,10 +16,13 @@
 
 use std::{
     io::{Read, Seek, SeekFrom, Write},
+    mem::offset_of,
     path::Path,
 };
 
 use crc::{CRC_32_ISO_HDLC, Crc};
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::filesystem::{File, FileSystem, OpenMode};
 use crate::{PAGE_SIZE, PageId, database_header::FORMAT_VERSION};
@@ -28,10 +31,56 @@ const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 const MAGIC: &[u8; 8] = b"DBDBLWR\0";
 const SLOT_MAGIC: &[u8; 8] = b"DBSTAGE\0";
 const VERSION: u16 = 1;
-const HEADER_LEN: usize = 64;
-const SLOT_HEADER_LEN: usize = 24;
-const SLOT_LEN: usize = SLOT_HEADER_LEN + PAGE_SIZE + 4;
+const HEADER_LEN: usize = size_of::<DoublewriteHeader>();
+const SLOT_LEN: usize = size_of::<DoublewriteSlot>();
 const MAX_SLOTS: usize = 32;
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct DoublewriteHeader {
+    magic: [u8; 8],
+    version: U16,
+    database_version: U16,
+    reserved_before_identity: [u8; 4],
+    identity: [u8; 16],
+    reserved: [u8; 28],
+    checksum: U32,
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct DoublewriteSlotHeader {
+    magic: [u8; 8],
+    page_id: U64,
+    page_size: U64,
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct DoublewriteSlot {
+    header: DoublewriteSlotHeader,
+    page: [u8; PAGE_SIZE],
+    checksum: U32,
+}
+
+const _: () = {
+    assert!(HEADER_LEN == 64);
+    assert!(offset_of!(DoublewriteHeader, version) == 8);
+    assert!(offset_of!(DoublewriteHeader, database_version) == 10);
+    assert!(offset_of!(DoublewriteHeader, identity) == 16);
+    assert!(offset_of!(DoublewriteHeader, checksum) == 60);
+    assert!(offset_of!(DoublewriteSlotHeader, page_id) == 8);
+    assert!(offset_of!(DoublewriteSlotHeader, page_size) == 16);
+    assert!(offset_of!(DoublewriteSlot, page) == 24);
+    assert!(offset_of!(DoublewriteSlot, checksum) == 24 + PAGE_SIZE);
+    assert!(SLOT_LEN == 24 + PAGE_SIZE + 4);
+};
+
+impl DoublewriteSlot {
+    fn checksum(&self) -> u32 {
+        CRC.checksum(&self.as_bytes()[..offset_of!(Self, checksum)])
+    }
+}
 
 type PendingPages = Vec<(PageId, [u8; PAGE_SIZE])>;
 
@@ -49,10 +98,10 @@ pub struct Doublewrite {
 
 impl Doublewrite {
     pub(crate) fn create(fs: &FileSystem, path: &Path, database: &File) -> std::io::Result<Self> {
-        let bytes = header(database.identity()?);
+        let header = header(database.identity()?);
         let sidecar = path.with_added_extension("doublewrite");
         let mut file = fs.open(&sidecar, OpenMode::CreateNew)?;
-        file.write_all(&bytes)?;
+        file.write_all(header.as_bytes())?;
         file.sync_all()?;
         fs.sync_parent(&sidecar)?;
         Ok(Self { file, batch: Batch::Open(0) })
@@ -105,15 +154,18 @@ impl Doublewrite {
         page_id: PageId,
         page: &[u8; PAGE_SIZE],
     ) -> std::io::Result<()> {
-        let mut bytes = [0; SLOT_LEN];
-        bytes[..8].copy_from_slice(SLOT_MAGIC);
-        bytes[8..16].copy_from_slice(&page_id.to_le_bytes());
-        bytes[16..24].copy_from_slice(&(PAGE_SIZE as u64).to_le_bytes());
-        bytes[SLOT_HEADER_LEN..SLOT_LEN - 4].copy_from_slice(page);
-        let checksum = CRC.checksum(&bytes[..SLOT_LEN - 4]);
-        bytes[SLOT_LEN - 4..].copy_from_slice(&checksum.to_le_bytes());
+        let mut staged = DoublewriteSlot {
+            header: DoublewriteSlotHeader {
+                magic: *SLOT_MAGIC,
+                page_id: U64::new(page_id),
+                page_size: U64::new(PAGE_SIZE as u64),
+            },
+            page: *page,
+            checksum: U32::new(0),
+        };
+        staged.checksum.set(staged.checksum());
         self.file.seek(SeekFrom::Start((HEADER_LEN + slot * SLOT_LEN) as u64))?;
-        self.file.write_all(&bytes)?;
+        self.file.write_all(staged.as_bytes())?;
         self.file.sync_all()?;
         Ok(())
     }
@@ -137,7 +189,7 @@ impl StagedDoublewrite {
         }
         let mut actual = [0; HEADER_LEN];
         file.read_exact(&mut actual)?;
-        if actual != header(database.identity()?) {
+        if actual != header(database.identity()?).as_bytes() {
             return Err(invalid("incompatible or foreign doublewrite header"));
         }
         Ok(Some(Self(file)))
@@ -153,26 +205,18 @@ impl StagedDoublewrite {
             (len.saturating_sub(HEADER_LEN as u64) / SLOT_LEN as u64).min(MAX_SLOTS as u64);
         let mut pending = Vec::new();
         self.0.seek(SeekFrom::Start(HEADER_LEN as u64))?;
-        let mut bytes = [0; SLOT_LEN];
+        let mut staged = DoublewriteSlot::new_zeroed();
         for _ in 0..complete_slots {
-            self.0.read_exact(&mut bytes)?;
-            let checksum = u32::from_le_bytes(
-                bytes[SLOT_LEN - 4..]
-                    .try_into()
-                    .map_err(|_length| invalid("short slot checksum"))?,
-            );
-            if CRC.checksum(&bytes[..SLOT_LEN - 4]) != checksum {
+            self.0.read_exact(staged.as_mut_bytes())?;
+            if staged.checksum() != staged.checksum.get() {
                 break;
             }
-            if &bytes[..8] != SLOT_MAGIC || bytes[16..24] != (PAGE_SIZE as u64).to_le_bytes() {
+            if &staged.header.magic != SLOT_MAGIC
+                || staged.header.page_size.get() != PAGE_SIZE as u64
+            {
                 return Err(invalid("invalid doublewrite slot descriptor"));
             }
-            let page_id = u64::from_le_bytes(
-                bytes[8..16].try_into().map_err(|_length| invalid("short slot page id"))?,
-            );
-            let mut page = [0; PAGE_SIZE];
-            page.copy_from_slice(&bytes[SLOT_HEADER_LEN..SLOT_LEN - 4]);
-            pending.push((page_id, page));
+            pending.push((staged.header.page_id.get(), staged.page));
         }
         Ok(pending)
     }
@@ -199,15 +243,19 @@ pub fn write_home(
     file.write_all(bytes)
 }
 
-fn header(identity: [u8; 16]) -> [u8; HEADER_LEN] {
-    let mut bytes = [0; HEADER_LEN];
-    bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
-    bytes[10..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    bytes[16..32].copy_from_slice(&identity);
-    let checksum = CRC.checksum(&bytes[..HEADER_LEN - 4]);
-    bytes[HEADER_LEN - 4..].copy_from_slice(&checksum.to_le_bytes());
-    bytes
+fn header(identity: [u8; 16]) -> DoublewriteHeader {
+    let mut header = DoublewriteHeader {
+        magic: *MAGIC,
+        version: U16::new(VERSION),
+        database_version: U16::new(FORMAT_VERSION),
+        reserved_before_identity: [0; 4],
+        identity,
+        reserved: [0; 28],
+        checksum: U32::new(0),
+    };
+    let checksum = CRC.checksum(&header.as_bytes()[..offset_of!(DoublewriteHeader, checksum)]);
+    header.checksum.set(checksum);
+    header
 }
 
 fn invalid(message: &'static str) -> std::io::Error {

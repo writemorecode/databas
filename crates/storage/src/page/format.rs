@@ -267,18 +267,6 @@ pub(super) fn write_slot(bytes: &mut [u8; PAGE_SIZE], offset: usize, cell_offset
     disk_format::prefix_mut::<U16>(&mut bytes[offset..]).set(cell_offset);
 }
 
-/// Reads a little-endian `u64` from `bytes` at `offset`.
-pub fn read_u64(bytes: &[u8; PAGE_SIZE], offset: usize) -> u64 {
-    let mut value = [0; size_of::<u64>()];
-    value.copy_from_slice(&bytes[offset..offset + size_of::<u64>()]);
-    u64::from_le_bytes(value)
-}
-
-/// Writes a little-endian `u64` into `bytes` at `offset`.
-pub fn write_u64(bytes: &mut [u8; PAGE_SIZE], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
 /// Returns the byte offset of `slot_index` within a slot directory.
 pub const fn slot_entry_offset(header_size: usize, slot_index: SlotId) -> usize {
     header_size + (slot_index as usize * SLOT_ENTRY_SIZE)

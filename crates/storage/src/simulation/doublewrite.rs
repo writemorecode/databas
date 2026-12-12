@@ -14,8 +14,7 @@ use crate::{
         FileSystem, OpenMode,
         memory::{Effect, Fault, MemoryFs, Operation},
     },
-    page_recovery::{PageInitKind, PageRecovery},
-    types::PAGE_CHECKSUM_OFFSET,
+    page_recovery::{PageInitKind, PageRecovery, PageTrailer},
 };
 
 use super::{RunError, RunResult};
@@ -103,7 +102,7 @@ fn verify_intermediate(fs: &MemoryFs, expected: &[Page]) -> RunResult<()> {
     let mut page = [0; PAGE_SIZE];
     for (id, final_image) in expected.iter().take(4).enumerate() {
         file.read_exact(&mut page).map_err(StorageError::from)?;
-        page[PAGE_CHECKSUM_OFFSET..].fill(0);
+        PageTrailer::view_mut(&mut page).checksum.set(0);
         if &page != final_image && !(id == 3 && page == data(10, 25, 3)) {
             return Err(RunError::Mismatch(format!("intermediate rewind of page {id}")));
         }

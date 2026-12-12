@@ -1,6 +1,7 @@
 use core::marker::PhantomData;
 
 use crate::disk_format;
+use crate::page_recovery::PageTrailer;
 use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
@@ -673,7 +674,7 @@ fn validate_header(bytes: &[u8; PAGE_SIZE], expected_kind: format::PageKind) -> 
             actual: header.version,
         });
     }
-    if bytes[crate::types::PAGE_CHECKSUM_OFFSET..].iter().any(|byte| *byte != 0) {
+    if PageTrailer::view(bytes).checksum.get() != 0 {
         return Err(PageError::MalformedPage(PageCorruption::ReservedFooterNotZero));
     }
 

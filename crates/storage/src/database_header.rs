@@ -1,6 +1,13 @@
+use std::mem::offset_of;
+
+use zerocopy::byteorder::little_endian::U16;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+use crate::disk_format;
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
+use crate::page_allocator::BITMAP_OFFSET;
 use crate::{PAGE_SIZE, PAGE_SIZE_U16, PageId};
 
 pub const DATABASE_HEADER_PAGE_ID: PageId = 0;
@@ -8,32 +15,47 @@ pub const DATABASE_HEADER_PAGE_ID: PageId = 0;
 const MAGIC: &[u8; 8] = b"DATABAS\0";
 // Version 15 requires identity-bound WAL segments, including checkpoint replacements.
 pub const FORMAT_VERSION: u16 = 15;
-const HEADER_LEN: usize = 12;
 
-/// Fixed-format database file header stored on page 0.
-pub struct DatabaseHeader;
+/// Fixed-format database file header stored before the first bitmap on page 0.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+pub struct DatabaseHeader {
+    magic: [u8; 8],
+    version: U16,
+    page_size: U16,
+    reserved: [u8; 4],
+}
+
+const _: () = {
+    assert!(size_of::<DatabaseHeader>() == BITMAP_OFFSET);
+    assert!(offset_of!(DatabaseHeader, version) == 8);
+    assert!(offset_of!(DatabaseHeader, page_size) == 10);
+    assert!(offset_of!(DatabaseHeader, reserved) == 12);
+};
 
 impl DatabaseHeader {
     pub(crate) fn encode_page() -> [u8; PAGE_SIZE] {
         let mut page = [0u8; PAGE_SIZE];
-        page[0..8].copy_from_slice(MAGIC);
-        page[8..10].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        page[10..12].copy_from_slice(&PAGE_SIZE_U16.to_le_bytes());
-        page[crate::page_allocator::BITMAP_OFFSET] = 1;
+        *disk_format::prefix_mut(&mut page) = Self {
+            magic: *MAGIC,
+            version: U16::new(FORMAT_VERSION),
+            page_size: U16::new(PAGE_SIZE_U16),
+            reserved: [0; 4],
+        };
+        page[BITMAP_OFFSET] = 1;
         page
     }
 
     pub(crate) fn validate_page(page: &[u8; PAGE_SIZE]) -> StorageResult<()> {
-        if &page[0..8] != MAGIC {
-            let mut actual = [0u8; 8];
-            actual.copy_from_slice(&page[0..8]);
+        let header: &Self = disk_format::prefix(page);
+        if &header.magic != MAGIC {
             return Err(corrupt_header(CorruptionKind::InvalidDatabaseMagic {
                 expected: *MAGIC,
-                actual,
+                actual: header.magic,
             }));
         }
 
-        let version = u16::from_le_bytes([page[8], page[9]]);
+        let version = header.version.get();
         if version != FORMAT_VERSION {
             return Err(corrupt_header(CorruptionKind::UnsupportedDatabaseVersion {
                 expected: FORMAT_VERSION,
@@ -41,7 +63,7 @@ impl DatabaseHeader {
             }));
         }
 
-        let page_size = u16::from_le_bytes([page[10], page[11]]) as usize;
+        let page_size = usize::from(header.page_size.get());
         if page_size != PAGE_SIZE {
             return Err(corrupt_header(CorruptionKind::InvalidDatabasePageSize {
                 expected: PAGE_SIZE,
@@ -49,7 +71,7 @@ impl DatabaseHeader {
             }));
         }
 
-        if page[HEADER_LEN..crate::page_allocator::BITMAP_OFFSET].iter().any(|byte| *byte != 0) {
+        if header.reserved != [0; 4] {
             return Err(corrupt_header(CorruptionKind::DatabaseHeaderReservedBytesNotZero));
         }
 
