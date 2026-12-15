@@ -107,7 +107,7 @@ struct WalFrameFooter {
 
 impl WalFrameHeader {
     pub(super) fn parse(bytes: &[u8; HEADER_LEN]) -> Result<&Self, LogManagerError> {
-        let header: &Self = disk_format::prefix(bytes);
+        let header: &Self = disk_format::expect_prefix(bytes);
         header.prefix.validate(HEADER_MAGIC, WAL_FORMAT_VERSION)?;
         Ok(header)
     }

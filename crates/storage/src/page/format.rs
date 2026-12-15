@@ -81,11 +81,11 @@ impl PageHeader {
     }
 
     pub fn view(bytes: &[u8; PAGE_SIZE]) -> &Self {
-        disk_format::prefix(bytes)
+        disk_format::expect_prefix(bytes)
     }
 
     pub fn view_mut(bytes: &mut [u8; PAGE_SIZE]) -> &mut Self {
-        disk_format::prefix_mut(bytes)
+        disk_format::expect_prefix_mut(bytes)
     }
 
     pub fn has_zero_slot_metadata(&self) -> bool {
@@ -260,11 +260,11 @@ fn decode_page_link(page_id: PageId) -> Option<PageId> {
 }
 
 pub(super) fn read_slot(bytes: &[u8; PAGE_SIZE], offset: usize) -> u16 {
-    disk_format::prefix::<U16>(&bytes[offset..]).get()
+    disk_format::expect_prefix::<U16>(&bytes[offset..]).get()
 }
 
 pub(super) fn write_slot(bytes: &mut [u8; PAGE_SIZE], offset: usize, cell_offset: u16) {
-    disk_format::prefix_mut::<U16>(&mut bytes[offset..]).set(cell_offset);
+    disk_format::expect_prefix_mut::<U16>(&mut bytes[offset..]).set(cell_offset);
 }
 
 /// Returns the byte offset of `slot_index` within a slot directory.

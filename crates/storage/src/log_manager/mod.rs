@@ -309,11 +309,11 @@ fn read_wal_file_header(
     // Read the stable prefix first: an older header can be shorter.
     let (prefix, rest) = bytes.split_at_mut(size_of::<WalHeaderPrefix>());
     wal_file.read_exact(prefix)?;
-    disk_format::prefix::<WalHeaderPrefix>(prefix)
+    disk_format::expect_prefix::<WalHeaderPrefix>(prefix)
         .validate(WAL_FILE_HEADER_MAGIC, WAL_FILE_HEADER_VERSION)?;
     wal_file.read_exact(rest)?;
 
-    let header: &mut WalFileHeaderDisk = disk_format::prefix_mut(&mut bytes);
+    let header: &mut WalFileHeaderDisk = disk_format::expect_prefix_mut(&mut bytes);
     let expected = header.checksum.get();
     header.checksum.set(0);
     let actual = CRC32.checksum(header.as_bytes());

@@ -71,7 +71,7 @@ impl AllocationBitmap {
             return DatabaseHeader::encode_page();
         }
         let mut bytes = [0; PAGE_SIZE];
-        *disk_format::prefix_mut(&mut bytes) =
+        *disk_format::expect_prefix_mut(&mut bytes) =
             BitmapHeader { magic: *BITMAP_MAGIC, page_id: U64::new(page_id) };
         BitSet::new(&mut bytes[BITMAP_OFFSET..PAGE_CONTENT_END]).set(0, true);
         bytes
@@ -89,7 +89,7 @@ impl AllocationBitmap {
         if page_id == 0 {
             DatabaseHeader::validate_page(&bytes)?;
         } else {
-            let header: &BitmapHeader = disk_format::prefix(&bytes);
+            let header: &BitmapHeader = disk_format::expect_prefix(&bytes);
             if &header.magic != BITMAP_MAGIC || header.page_id.get() != page_id {
                 return Err(invalid_bitmap(page_id));
             }

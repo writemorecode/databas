@@ -156,7 +156,7 @@ fn read_freeblock(
         return Err(PageError::MalformedPage(PageCorruption::FreeblockOffsetOutOfBounds));
     }
 
-    let header: &FreeblockHeader = disk_format::prefix(&bytes[offset..]);
+    let header: &FreeblockHeader = disk_format::expect_prefix(&bytes[offset..]);
     let size = header.size.get();
     if (size as usize) < FREEBLOCK_HEADER_SIZE {
         return Err(PageError::MalformedPage(PageCorruption::FreeblockTooSmall));
@@ -474,14 +474,14 @@ where
     }
 
     fn write_freeblock(&mut self, offset: u16, next: Option<u16>, size: u16) {
-        *disk_format::prefix_mut(&mut self.bytes_mut()[usize::from(offset)..]) =
+        *disk_format::expect_prefix_mut(&mut self.bytes_mut()[usize::from(offset)..]) =
             FreeblockHeader::new(size, next);
     }
 
     fn set_chain_link(&mut self, previous: Option<Freeblock>, next: Option<u16>) {
         match previous {
             Some(previous) => {
-                disk_format::prefix_mut::<FreeblockHeader>(
+                disk_format::expect_prefix_mut::<FreeblockHeader>(
                     &mut self.bytes_mut()[usize::from(previous.offset)..],
                 )
                 .set_next(next);
@@ -634,7 +634,7 @@ impl<'a> Page<Write<'a>, Interior> {
         page_id: PageId,
     ) -> Self {
         let mut page = Self::initialize(bytes);
-        disk_format::prefix_mut::<InteriorPageHeader>(page.bytes_mut())
+        disk_format::expect_prefix_mut::<InteriorPageHeader>(page.bytes_mut())
             .rightmost_child
             .set(page_id);
         page

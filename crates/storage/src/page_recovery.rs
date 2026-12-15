@@ -33,11 +33,11 @@ impl PageTrailer {
     pub const CHECKSUM_OFFSET: usize = PAGE_CONTENT_END + offset_of!(Self, checksum);
 
     pub fn view(bytes: &[u8; PAGE_SIZE]) -> &Self {
-        disk_format::prefix(&bytes[PAGE_CONTENT_END..])
+        disk_format::expect_prefix(&bytes[PAGE_CONTENT_END..])
     }
 
     pub fn view_mut(bytes: &mut [u8; PAGE_SIZE]) -> &mut Self {
-        disk_format::prefix_mut(&mut bytes[PAGE_CONTENT_END..])
+        disk_format::expect_prefix_mut(&mut bytes[PAGE_CONTENT_END..])
     }
 }
 

@@ -57,7 +57,7 @@ pub fn write_cell_with_payload(
     first_overflow_page_id: Option<PageId>,
     inline_payload: &[u8],
 ) {
-    *disk_format::prefix_mut(&mut bytes[cell_offset..]) = LeafCellPrefix {
+    *disk_format::expect_prefix_mut(&mut bytes[cell_offset..]) = LeafCellPrefix {
         cell: CellPrefix::new(payload_len, first_overflow_page_id),
         key_len: U16::new(key_len),
         value_len: U16::new(value_len),

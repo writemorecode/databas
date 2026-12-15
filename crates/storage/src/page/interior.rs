@@ -55,7 +55,7 @@ pub fn write_cell_with_payload(
     first_overflow_page_id: Option<PageId>,
     inline_payload: &[u8],
 ) {
-    *disk_format::prefix_mut(&mut bytes[cell_offset..]) = InteriorCellPrefix {
+    *disk_format::expect_prefix_mut(&mut bytes[cell_offset..]) = InteriorCellPrefix {
         cell: CellPrefix::new(key_len, first_overflow_page_id),
         left_child: U64::new(left_child),
         key_len: U16::new(key_len),
@@ -70,7 +70,7 @@ where
 {
     /// Returns the page id stored in the rightmost-child header field.
     pub(crate) fn rightmost_child(&self) -> PageId {
-        disk_format::prefix::<InteriorPageHeader>(self.bytes()).rightmost_child.get()
+        disk_format::expect_prefix::<InteriorPageHeader>(self.bytes()).rightmost_child.get()
     }
 
     pub(crate) fn cell(&self, slot: SlotId) -> PageResult<InteriorCell> {

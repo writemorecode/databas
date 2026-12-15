@@ -36,7 +36,7 @@ const _: () = {
 impl DatabaseHeader {
     pub(crate) fn encode_page() -> [u8; PAGE_SIZE] {
         let mut page = [0u8; PAGE_SIZE];
-        *disk_format::prefix_mut(&mut page) = Self {
+        *disk_format::expect_prefix_mut(&mut page) = Self {
             magic: *MAGIC,
             version: U16::new(FORMAT_VERSION),
             page_size: U16::new(PAGE_SIZE_U16),
@@ -47,7 +47,7 @@ impl DatabaseHeader {
     }
 
     pub(crate) fn validate_page(page: &[u8; PAGE_SIZE]) -> StorageResult<()> {
-        let header: &Self = disk_format::prefix(page);
+        let header: &Self = disk_format::expect_prefix(page);
         if &header.magic != MAGIC {
             return Err(corrupt_header(CorruptionKind::InvalidDatabaseMagic {
                 expected: *MAGIC,
