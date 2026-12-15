@@ -30,9 +30,9 @@ pub mod simulation;
 mod transaction_manager;
 
 mod types;
+pub(crate) use disk_format::{PAGE_SIZE, PAGE_SIZE_U16};
 pub(crate) use types::SlotId;
 pub use types::{CheckpointOutcome, Lsn, PageId, TreeId, TxnId};
-pub(crate) use types::{PAGE_SIZE, PAGE_SIZE_U16};
 
 pub use btree::{Direction, KeyBounds, Record, Scan, Tree};
 pub use engine::{Savepoint, Storage, StorageOptions, Transaction, TransactionStatus};

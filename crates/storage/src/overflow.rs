@@ -2,12 +2,12 @@
 
 use std::{cmp::Ordering, ops::ControlFlow};
 
+use crate::disk_format::PAGE_CONTENT_END;
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::page::format::{self, PageHeader};
 use crate::page_cache::PageCache;
-use crate::types::PAGE_CONTENT_END;
 use crate::{PAGE_SIZE, PageId, TxnId};
 
 // Overflow chains use the data-page kind/version tags and next-page field.

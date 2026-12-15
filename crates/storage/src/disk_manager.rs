@@ -8,10 +8,11 @@ use crc::{CRC_32_ISO_HDLC, Crc};
 use thiserror::Error;
 
 use crate::database_header::{DATABASE_HEADER_PAGE_ID, DatabaseHeader, missing_header};
+use crate::disk_format::PageTrailer;
 use crate::doublewrite::{Doublewrite, StagedDoublewrite, write_home};
 use crate::error::StorageResult;
 use crate::filesystem::{File, FileSystem, OpenMode};
-use crate::page_recovery::{PageRecovery, PageTrailer};
+use crate::page_recovery::PageRecovery;
 use crate::{PAGE_SIZE, PageId};
 
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);

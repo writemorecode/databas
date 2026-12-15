@@ -9,6 +9,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::disk_format::PAGE_CONTENT_END;
 use crate::engine::shared::{Journal, Shared, lock};
 use crate::error::{
     InternalError, InvalidArgumentError, InvariantViolation, LimitExceededError, StorageError,
@@ -19,7 +20,7 @@ use crate::page::{NodeMarker, Page, PageResult, Read};
 use crate::page_operation::LeafOperation;
 use crate::page_recovery::{PageInitKind, PageRecovery};
 use crate::transaction_manager::PageRestore;
-use crate::{PAGE_SIZE, PageId, TxnId, types::PAGE_CONTENT_END};
+use crate::{PAGE_SIZE, PageId, TxnId};
 
 fn invariant(violation: InvariantViolation) -> StorageError {
     StorageError::Internal(InternalError::InvariantViolation(violation))

@@ -5,7 +5,7 @@ use zerocopy::byteorder::little_endian::U16;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::PAGE_SIZE;
-use crate::types::{PAGE_CONTENT_END, PAGE_CONTENT_END_U16};
+use crate::disk_format::{PAGE_CONTENT_END, PAGE_CONTENT_END_U16};
 
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]

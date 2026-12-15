@@ -8,13 +8,14 @@ use std::{
 use crate::{
     Lsn, PAGE_SIZE,
     database_header::DatabaseHeader,
+    disk_format::PageTrailer,
     disk_manager::{DiskManagerResult, LockedFile, PageFile},
     error::{StorageError, StorageResult},
     filesystem::{
         FileSystem, OpenMode,
         memory::{Effect, Fault, MemoryFs, Operation},
     },
-    page_recovery::{PageInitKind, PageRecovery, PageTrailer},
+    page_recovery::{PageInitKind, PageRecovery},
 };
 
 use super::{RunError, RunResult};

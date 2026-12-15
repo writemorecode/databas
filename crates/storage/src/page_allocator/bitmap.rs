@@ -5,12 +5,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::bitset::BitSet;
 use crate::database_header::DatabaseHeader;
-use crate::disk_format;
+use crate::disk_format::{self, PAGE_CONTENT_END};
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::page_recovery::PageRecovery;
-use crate::types::PAGE_CONTENT_END;
 use crate::{Lsn, PAGE_SIZE, PageId};
 
 pub const BITMAP_OFFSET: usize = size_of::<BitmapHeader>();

@@ -1,45 +1,11 @@
 //! Recovery metadata is independent of page contents and survives a rebuild.
 
-use std::mem::offset_of;
-
-use zerocopy::byteorder::little_endian::{U32, U64};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
-
-use crate::disk_format;
+use crate::disk_format::PageTrailer;
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
 };
 use crate::page::{RawInterior, RawLeaf, Write, format};
-use crate::types::PAGE_CONTENT_END;
 use crate::{Lsn, PAGE_SIZE, PageId};
-
-/// Fixed trailer shared by data pages, allocation bitmaps and page zero.
-/// The disk layer owns the checksum; in-memory page images keep it zero.
-#[repr(C)]
-#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
-pub struct PageTrailer {
-    incarnation: U64,
-    lsn: U64,
-    pub checksum: U32,
-}
-
-const _: () = {
-    assert!(size_of::<PageTrailer>() == 20);
-    assert!(offset_of!(PageTrailer, lsn) == 8);
-    assert!(PageTrailer::CHECKSUM_OFFSET == 4092);
-};
-
-impl PageTrailer {
-    pub const CHECKSUM_OFFSET: usize = PAGE_CONTENT_END + offset_of!(Self, checksum);
-
-    pub fn view(bytes: &[u8; PAGE_SIZE]) -> &Self {
-        disk_format::expect_prefix(&bytes[PAGE_CONTENT_END..])
-    }
-
-    pub fn view_mut(bytes: &mut [u8; PAGE_SIZE]) -> &mut Self {
-        disk_format::expect_prefix_mut(&mut bytes[PAGE_CONTENT_END..])
-    }
-}
 
 /// Data-page incarnations are their PageInit LSN. Zero is reserved for
 /// fixed-address metadata pages and uninitialized file space.

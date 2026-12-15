@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::disk_format::PageTrailer;
 use crate::disk_manager::{DiskManagerError, PageFile};
 use crate::error::{
     CorruptionComponent, CorruptionError, CorruptionKind, StorageError, StorageResult,
@@ -10,7 +11,7 @@ use crate::log_manager::{LogManagerError, LogRecordKind as Kind, RecoveryLogReco
 use crate::page::format::{FORMAT_VERSION, PageHeader};
 use crate::page_allocator::PageAllocator;
 use crate::page_patch::PagePatch;
-use crate::page_recovery::{PageInitKind, PageRecovery, PageTrailer};
+use crate::page_recovery::{PageInitKind, PageRecovery};
 use crate::{Lsn, PAGE_SIZE, PageId};
 
 pub(super) struct DataRedo<'a> {

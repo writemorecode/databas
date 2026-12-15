@@ -5,12 +5,6 @@ pub type SlotId = u16;
 pub type TxnId = u64;
 /// Log sequence number.
 pub type Lsn = u64;
-pub const PAGE_SIZE_U16: u16 = 4096;
-pub const PAGE_SIZE: usize = PAGE_SIZE_U16 as usize;
-/// Exclusive end of page contents, before the shared recovery trailer and CRC.
-pub const PAGE_CONTENT_END: usize = PAGE_SIZE - size_of::<crate::page_recovery::PageTrailer>();
-#[allow(clippy::cast_possible_truncation, reason = "PAGE_CONTENT_END is less than PAGE_SIZE_U16")]
-pub const PAGE_CONTENT_END_U16: u16 = PAGE_CONTENT_END as u16;
 
 /// Progress of a WAL checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

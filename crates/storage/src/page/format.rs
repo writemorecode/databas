@@ -9,8 +9,7 @@ use std::mem::offset_of;
 use zerocopy::byteorder::little_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::disk_format;
-use crate::types::{PAGE_CONTENT_END, PAGE_CONTENT_END_U16};
+use crate::disk_format::{self, PAGE_CONTENT_END, PAGE_CONTENT_END_U16};
 use crate::{PAGE_SIZE, PageId, SlotId};
 
 /// Current on-disk page format version.

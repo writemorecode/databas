@@ -1,7 +1,6 @@
 use core::marker::PhantomData;
 
-use crate::disk_format;
-use crate::page_recovery::PageTrailer;
+use crate::disk_format::{self, PageTrailer};
 use crate::{PAGE_SIZE, PageId, SlotId};
 
 use super::{
