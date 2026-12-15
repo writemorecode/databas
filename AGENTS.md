@@ -1,50 +1,49 @@
-# Repository Guidelines
+# Databas contributor guide
 
-## Project Structure & Module Organization
-`databas` is a Rust 2024 workspace for a SQLite-inspired embedded relational database.
-- `crates/storage/` owns byte-oriented B+-trees, pages, disk I/O, page caching, WAL, recovery, and physical transactions. It has no SQL or relational dependencies.
-- `crates/relational/` builds SQL-independent schemas, tuples, catalog, tables, indexes, locking, and scoped transactions on storage.
-- `crates/sql-parser/` owns the lexer, parser, AST, and parser property tests, with no engine dependencies.
-- `crates/query/` owns logical and physical planning, optimization, and query execution over the relational crate.
-- The root `src/` owns sessions, the TCP protocol, client, server, and error mapping. `src/core/` is a compatibility re-export facade, not an implementation layer. Binaries live in `src/bin/`.
-Outside the storage crate, unit tests are colocated with their modules and integration tests live in each crate's `tests/`.
+Databas is an educational relational database in a Rust 2024 workspace. Use the toolchain pinned in `rust-toolchain.toml` and run Cargo commands from the repository root unless noted otherwise.
 
-## Build, Test, and Development Commands
-- `cargo test --workspace`: runs unit, integration, and doc tests. Slow fsync-heavy tests are ignored by default.
-- `cargo test --workspace -- --ignored`: runs ignored stress tests.
-- `cargo fmt --all --check`: verifies formatting using `rustfmt.toml`.
-- `cargo clippy --workspace --all-targets --all-features`: runs lint checks across library, binary, tests, and examples.
-- `cargo run --bin client`: starts the TCP database client; `cargo run --bin server` starts the server.
+## Where changes belong
 
-## Coding Style & Naming Conventions
-Use standard Rust formatting with the repository rustfmt settings. Keep modules small and domain-oriented. Use `snake_case` for functions, modules, and variables; `CamelCase` for types and traits; `SCREAMING_SNAKE_CASE` for constants. Prefer explicit error types and `Result` propagation over panics outside tests.
+| Path | Responsibility |
+| --- | --- |
+| `crates/sql-parser/` | SQL lexer, parser, and AST. Does not depend on the engine. |
+| `crates/query/` | Binding, planning, access-path selection, `EXPLAIN`, and execution of parsed statements. Depends on the parser and relational layers. |
+| `crates/relational/` | SQL-independent types, schemas, catalog, tuples, tables, indexes, constraints, logical locks, and statement/transaction scopes. Depends on storage. |
+| `crates/storage/` | Byte-oriented B+-trees, page layout and I/O, allocation, WAL, checkpointing, recovery, and physical transactions. Does not depend on SQL or relational types. |
+| `src/` | SQL sessions and transaction commands, request-level parameter validation, TCP protocol, client, and server. `src/core/` is a compatibility re-export facade, not an implementation layer. |
 
-## Testing Guidelines
-Write query execution tests as `.test` fixtures in `tests/query/cases/` using the [query fixture DSL](README.md#query-execution-tests). Use separate Rust tests for lower-level behavior the DSL cannot exercise.
+Binaries live in `src/bin/`, including the `tpc-c` stress runner. See the [benchmark instructions](README.md#tpc-c-derived-stress-benchmark) for reproducible runs.
 
-For `crates/storage/`, use the deterministic storage simulator as the testing strategy. Do not add separate unit tests or other standalone storage tests for new behavior or assertions. The only permitted exception is a regression test for a real bug discovered by the simulator; record the failing seed and event count so the failure can be replayed. Prefer assertions in storage code paths and exercise them with the simulator, with debug assertions enabled:
+## Development checks
 
 ```sh
-CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo run --release -p databas-storage --features simulation --bin storage-sim -- --seed 42 --duration 15m
+cargo test --workspace --locked
+cargo fmt --all --check
+cargo clippy --workspace --locked --no-deps --all-targets --all-features
 ```
 
-To replay a simulator failure, replace `--duration 15m` with the reported `--events N` and use the same seed and build.
+For a focused Rust test, use `cargo test --locked -p <package> <filter>` (for example, `-p databas-relational`). CI runs `cargo nextest run --workspace --locked`, then `cargo test --workspace --locked --doc`, and also builds docs with `cargo doc --workspace --locked --no-deps --all-features`. To try the TCP interface locally, start `cargo run --bin server`, then run `cargo run --bin client` in another terminal.
 
-For other crates, add unit tests near the behavior they cover and integration tests under `tests/` for cross-module behavior. Name tests after the expected behavior, for example `insert_values_rejects_null_for_non_nullable_columns`. Use `tempfile` for database files and keep deterministic tests in the default `cargo test` set; mark expensive stress tests as ignored.
+## Testing changes
 
-## Commit & Pull Request Guidelines
-Recent commits use imperative, concise subjects such as `Split executor module` and `Route table scans through database`. Follow that style. Pull requests should describe the behavioral change, mention relevant tests run, and call out storage-format, recovery, or public API impacts when applicable.
+- **SQL behavior:** Add or extend `.test` fixtures under `tests/query/cases/` using the [fixture DSL](README.md#query-execution-tests). Each case gets a fresh database. Use `ORDER BY` when asserting the order of multiple rows. Use `expect plan` for access-path regressions and assert results too when correctness is at stake.
+- **Rust behavior outside storage:** Keep unit tests near the implementation and put cross-module or API coverage in the relevant crate's `tests/` or the root `tests/`. Use `tempfile` for database files. Prefer deterministic tests that run by default.
+- **Storage behavior:** Add coverage to the deterministic simulator in `crates/storage/src/simulation/`, not to standalone storage tests. A standalone regression test is an exception for a real bug found by the simulator; record the failing seed and event count. Prefer engine invariant checks exercised by the simulator, with debug assertions enabled.
 
-## Agent skills
+```sh
+# Run all SQL fixtures, or select a case by file and name.
+cargo test --locked --test query
+cargo test --locked --test query -- --file tests/query/cases/session.test rollback_leaves_table_empty
 
-### Issue tracker
+# Exercise storage with injected I/O faults and restarts.
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo run --release --locked \
+  -p databas-storage --features simulation --bin storage-sim -- --seed 42 --duration 15m
+```
 
-Issues and specs live in GitHub Issues for `writemorecode/databas`. Before issue-tracker operations, read `docs/agents/issue-tracker.md`.
+For a quick deterministic simulator run, use `--events N` instead of `--duration 15m`. To replay a failure, use the same build and the reported seed and event count. A workspace test run is not a substitute for running the simulator on a storage change.
 
-### Triage labels
+## Implementation conventions
 
-Use the five canonical triage labels. Before triaging, read `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: root `GLOSSARY.md` and `docs/adr/`. Before exploring the codebase, read `docs/agents/domain.md`.
+- Follow `rustfmt.toml` and the workspace Clippy lints in `Cargo.toml`. Use typed errors and propagate `Result` rather than introducing `unwrap`, `expect`, or panics in production paths. Use checked conversions rather than lossy casts.
+- Keep SQL semantics out of storage and transport concerns out of the query crate. When adding SQL syntax, cover parsing and end-to-end behavior; put constraint enforcement in the relational layer so it applies to non-SQL callers too.
+- Treat page, WAL, doublewrite, catalog, and protocol layouts as compatibility surfaces. For changes that affect them, document compatibility and recovery implications and update the relevant [README guidance](README.md#database-file-format).
