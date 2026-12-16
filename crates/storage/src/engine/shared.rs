@@ -22,7 +22,7 @@ pub struct Journal {
 /// an edit or inverse fails partway, only its owner's undo may use the tree
 /// until compensation finishes. Never wait here with a pager or journal guard.
 #[derive(Default)]
-pub(crate) struct TreeLatch(RwLock<Option<TxnId>>);
+pub struct TreeLatch(RwLock<Option<TxnId>>);
 
 impl TreeLatch {
     fn poisoned() -> StorageError {
@@ -36,7 +36,7 @@ impl TreeLatch {
     }
 
     pub fn read(&self) -> StorageResult<RwLockReadGuard<'_, Option<TxnId>>> {
-        let guard = self.0.read().map_err(|_| Self::poisoned())?;
+        let guard = self.0.read().map_err(|_poisoned| Self::poisoned())?;
         if let Some(owner) = *guard {
             return Err(Self::unfinished(owner));
         }
@@ -44,7 +44,7 @@ impl TreeLatch {
     }
 
     pub fn write(&self, undo: Option<TxnId>) -> StorageResult<RwLockWriteGuard<'_, Option<TxnId>>> {
-        let guard = self.0.write().map_err(|_| Self::poisoned())?;
+        let guard = self.0.write().map_err(|_poisoned| Self::poisoned())?;
         if let Some(owner) = *guard
             && Some(owner) != undo
         {
@@ -186,10 +186,10 @@ impl Shared {
         let mut journal = self.journal()?;
         let Journal { transactions, log } = &mut *journal;
         let mut allocator = self.allocator()?;
-        let CompletedTransaction { lsn, allocation_states } =
+        let CompletedTransaction { lsn, pending_frees } =
             transactions.finish_outcome(log, txn_id, outcome)?;
-        for (id, allocated) in allocation_states {
-            allocator.set_allocation(id, allocated, lsn);
+        for id in pending_frees {
+            allocator.set_allocation(id, Allocation::Free, lsn);
         }
         Ok(())
     }

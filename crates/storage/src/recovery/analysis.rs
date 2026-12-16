@@ -68,10 +68,7 @@ impl<'a> Analysis<'a> {
     pub(super) fn restore_losers(
         self,
         transactions: &mut crate::transaction_manager::TransactionManager,
-        mut take_pending: impl FnMut(
-            TxnId,
-        )
-            -> BTreeMap<crate::PageId, crate::page_allocator::Allocation>,
+        mut take_pending: impl FnMut(TxnId) -> std::collections::BTreeSet<crate::PageId>,
     ) -> StorageResult<()> {
         for (txn_id, begin, last) in self.losers {
             let mut head = last;

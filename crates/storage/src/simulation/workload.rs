@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Savepoint, Transaction as PhysicalTransaction};
 
@@ -119,6 +119,7 @@ pub struct Transaction {
     pub physical: PhysicalTransaction,
     pub trees: Vec<usize>,
     pub writes: Changes,
+    pub reserved: BTreeSet<(usize, u64)>,
     pub savepoint: Option<(Savepoint, Changes)>,
     pub remaining: u64,
     pub read_heavy: bool,
