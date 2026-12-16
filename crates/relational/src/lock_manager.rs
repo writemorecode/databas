@@ -260,15 +260,6 @@ impl LockManager {
         Ok(())
     }
 
-    pub fn acquire(
-        &self,
-        txn_id: TxnId,
-        table_id: TableId,
-        mode: LockMode,
-    ) -> Result<(), LockError> {
-        self.request(txn_id, Space::Primary(table_id), Target::All, mode)
-    }
-
     pub(crate) fn request(
         &self,
         txn_id: TxnId,
@@ -506,11 +497,13 @@ mod tests {
                     .statement::<_, RelationalError>(
                         Mode::Ordinary,
                         &[(table, LockMode::Exclusive)],
-                        |_| Ok(()),
+                        |s| s.lock_table(table),
                     )
                     .unwrap();
                 let worker = scope.spawn(move || {
-                    db.transact::<_, RelationalError>(Mode::Ordinary, &[(table, mode)], |_| Ok(()))
+                    db.transact::<_, RelationalError>(Mode::Ordinary, &[(table, mode)], |s| {
+                        s.lock_table(table)
+                    })
                 });
                 // Observe enqueueing only to synchronize release, not to assert stats.
                 let until = Instant::now() + Duration::from_secs(5);
@@ -580,7 +573,7 @@ mod tests {
                 txn.statement::<_, RelationalError>(
                     Mode::Ordinary,
                     &[(table, LockMode::Shared)],
-                    |_| Ok(()),
+                    |s| s.lock_table(table),
                 )?;
                 Ok::<_, RelationalError>(txn)
             })();
@@ -589,7 +582,7 @@ mod tests {
             txn.statement::<_, RelationalError>(
                 Mode::Ordinary,
                 &[(table, LockMode::Exclusive)],
-                |_| Ok(()),
+                |s| s.lock_table(table),
             )?;
             txn.commit()
         };

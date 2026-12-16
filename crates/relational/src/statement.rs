@@ -9,6 +9,7 @@ use std::rc::Rc;
 use crate::catalog::{Catalog, ForeignKey, IndexMeta, TableMeta, is_system_table};
 use crate::cursor::{encode_table_key, storage_direction};
 use crate::keys::{KeyRange, declared_key, is_row_key};
+use crate::lock_manager::{LockManager, Space, Target};
 use crate::records::{
     RowChange, allocate_row_id, backfill, change_row, decode_record, index_row_key, invalid_record,
     prepare_row, row_bounds,
@@ -42,6 +43,8 @@ struct ResolvedTable {
 /// against the current catalog before their storage trees are used.
 pub struct Statement<'db> {
     catalog: Catalog<'db>,
+    locks: &'db LockManager,
+    pub(crate) lock_failure: OnceCell<LockError>,
     ddl: bool,
     access: BTreeMap<TableId, LockMode>,
     mutation: Option<MutationAccess>,
@@ -52,6 +55,7 @@ pub struct Statement<'db> {
 impl<'db> Statement<'db> {
     pub(crate) fn new(
         transaction: &'db Transaction,
+        locks: &'db LockManager,
         ddl: bool,
         access: BTreeMap<TableId, LockMode>,
         mutation: Option<MutationAccess>,
@@ -59,12 +63,46 @@ impl<'db> Statement<'db> {
     ) -> Self {
         Self {
             catalog: Catalog::in_transaction(transaction),
+            locks,
+            lock_failure: OnceCell::new(),
             ddl,
             access,
             mutation,
             foreign_keys: if ddl { OnceCell::new() } else { OnceCell::from(foreign_keys) },
             tables: RefCell::default(),
         }
+    }
+
+    pub(crate) fn lock(
+        &self,
+        space: Space,
+        target: Target,
+        mode: LockMode,
+    ) -> RelationalResult<()> {
+        if self.ddl {
+            return Ok(());
+        }
+        if let Some(error) = self.lock_failure.get() {
+            return Err(error.clone().into());
+        }
+        let id = self.catalog.transaction()?.id();
+        self.locks.request(id, space, target, mode).map_err(|error| {
+            // The callback can catch errors or convert them to an opaque type.
+            // Never let a deadlock victim proceed or commit earlier statements.
+            self.lock_failure.get_or_init(|| error.clone());
+            error.into()
+        })
+    }
+
+    /// Explicitly reserve the entire primary key space in the declared mode.
+    /// A declaration alone only authorizes access; it does not reserve rows.
+    pub fn lock_table(&self, table: TableId) -> RelationalResult<()> {
+        let mode = self
+            .access
+            .get(&table)
+            .copied()
+            .ok_or(LockError::AccessNotDeclared { table_id: table, requested: LockMode::Shared })?;
+        self.lock(Space::Primary(table), Target::All, mode)
     }
 
     /// Looks up a table in the statement's catalog, including its own DDL.
@@ -476,6 +514,9 @@ impl<'db> Statement<'db> {
         let table_id = schema.table_id.into();
         if !self.ddl && self.access.get(&table_id).is_none_or(|&held| held < mode) {
             return Err(LockError::AccessNotDeclared { table_id, requested: mode }.into());
+        }
+        if !self.ddl {
+            self.lock_table(table_id)?;
         }
         Ok(table)
     }

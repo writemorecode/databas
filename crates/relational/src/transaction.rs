@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::catalog::Catalog;
 use crate::error::{InternalError, InvariantViolation};
+use crate::lock_manager::{Space, Target};
 use crate::storage::{Savepoint, Transaction, TransactionStatus, error::StorageResult};
 use crate::{
     CatalogId, Database, LockMode, MutationAccess, RelationalError, RelationalResult, Statement,
@@ -18,7 +19,7 @@ enum State {
     Closed,
 }
 
-/// Owns physical transaction state and table locks. Drop attempts rollback;
+/// Owns physical transaction state and logical locks. Drop attempts rollback;
 /// use [`Self::close`] to observe cleanup failures.
 pub struct ActiveTransaction<'db> {
     database: &'db Database,
@@ -49,12 +50,12 @@ impl<'db> ActiveTransaction<'db> {
     /// restoration requires full rollback.
     ///
     /// Declare the tables and modes an ordinary statement will access. Duplicate
-    /// requests use the strongest mode. Foreign keys add shared locks on each
-    /// declared write table's parents and children, without authorizing callers
-    /// to access those tables directly. Locks are acquired in table ID order.
+    /// declarations use the strongest mode. Actual access acquires locks;
+    /// use [`Statement::lock_table`] for explicit whole-table reservation.
+    /// Foreign key checks do not authorize direct access to other tables.
     /// DDL requires the transaction to be alone and grants access to all tables
     /// (system catalogs remain read-only). Its admission failure leaves active
-    /// work intact; table-lock acquisition failure aborts the transaction.
+    /// work intact; lock acquisition failure aborts the transaction.
     /// Locks and the DDL gate are held through commit or full rollback.
     ///
     /// Owned rows may leave the callback, but live scans cannot:
@@ -116,7 +117,7 @@ impl<'db> ActiveTransaction<'db> {
         }
         // Registering this transaction excludes concurrent DDL, so the
         // relationships cannot change between discovery and lock admission.
-        let mut requests = access.clone();
+        let mut requests = BTreeMap::new();
         let foreign_keys = if !ddl && access.values().any(|mode| *mode == LockMode::Exclusive) {
             let catalog = Catalog::in_transaction(&self.physical);
             let mut keys = catalog.foreign_keys()?;
@@ -145,18 +146,33 @@ impl<'db> ActiveTransaction<'db> {
         } else {
             Vec::new()
         };
-        for (table, mode) in requests {
-            if let Err(error) = self.database.locks.acquire(self.physical.id(), table, mode) {
-                self.rollback()?;
-                return Err(RelationalError::from(error).into());
-            }
-        }
         let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
-        let result = {
+        let (result, lock_failure) = {
             let mutation = mutation.map(|(_, access)| access);
-            let mut statement = Statement::new(&self.physical, ddl, access, mutation, foreign_keys);
-            catch_unwind(AssertUnwindSafe(|| work(&mut statement)))
+            let mut statement = Statement::new(
+                &self.physical,
+                &self.database.locks,
+                ddl,
+                access,
+                mutation,
+                foreign_keys,
+            );
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                for (table, mode) in requests {
+                    statement.lock(Space::Primary(table), Target::All, mode)?;
+                }
+                work(&mut statement)
+            }));
+            (result, statement.lock_failure.into_inner())
         };
+        if let Some(error) = lock_failure {
+            let rollback = self.rollback();
+            if let Err(panic) = result {
+                resume_unwind(panic);
+            }
+            rollback?;
+            return Err(RelationalError::from(error).into());
+        }
         match result {
             Ok(Ok(output))
                 if self.physical.status().map_err(RelationalError::from)?
