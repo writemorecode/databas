@@ -35,6 +35,7 @@ mod index_range;
 mod keys;
 mod lock_manager;
 mod records;
+mod row_ids;
 mod schema;
 mod statement;
 mod timestamp;

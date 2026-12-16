@@ -101,6 +101,41 @@ fn swallowed_mid_statement_deadlock_rolls_back_even_prior_work() -> RelationalRe
 }
 
 #[test]
+fn hidden_id_refill_survives_concurrent_rollback_and_reopen() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+    let table = db.transact(Mode::Ddl, &[], |s| {
+        let mut schema = support::schema();
+        schema.columns[0].primary_key = false;
+        s.create_table("items", schema)
+    })?;
+    let write = locks(&table, Exclusive);
+    let mut writer = db.begin(Mode::Ordinary)?;
+    writer.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(0, "abort")))?;
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let table = &table;
+        scope.spawn(move || {
+            let result = db.transact(Mode::Ordinary, &write, |s| {
+                for id in 1..=260 {
+                    s.insert(table, &row(id, "keep"))?;
+                }
+                Ok::<_, RelationalError>(())
+            });
+            let _ = send.send(result);
+        });
+        let result = receive.recv_timeout(TIMEOUT);
+        writer.rollback()?;
+        result.unwrap()
+    })?;
+    drop(writer);
+    let fixture = fixture.reopen()?;
+    fixture.db.transact(Mode::Ordinary, &write, |s| s.insert(&table, &row(261, "new")))?;
+    assert_eq!(fixture.keys(&table)?, (1..=261).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
 fn unique_key_waits_for_rollback_but_other_values_can_commit() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;

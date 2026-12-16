@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::catalog::Catalog;
 use crate::lock_manager::LockManager;
+use crate::row_ids::RowIds;
 use crate::storage::Storage;
 use crate::{
     ActiveTransaction, CheckpointOutcome, IndexSchema, LockMode, RelationalError, RelationalResult,
@@ -12,6 +13,7 @@ use crate::{
 pub struct Database {
     pub(crate) storage: Storage,
     pub(crate) locks: LockManager,
+    pub(crate) row_ids: RowIds,
 }
 
 /// Whether a unit of work requires exclusive catalog access.
@@ -39,7 +41,7 @@ impl Database {
 
     fn from_storage(storage: Storage) -> RelationalResult<Self> {
         Catalog::initialize(&storage)?;
-        Ok(Self { storage, locks: LockManager::default() })
+        Ok(Self { storage, locks: LockManager::default(), row_ids: RowIds::default() })
     }
 
     /// Flushes dirty pages. An active page pin can prevent a consistent flush.
