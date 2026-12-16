@@ -1,8 +1,9 @@
 //! Durable byte-oriented B+-trees with WAL recovery and physical transactions.
 //!
 //! Use [`Storage`] to open files and access trees. Physical transactions provide
-//! rollback and durability; callers must serialize conflicting tree access for
-//! isolation. Open a physical transaction with `Storage::begin` or run a
+//! rollback and durability. Tree operations latch the complete traversal/edit;
+//! callers must serialize conflicting keys and predicates for isolation and
+//! exclude other users of newly created or destroyed trees through outcome. Open a physical transaction with `Storage::begin` or run a
 //! single atomic operation with `Storage::write`.
 
 mod bitset;

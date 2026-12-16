@@ -7,6 +7,7 @@ use super::{Outcome, TransactionSavepoint, UndoStep};
 pub fn rollback_transaction(pager: &PageCache, txn_id: TxnId) -> StorageResult<()> {
     pager.shared().journal()?.transactions.start_abort(txn_id)?;
     while undo_one(pager, txn_id, None)? {}
+    pager.shared().compensated(txn_id)?;
     pager.shared().finish(txn_id, Outcome::Rollback)
 }
 
@@ -17,6 +18,7 @@ pub fn rollback_to_savepoint(
     pager.shared().journal()?.transactions.validate_savepoint(savepoint)?;
     let txn_id = savepoint.txn_id;
     while undo_one(pager, txn_id, Some(savepoint))? {}
+    pager.shared().compensated(txn_id)?;
     let mut journal = pager.shared().journal()?;
     let lsn = journal.transactions.wal_head(txn_id)?;
     if let Err(error) = journal.log.flush_through(lsn) {
@@ -57,10 +59,21 @@ fn undo_one(
                 pager.shared().journal()?.transactions.finish_page_undo(txn_id)?;
             }
             UndoStep::Logical { inverse, boundary } => {
+                let shared = pager.shared();
+                let latch = shared.tree_latch(inverse.root)?;
+                let mut guard = latch.write(Some(txn_id))?;
+                // A scan may have stepped between prepare_undo and taking the latch.
+                pager.invalidate_scans_for_rollback();
                 let result =
                     crate::btree::TreeWriter::apply_inverse(pager.clone(), txn_id, &inverse);
-                let Journal { transactions, log } = &mut *pager.shared().journal()?;
-                transactions.finish_logical_undo(log, txn_id, boundary, result.is_ok())?;
+                let completion = {
+                    let Journal { transactions, log } = &mut *shared.journal()?;
+                    transactions.finish_logical_undo(log, txn_id, boundary, result.is_ok())
+                };
+                if result.is_err() || completion.is_err() {
+                    shared.quarantine(txn_id, &latch, &mut guard)?;
+                }
+                completion?;
                 result?;
             }
         }

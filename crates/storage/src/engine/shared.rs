@@ -1,6 +1,7 @@
 //! Shared journal, allocator, and protected page file.
 
-use std::sync::{Mutex, MutexGuard};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
     Lsn, PageId, TxnId,
@@ -17,9 +18,47 @@ pub struct Journal {
     pub log: LogManager,
 }
 
-// Callers acquire pager latches first, then journal, allocator and disk.
+/// Serializes a complete operation, including traversal and overflow I/O. If
+/// an edit or inverse fails partway, only its owner's undo may use the tree
+/// until compensation finishes. Never wait here with a pager or journal guard.
+#[derive(Default)]
+pub(crate) struct TreeLatch(RwLock<Option<TxnId>>);
+
+impl TreeLatch {
+    fn poisoned() -> StorageError {
+        StorageError::Internal(InternalError::SynchronizationPoisoned { lock: "tree operation" })
+    }
+
+    fn unfinished(txn_id: TxnId) -> StorageError {
+        StorageError::Internal(InternalError::InvariantViolation(
+            InvariantViolation::UnfinishedTreeAction { txn_id },
+        ))
+    }
+
+    pub fn read(&self) -> StorageResult<RwLockReadGuard<'_, Option<TxnId>>> {
+        let guard = self.0.read().map_err(|_| Self::poisoned())?;
+        if let Some(owner) = *guard {
+            return Err(Self::unfinished(owner));
+        }
+        Ok(guard)
+    }
+
+    pub fn write(&self, undo: Option<TxnId>) -> StorageResult<RwLockWriteGuard<'_, Option<TxnId>>> {
+        let guard = self.0.write().map_err(|_| Self::poisoned())?;
+        if let Some(owner) = *guard
+            && Some(owner) != undo
+        {
+            return Err(Self::unfinished(owner));
+        }
+        Ok(guard)
+    }
+}
+
+// Callers acquire the tree latch, pager latches, journal, allocator and disk in order.
 pub struct Shared {
     pub checkpoint: Mutex<()>,
+    trees: Mutex<HashMap<PageId, Arc<TreeLatch>>>,
+    interrupted: Mutex<HashMap<TxnId, Vec<Arc<TreeLatch>>>>,
     disk: Mutex<PageFile>,
     journal: Mutex<Journal>,
     allocator: Mutex<PageAllocator>,
@@ -34,10 +73,40 @@ impl Shared {
     ) -> Self {
         Self {
             checkpoint: Mutex::new(()),
+            trees: Mutex::default(),
+            interrupted: Mutex::default(),
             disk: Mutex::new(disk),
             journal: Mutex::new(Journal { log, transactions }),
             allocator: Mutex::new(allocator),
         }
+    }
+
+    pub fn tree_latch(&self, root: PageId) -> StorageResult<Arc<TreeLatch>> {
+        Ok(Arc::clone(lock(&self.trees, "tree registry")?.entry(root).or_default()))
+    }
+
+    pub fn quarantine(
+        &self,
+        txn: TxnId,
+        latch: &Arc<TreeLatch>,
+        guard: &mut RwLockWriteGuard<'_, Option<TxnId>>,
+    ) -> StorageResult<()> {
+        if guard.is_none() {
+            **guard = Some(txn);
+            lock(&self.interrupted, "interrupted trees")?
+                .entry(txn)
+                .or_default()
+                .push(Arc::clone(latch));
+        }
+        Ok(())
+    }
+
+    pub fn compensated(&self, txn: TxnId) -> StorageResult<()> {
+        let trees = lock(&self.interrupted, "interrupted trees")?.remove(&txn);
+        for tree in trees.into_iter().flatten() {
+            *tree.write(Some(txn))? = None;
+        }
+        Ok(())
     }
 
     pub fn disk(&self) -> StorageResult<MutexGuard<'_, PageFile>> {

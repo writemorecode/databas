@@ -62,6 +62,7 @@ impl Simulation {
         super::doublewrite::sweep_repair()?;
         check_outcome_retries()?;
         check_savepoint_ownership()?;
+        check_shared_leaf_undo()?;
         super::pager::check()?;
         super::restart::sweep_unpublished_wal()?;
         super::restart::sweep_retained_structure()?;
@@ -479,6 +480,43 @@ fn check_outcome_retries() -> RunResult<()> {
             return Err(RunError::Mismatch(
                 "outcome retry appended or finalized incorrectly".into(),
             ));
+        }
+    }
+    Ok(())
+}
+
+// Both clients start on one leaf. The winner forces splits while the
+// loser owns an overflow edit; neither savepoint nor abort may erase it.
+fn check_shared_leaf_undo() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let storage = open(&fs, OpenMode::CreateNew)?;
+    let root = storage.write(|tx| {
+        let root = tx.create_tree()?;
+        tx.insert(root, &[0], b"initial")?;
+        Ok(root)
+    })?;
+    let mut loser = storage.begin()?;
+    loser.update(root, &[0], &[3; 6000])?;
+    let mark = loser.savepoint()?;
+    loser.delete(root, &[0])?;
+    storage.write(|winner| {
+        for k in 1..=100u8 {
+            winner.insert(root, &[k], &[k; 200])?;
+        }
+        Ok(())
+    })?;
+    loser.rollback_to(&mark)?;
+    if storage.tree(root)?.get(&[0])?.is_none_or(|r| r.value() != [3; 6000]) {
+        return Err(RunError::Mismatch("lost overflow value during savepoint undo".into()));
+    }
+    loser.rollback()?;
+    let tree = storage.tree(root)?;
+    if tree.get(&[0])?.is_none_or(|r| r.value() != b"initial") {
+        return Err(RunError::Mismatch("lost original value during abort".into()));
+    }
+    for k in 1..=100u8 {
+        if tree.get(&[k])?.is_none_or(|r| r.value() != [k; 200]) {
+            return Err(RunError::Mismatch("rollback erased another transaction's row".into()));
         }
     }
     Ok(())
