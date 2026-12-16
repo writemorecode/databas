@@ -1,0 +1,128 @@
+mod support;
+
+use std::sync::{Barrier, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use databas_relational::{
+    LockError,
+    LockMode::{Exclusive, Shared},
+    RelationalError, RelationalResult,
+    ScanDirection::Forward,
+    StatementTransactionMode as Mode,
+    TableKeyBound::Inclusive,
+    TableKeyRange,
+};
+use support::{Fixture, locks, row};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn uncommitted_row_does_not_exclude_a_different_key_on_the_same_leaf() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    let db = &fixture.db;
+    let write = locks(&table, Exclusive);
+    let mut first = db.begin(Mode::Ordinary)?;
+    first.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "abort")))?;
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let table = &table;
+        scope.spawn(move || {
+            let result = db.transact(Mode::Ordinary, &write, |s| {
+                s.insert(table, &row(2, "keep"))?;
+                let point = TableKeyRange { lower: Some(Inclusive(2)), upper: Some(Inclusive(2)) };
+                let found = s.table_scan(table, point, Forward)?.next().transpose()?;
+                assert_eq!(found.unwrap().values, row(2, "keep"));
+                Ok::<_, RelationalError>(())
+            });
+            let _ = send.send(result);
+        });
+        let finished = receive.recv_timeout(TIMEOUT);
+        first.rollback()?;
+        finished.unwrap()
+    })?;
+    assert_eq!(fixture.keys(&table)?, [2]);
+    Ok(())
+}
+
+#[test]
+fn swallowed_mid_statement_deadlock_rolls_back_even_prior_work() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    let db = &fixture.db;
+    let write = locks(&table, Exclusive);
+    let ready = Barrier::new(2);
+    let run = |id| -> RelationalResult<()> {
+        let mut tx = db.begin(Mode::Ordinary)?;
+        tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(id, "first")))?;
+        let result = tx.statement::<_, RelationalError>(Mode::Ordinary, &write, |s| {
+            s.insert(&table, &row(id + 10, "second"))?;
+            ready.wait();
+            let point =
+                TableKeyRange { lower: Some(Inclusive(3 - id)), upper: Some(Inclusive(3 - id)) };
+            if let Ok(mut scan) = s.table_scan(&table, point, Forward) {
+                assert!(scan.next().is_none());
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            assert!(!tx.is_active());
+        }
+        result?;
+        tx.commit()
+    };
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        for id in [1, 2] {
+            let send = send.clone();
+            let run = &run;
+            scope.spawn(move || {
+                let _ = send.send(run(id));
+            });
+        }
+        let mut victims = 0;
+        for _ in 0..2 {
+            let result = receive.recv_timeout(TIMEOUT);
+            if result.is_err() {
+                db.stop()?;
+            }
+            match result.unwrap() {
+                Err(RelationalError::Lock(LockError::Deadlock { .. })) => victims += 1,
+                other => other?,
+            }
+        }
+        assert_eq!(victims, 1);
+        Ok::<_, RelationalError>(())
+    })?;
+    let keys = fixture.keys(&table)?;
+    assert!(matches!(keys.as_slice(), [1, 11] | [2, 12]));
+    Ok(())
+}
+
+#[test]
+fn a_missing_point_blocks_its_insert_until_commit() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    let db = &fixture.db;
+    let mut reader = db.begin(Mode::Ordinary)?;
+    let point = TableKeyRange { lower: Some(Inclusive(7)), upper: Some(Inclusive(7)) };
+    let empty = reader.statement(Mode::Ordinary, &locks(&table, Shared), |s| {
+        s.table_scan(&table, point, Forward)?.next().transpose()
+    })?;
+    assert!(empty.is_none());
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let table = &table;
+        scope.spawn(move || {
+            let result = db.transact(Mode::Ordinary, &locks(table, Exclusive), |s| {
+                s.insert(table, &row(7, "new"))
+            });
+            let _ = send.send(result);
+        });
+        let waiting = receive.recv_timeout(Duration::from_millis(60));
+        reader.commit()?;
+        assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+        receive.recv_timeout(TIMEOUT).unwrap()
+    })
+}
