@@ -6,10 +6,12 @@ use std::rc::Rc;
 use super::{MutationAccess, ResolvedTable, Statement};
 use crate::catalog::{ForeignKey, TableMeta};
 use crate::keys::{encode_declared_key, prefix_bound};
+use crate::lock_manager::{Space, Target};
 use crate::records::{RowChange, decode_record, index_row_key, invalid_record, row_bounds};
 use crate::storage::{Direction, KeyBounds};
 use crate::tuple::{ValueRef, encode_index};
 use crate::{CatalogId, ConstraintError, RelationalError, RelationalResult, Value};
+use crate::{LockMode, Row};
 
 impl MutationAccess {
     pub(crate) fn checks_child(&self, key: &ForeignKey) -> bool {
@@ -42,6 +44,15 @@ impl Statement<'_> {
             RowChange::Insert(values) | RowChange::Update(values) => Some(values),
             RowChange::Delete => None,
         };
+        if !keys.iter().any(|key| key.child == id || key.parent == id) {
+            return Ok(());
+        }
+        let old = if matches!(change, RowChange::Insert(_)) {
+            None
+        } else {
+            Some(self.read_row(table, row_key)?)
+        };
+        self.lock_references(table, row_key, old.as_ref(), replacement, keys)?;
         if let Some(values) = replacement {
             // MATCH SIMPLE: any NULL component makes this child row exempt.
             for key in keys.iter().filter(|key| self.checks_child(key, id)) {
@@ -61,16 +72,75 @@ impl Statement<'_> {
                 }
             }
         }
-        if matches!(change, RowChange::Insert(_)) {
-            return Ok(());
+        if let Some(old) = &old {
+            self.check_parent_change(table, row_key, old, replacement, keys)?;
         }
-        self.check_parent_change(table, row_key, replacement, keys)
+        Ok(())
+    }
+
+    // This protects the *relationship*, not the parent payload. Parent
+    // existence changes take X; child membership changes take S on both old
+    // and new values. Even an unchanged child tuple can move in a supporting
+    // index when a suffix changes. Hold S in that case too, so a parent probe
+    // cannot mistake an in-flight removal for absence. Unrelated parent
+    // updates need no reference lock.
+    fn lock_references(
+        &self,
+        table: &ResolvedTable,
+        row_key: &[u8],
+        old: Option<&Row>,
+        replacement: Option<&[Value]>,
+        keys: &[ForeignKey],
+    ) -> RelationalResult<()> {
+        let id = table.table.schema.table_id;
+        for key in keys {
+            for (applies, columns, mode) in [
+                (key.parent == id, &key.parent_columns, LockMode::Exclusive),
+                (key.child == id, &key.child_columns, LockMode::Shared),
+            ] {
+                if !applies {
+                    continue;
+                }
+                let encode = |values: &[Value]| -> RelationalResult<Option<Vec<u8>>> {
+                    let fields = tuple(&table.table, row_key, values, columns)?;
+                    if fields.contains(&&Value::Null) {
+                        return Ok(None);
+                    }
+                    Ok(Some(encode_index(
+                        fields.len(),
+                        fields.into_iter().map(|value| Ok(ValueRef::from(value))),
+                    )?))
+                };
+                let before = old.map(|row| encode(&row.values)).transpose()?.flatten();
+                let after = replacement.map(encode).transpose()?.flatten();
+                if before == after && (mode == LockMode::Exclusive || before.is_none()) {
+                    continue;
+                }
+                let parent = self.related_table(key.parent)?;
+                let index = if key.matches_primary_key(&parent.table.schema) {
+                    None
+                } else {
+                    Some(self.unique_parent_index(&parent, key)?.schema.index_id)
+                };
+                let space = Space::Reference(key.parent.into(), index);
+                let mut values = [before, after];
+                values.sort_unstable();
+                if values[0] == values[1] {
+                    values[1] = None;
+                }
+                for value in values.into_iter().flatten() {
+                    self.lock(space, Target::Key(value), mode)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_parent_change(
         &self,
         parent: &ResolvedTable,
         row_key: &[u8],
+        old: &Row,
         replacement: Option<&[Value]>,
         keys: &[ForeignKey],
     ) -> RelationalResult<()> {
@@ -88,7 +158,6 @@ impl Statement<'_> {
         if inbound.peek().is_none() {
             return Ok(());
         }
-        let old = self.read_row(parent, row_key)?;
         for key in inbound {
             if !key.matches_primary_key(&table.schema) {
                 self.unique_parent_index(parent, key)?;

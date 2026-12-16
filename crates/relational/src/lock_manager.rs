@@ -38,17 +38,23 @@ impl LockMode {
 pub enum LockKind {
     Table,
     Row,
+    IndexEntry,
+    Reference,
 }
 
 /// One FIFO domain per ordered key space. Only overlapping requests compete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Space {
     Primary(TableId),
+    Index(TableId, CatalogId),
+    Reference(TableId, Option<CatalogId>),
 }
 
 impl Space {
     fn stats(self, target: &Target) -> (TableId, LockKind) {
         match self {
+            Self::Index(table, _) => (table, LockKind::IndexEntry),
+            Self::Reference(table, _) => (table, LockKind::Reference),
             Self::Primary(table) => (
                 table,
                 match target {

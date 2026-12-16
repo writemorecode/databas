@@ -5,7 +5,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use crate::catalog::Catalog;
 use crate::error::{InternalError, InvariantViolation};
-use crate::lock_manager::{Space, Target};
 use crate::storage::{Savepoint, Transaction, TransactionStatus, error::StorageResult};
 use crate::{
     CatalogId, Database, LockMode, MutationAccess, RelationalError, RelationalResult, Statement,
@@ -82,8 +81,7 @@ impl<'db> ActiveTransaction<'db> {
     /// Runs one ordinary statement that may read and perform only the declared
     /// kind of mutation on one table. Limited updates must use
     /// [`Statement::update_row_columns`] with declared, non-primary-key slots.
-    /// Only foreign keys that this mutation can affect add shared locks; those
-    /// locks do not grant the callback direct access to other tables.
+    /// Foreign key synchronization does not grant direct access to other tables.
     /// Atomicity and lock lifetime are the same as in [`Self::statement`].
     pub fn mutation_statement<T, E: From<RelationalError>>(
         &mut self,
@@ -117,7 +115,6 @@ impl<'db> ActiveTransaction<'db> {
         }
         // Registering this transaction excludes concurrent DDL, so the
         // relationships cannot change between discovery and lock admission.
-        let mut requests = BTreeMap::new();
         let foreign_keys = if !ddl && access.values().any(|mode| *mode == LockMode::Exclusive) {
             let catalog = Catalog::in_transaction(&self.physical);
             let mut keys = catalog.foreign_keys()?;
@@ -127,20 +124,12 @@ impl<'db> ActiveTransaction<'db> {
                 let schema = catalog.table_by_id(*table)?.schema;
                 slots.retain(|slot| !schema.primary_key.contains(slot));
             }
-            let scope = mutation.as_ref().map(|(_, access)| access);
+            // Inserts and deletes also synchronize membership on the side
+            // that does not require a constraint probe.
             keys.retain(|key| {
-                let (child, parent) = (key.child.into(), key.parent.into());
-                let write_child = access.get(&child) == Some(&LockMode::Exclusive)
-                    && scope.is_none_or(|access| access.checks_child(key));
-                let write_parent = access.get(&parent) == Some(&LockMode::Exclusive)
-                    && scope.is_none_or(|access| access.checks_parent(key));
-                if write_child {
-                    requests.entry(parent).or_insert(LockMode::Shared);
-                }
-                if write_parent {
-                    requests.entry(child).or_insert(LockMode::Shared);
-                }
-                write_child || write_parent
+                [key.child, key.parent]
+                    .into_iter()
+                    .any(|id| access.get(&id.into()) == Some(&LockMode::Exclusive))
             });
             keys
         } else {
@@ -157,12 +146,7 @@ impl<'db> ActiveTransaction<'db> {
                 mutation,
                 foreign_keys,
             );
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                for (table, mode) in requests {
-                    statement.lock(Space::Primary(table), Target::All, mode)?;
-                }
-                work(&mut statement)
-            }));
+            let result = catch_unwind(AssertUnwindSafe(|| work(&mut statement)));
             (result, statement.lock_failure.into_inner())
         };
         if let Some(error) = lock_failure {

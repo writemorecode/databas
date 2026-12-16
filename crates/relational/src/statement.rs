@@ -360,9 +360,17 @@ impl<'db> Statement<'db> {
         let mut trees = range
             .encode(arity)?
             .map(|(lower, upper)| -> RelationalResult<_> {
+                let mut target = Target::All;
+                if index.schema.unique
+                    && range.equality.len() == arity
+                    && !range.equality.contains(&Value::Null)
+                    && let Bound::Included(key) = &lower
+                {
+                    target = Target::Key(key.clone());
+                }
                 self.lock(
-                    Space::Primary(table.table.schema.table_id.into()),
-                    Target::All,
+                    Space::Index(index.schema.table_id.into(), index.schema.index_id),
+                    target,
                     self.scan_mode(),
                 )?;
                 let scan = self
@@ -376,6 +384,13 @@ impl<'db> Statement<'db> {
             let Some((scan, tree)) = &mut trees else { return Ok(None) };
             let Some(entry) = scan.next_record()? else { return Ok(None) };
             let key = index_row_key(&table.table.schema, &entry)?;
+            // Membership is stable under the index lock, but non-indexed
+            // columns can change. Fetch the row only after acquiring its lock.
+            self.lock(
+                Space::Primary(table.table.schema.table_id.into()),
+                Target::Key(key.to_vec()),
+                self.scan_mode(),
+            )?;
             let record = tree.get(key)?.ok_or_else(|| {
                 invalid_record(&table.table.schema, key, "index entry references missing table row")
             })?;
@@ -506,7 +521,13 @@ impl<'db> Statement<'db> {
     ) -> RelationalResult<()> {
         self.write_key(&table.table.schema, key)?;
         self.check_foreign_keys(table, key, change)?;
-        change_row(self.catalog, &table.table, self.indexes(table)?, key, change)
+        change_row(self.catalog, &table.table, self.indexes(table)?, key, change, |index, entry| {
+            self.lock(
+                Space::Index(index.table_id.into(), index.index_id),
+                Target::Key(entry.to_vec()),
+                LockMode::Exclusive,
+            )
+        })
     }
 
     fn require_ddl(&mut self) -> RelationalResult<()> {
@@ -565,9 +586,6 @@ impl<'db> Statement<'db> {
         allows: impl FnOnce(&MutationAccess) -> bool,
     ) -> RelationalResult<Rc<ResolvedTable>> {
         let table = self.authorize(schema, LockMode::Exclusive)?;
-        if !self.indexes(&table)?.is_empty() {
-            self.lock(Space::Primary(schema.table_id.into()), Target::All, LockMode::Exclusive)?;
-        }
         if self.mutation.as_ref().is_some_and(|access| !allows(access)) {
             return Err(write_not_declared(schema));
         }

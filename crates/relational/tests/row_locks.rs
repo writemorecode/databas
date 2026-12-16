@@ -101,6 +101,36 @@ fn swallowed_mid_statement_deadlock_rolls_back_even_prior_work() -> RelationalRe
 }
 
 #[test]
+fn unique_key_waits_for_rollback_but_other_values_can_commit() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    let db = &fixture.db;
+    db.transact(Mode::Ddl, &[], |s| s.create_unique_index("labels", "items", &["label"]))?;
+    let write = locks(&table, Exclusive);
+    let mut writer = db.begin(Mode::Ordinary)?;
+    writer.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "same")))?;
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let table = &table;
+        scope.spawn(move || {
+            for (id, value) in [(2, "other"), (3, "same")] {
+                let result =
+                    db.transact(Mode::Ordinary, &write, |s| s.insert(table, &row(id, value)));
+                let _ = send.send(result);
+            }
+        });
+        let first = receive.recv_timeout(TIMEOUT);
+        let waiting = receive.recv_timeout(Duration::from_millis(60));
+        writer.rollback()?;
+        first.unwrap()?;
+        assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+        receive.recv_timeout(TIMEOUT).unwrap()
+    })?;
+    assert_eq!(fixture.keys(&table)?, [2, 3]);
+    Ok(())
+}
+
+#[test]
 fn a_missing_point_blocks_its_insert_until_commit() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
