@@ -1,3 +1,5 @@
+#![allow(clippy::panic_in_result_fn, clippy::unwrap_used)]
+
 mod support;
 
 use std::sync::{Barrier, mpsc};
@@ -54,11 +56,15 @@ fn swallowed_mid_statement_deadlock_rolls_back_even_prior_work() -> RelationalRe
     let write = locks(&table, Exclusive);
     let ready = Barrier::new(2);
     let run = |id| -> RelationalResult<()> {
-        let mut tx = db.begin(Mode::Ordinary)?;
-        tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(id, "first")))?;
+        let prepared = (|| {
+            let mut tx = db.begin(Mode::Ordinary)?;
+            tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(id, "first")))?;
+            Ok::<_, RelationalError>(tx)
+        })();
+        ready.wait(); // Reach the barrier even if preparation failed or was canceled.
+        let mut tx = prepared?;
         let result = tx.statement::<_, RelationalError>(Mode::Ordinary, &write, |s| {
             s.insert(&table, &row(id + 10, "second"))?;
-            ready.wait();
             let point =
                 TableKeyRange { lower: Some(Inclusive(3 - id)), upper: Some(Inclusive(3 - id)) };
             if let Ok(mut scan) = s.table_scan(&table, point, Forward) {
@@ -162,6 +168,57 @@ fn unique_key_waits_for_rollback_but_other_values_can_commit() -> RelationalResu
         receive.recv_timeout(TIMEOUT).unwrap()
     })?;
     assert_eq!(fixture.keys(&table)?, [2, 3]);
+    Ok(())
+}
+
+#[test]
+fn empty_reverse_ranges_block_phantoms_but_not_adjacent_inserts() -> RelationalResult<()> {
+    use databas_relational::{
+        IndexValueBound, IndexValueRange, ScanDirection::Reverse, TableKeyBound,
+    };
+    for secondary in [false, true] {
+        let fixture = Fixture::new()?;
+        let table = fixture.create_table("items")?;
+        let db = &fixture.db;
+        let index =
+            db.transact(Mode::Ddl, &[], |s| s.create_index("labels", "items", &["label"]))?;
+        let mut reader = db.begin(Mode::Ordinary)?;
+        let empty = reader.statement(Mode::Ordinary, &locks(&table, Shared), |s| {
+            if secondary {
+                let range = IndexValueRange {
+                    lower: Some(IndexValueBound::Inclusive(support::text("m"))),
+                    upper: Some(IndexValueBound::Exclusive(support::text("z"))),
+                };
+                s.index_scan(&table, &index, &range, Reverse)?.next().transpose()
+            } else {
+                let range = TableKeyRange {
+                    lower: Some(Inclusive(1)),
+                    upper: Some(TableKeyBound::Exclusive(5)),
+                };
+                s.table_scan(&table, range, Reverse)?.next().transpose()
+            }
+        })?;
+        assert!(empty.is_none());
+        thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let table = &table;
+            scope.spawn(move || {
+                for (id, label) in [(5, "z"), (1, "m")] {
+                    let result = db.transact(Mode::Ordinary, &locks(table, Exclusive), |s| {
+                        s.insert(table, &row(id, label))
+                    });
+                    let _ = send.send(result);
+                }
+            });
+            let outside = receive.recv_timeout(TIMEOUT);
+            let inside = receive.recv_timeout(Duration::from_millis(60));
+            reader.commit()?;
+            outside.unwrap()?;
+            assert!(matches!(inside, Err(mpsc::RecvTimeoutError::Timeout)));
+            receive.recv_timeout(TIMEOUT).unwrap()
+        })?;
+        assert_eq!(fixture.keys(&table)?, [1, 5]);
+    }
     Ok(())
 }
 

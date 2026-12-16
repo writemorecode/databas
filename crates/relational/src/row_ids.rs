@@ -22,7 +22,7 @@ struct Block {
 }
 
 #[derive(Default)]
-pub(crate) struct RowIds(Mutex<HashMap<CatalogId, Arc<Mutex<Block>>>>);
+pub struct RowIds(Mutex<HashMap<CatalogId, Arc<Mutex<Block>>>>);
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> RelationalError {
     RelationalError::Internal(InternalError::SynchronizationPoisoned { lock: "row ID allocator" })
@@ -76,7 +76,7 @@ fn reserve(transaction: &Transaction, table: &TableMeta, count: u64) -> Relation
         })
     };
     let counter = transaction.tree(table.root)?.get(TABLE_METADATA_KEY)?.ok_or_else(invalid)?;
-    let last = u64::from_be_bytes(counter.value().try_into().map_err(|_| invalid())?);
+    let last = u64::from_be_bytes(counter.value().try_into().map_err(|_length| invalid())?);
     if last == u64::MAX {
         return Err(RelationalError::InvalidArgument(InvalidArgumentError::RowIdsExhausted {
             table: table.schema.name.clone(),
