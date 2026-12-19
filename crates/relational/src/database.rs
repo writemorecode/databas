@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::catalog::Catalog;
 use crate::lock_manager::LockManager;
+use crate::row_ids::RowIds;
 use crate::storage::Storage;
 use crate::{
     ActiveTransaction, CheckpointOutcome, IndexSchema, LockMode, RelationalError, RelationalResult,
@@ -12,6 +13,7 @@ use crate::{
 pub struct Database {
     pub(crate) storage: Storage,
     pub(crate) locks: LockManager,
+    pub(crate) row_ids: RowIds,
 }
 
 /// Whether a unit of work requires exclusive catalog access.
@@ -39,7 +41,7 @@ impl Database {
 
     fn from_storage(storage: Storage) -> RelationalResult<Self> {
         Catalog::initialize(&storage)?;
-        Ok(Self { storage, locks: LockManager::default() })
+        Ok(Self { storage, locks: LockManager::default(), row_ids: RowIds::default() })
     }
 
     /// Flushes dirty pages. An active page pin can prevent a consistent flush.
@@ -58,14 +60,14 @@ impl Database {
         Ok(self.locks.stop()?)
     }
 
-    /// Enables table-lock wait instrumentation for this handle, clearing any previous totals.
+    /// Enables logical lock wait instrumentation for this handle, clearing any previous totals.
     /// Requests already waiting are not sampled in the new interval.
     pub fn start_table_lock_stats(&self) -> RelationalResult<()> {
         Ok(self.locks.start_stats()?)
     }
 
     /// Disables instrumentation and returns totals since the last start, ordered by
-    /// table ID, requested mode, and fresh before upgrade. Only completed waits
+    /// table ID, resource kind, requested mode, and fresh before upgrade. Only completed waits
     /// and immediate deadlock rejections are counted, not uncontended acquisitions,
     /// canceled requests, or requests still waiting when this is called.
     pub fn take_table_lock_stats(&self) -> RelationalResult<Vec<TableLockStats>> {

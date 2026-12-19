@@ -69,3 +69,24 @@ check selected
 expect rows
   ["id"]
   [1]
+
+case disjoint_composite_key_writers_survive_neighbor_rollback
+sql
+  CREATE TABLE balances (w INT, id INT, amount INT, PRIMARY KEY (w, id));
+  CREATE INDEX by_amount ON balances (amount);
+  INSERT INTO balances (w, id, amount) VALUES (1, 1, 10), (1, 2, 20);
+  BEGIN;
+  UPDATE balances SET amount = amount + 1 WHERE w = 1 AND id = 1;
+expect affected 1
+
+sql neighbor
+  UPDATE balances SET amount = amount + 2 WHERE w = 1 AND id = 2;
+expect affected 1
+
+sql
+  ROLLBACK;
+  SELECT id, amount FROM balances WHERE amount >= 10 ORDER BY amount;
+expect rows
+  ["id", "amount"]
+  [1, 10]
+  [2, 22]

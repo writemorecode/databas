@@ -1,8 +1,9 @@
-//! Strict two-phase table locking. One latch protects the FIFO queues and the
+//! Strict two-phase logical locking. One latch protects the FIFO queues and the
 //! transaction registry; no storage work runs under it. Wait-for edges are
 //! derived from these queues only when a request blocks.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use thiserror::Error;
 
 use crate::{CatalogId, TxnId};
 
-/// Lock resource for a table and all of its secondary indexes.
+/// Catalog identity shared by a table's primary, index and reference spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableId(CatalogId);
 
@@ -20,7 +21,7 @@ impl From<CatalogId> for TableId {
     }
 }
 
-/// Access to request before running a statement.
+/// Access declared by a statement or requested on a logical resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockMode {
     Shared,
@@ -33,10 +34,118 @@ impl LockMode {
     }
 }
 
-/// Wait and deadlock totals for one table, requested mode, and acquisition kind.
+/// Statistics never retain individual key bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockKind {
+    Table,
+    Row,
+    IndexEntry,
+    Range,
+    Reference,
+}
+
+/// One FIFO domain per ordered key space. Only overlapping requests compete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Space {
+    Primary(TableId),
+    Index(TableId, CatalogId),
+    // None denotes the primary key, Some identifies a unique parent index.
+    Reference(TableId, Option<CatalogId>),
+}
+
+impl Space {
+    fn stats(self, target: &Target) -> (TableId, LockKind) {
+        match self {
+            Self::Index(table, _) => (
+                table,
+                if matches!(target, Target::Key(_)) {
+                    LockKind::IndexEntry
+                } else {
+                    LockKind::Range
+                },
+            ),
+            Self::Reference(table, _) => (table, LockKind::Reference),
+            Self::Primary(table) => (
+                table,
+                match target {
+                    Target::All => LockKind::Table,
+                    Target::Key(_) => LockKind::Row,
+                    Target::Range(..) => LockKind::Range,
+                },
+            ),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Target {
+    All,
+    Key(Vec<u8>),
+    Range(Bound<Vec<u8>>, Bound<Vec<u8>>),
+}
+
+// Order cuts just before/after a byte string. All spans become half-open,
+// including singleton keys, without inventing a successor or sentinel key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut<'a> {
+    Min,
+    At(&'a [u8], Side),
+    Max,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Before,
+    After,
+}
+
+impl Target {
+    pub fn scan(lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>) -> Self {
+        match (lower, upper) {
+            (Unbounded, Unbounded) => Self::All,
+            (Included(a), Included(b)) if a == b => Self::Key(a.clone()),
+            _ => Self::Range(lower.clone(), upper.clone()),
+        }
+    }
+
+    fn span(&self) -> (Cut<'_>, Cut<'_>) {
+        use Side::{After, Before};
+        match self {
+            Self::All => (Cut::Min, Cut::Max),
+            Self::Key(k) => (Cut::At(k, Before), Cut::At(k, After)),
+            Self::Range(lower, upper) => (
+                match lower {
+                    Unbounded => Cut::Min,
+                    Included(k) => Cut::At(k, Before),
+                    Excluded(k) => Cut::At(k, After),
+                },
+                match upper {
+                    Unbounded => Cut::Max,
+                    Included(k) => Cut::At(k, After),
+                    Excluded(k) => Cut::At(k, Before),
+                },
+            ),
+        }
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        let (a, b) = self.span();
+        let (c, d) = other.span();
+        a <= c && d <= b
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let (a, b) = self.span();
+        let (c, d) = other.span();
+        a < d && c < b
+    }
+}
+
+/// Wait and deadlock totals for one table, resource, mode, and acquisition kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableLockStats {
     pub table_id: TableId,
+    pub resource: LockKind,
     pub requested: LockMode,
     /// A request to strengthen an already held lock, rather than acquire a new one.
     pub upgrade: bool,
@@ -71,32 +180,98 @@ pub enum LockError {
 
 #[derive(Default)]
 struct TransactionLocks {
-    held: BTreeMap<TableId, LockMode>,
-    waiting: Option<TableId>,
+    held: HashSet<Space>,
+    waiting: Option<Space>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Request {
     transaction: TxnId,
     mode: LockMode,
+    target: Target,
+}
+
+// Group ownership by transaction so cleanup need only visit its key spaces.
+#[derive(Default)]
+struct Held {
+    all: Option<LockMode>,
+    keys: BTreeMap<Vec<u8>, LockMode>,
+    ranges: Vec<(Target, LockMode)>,
+}
+
+impl Held {
+    fn covering(&self, target: &Target) -> Option<LockMode> {
+        let mut mode = self.all;
+        if let Target::Key(key) = target {
+            mode = mode.max(self.keys.get(key).copied());
+        }
+        for (range, held) in &self.ranges {
+            if range.covers(target) {
+                mode = mode.max(Some(*held));
+            }
+        }
+        mode
+    }
+
+    fn conflicts(&self, request: &Request) -> bool {
+        let conflicts = |mode: &LockMode| mode.conflicts(request.mode);
+        if self.all.as_ref().is_some_and(conflicts)
+            || self
+                .ranges
+                .iter()
+                .any(|(range, mode)| conflicts(mode) && range.overlaps(&request.target))
+        {
+            return true;
+        }
+        match &request.target {
+            Target::All => self.keys.values().any(conflicts),
+            Target::Key(key) => self.keys.get(key).is_some_and(conflicts),
+            Target::Range(lower, upper) => self
+                .keys
+                .range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref()))
+                .any(|(_, mode)| conflicts(mode)),
+        }
+    }
+
+    fn grant(&mut self, target: Target, mode: LockMode) {
+        match target {
+            Target::All => self.all = Some(mode),
+            Target::Range(..) => self.ranges.push((target, mode)),
+            Target::Key(key) => {
+                self.keys.insert(key, mode);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
-struct TableLocks {
-    holders: HashMap<TxnId, LockMode>,
+struct ResourceLocks {
+    holders: HashMap<TxnId, Held>,
     queue: VecDeque<Request>,
     changed: Option<Arc<Condvar>>,
 }
 
-impl TableLocks {
-    fn blockers(&self, request: Request) -> impl Iterator<Item = TxnId> + '_ {
-        self.holders.iter().filter_map(move |(&id, &mode)| {
-            (id != request.transaction && mode.conflicts(request.mode)).then_some(id)
-        })
+impl ResourceLocks {
+    // Admission, handoff and cycle detection must use exactly the same edges.
+    fn blockers<'a>(&'a self, request: &'a Request) -> impl Iterator<Item = TxnId> + 'a {
+        self.holders
+            .iter()
+            .filter_map(move |(&id, held)| {
+                (id != request.transaction && held.conflicts(request)).then_some(id)
+            })
+            .chain(
+                self.queue
+                    .iter()
+                    .take_while(|r| r.transaction != request.transaction)
+                    .filter(|r| {
+                        r.mode.conflicts(request.mode) && r.target.overlaps(&request.target)
+                    })
+                    .map(|r| r.transaction),
+            )
     }
 }
 
-type LockStatsKey = (TableId, LockMode, bool);
+type LockStatsKey = (TableId, LockKind, LockMode, bool);
 
 #[derive(Default)]
 struct WaitTotals {
@@ -109,7 +284,7 @@ struct WaitTotals {
 #[derive(Default)]
 struct State {
     transactions: HashMap<TxnId, TransactionLocks>,
-    tables: HashMap<TableId, TableLocks>,
+    resources: HashMap<Space, ResourceLocks>,
     ddl_owner: Option<TxnId>,
     stopped: bool,
     stats: Option<BTreeMap<LockStatsKey, WaitTotals>>,
@@ -136,8 +311,9 @@ impl LockManager {
         Ok(stats
             .into_iter()
             .flatten()
-            .map(|((table_id, requested, upgrade), totals)| TableLockStats {
+            .map(|((table_id, resource, requested, upgrade), totals)| TableLockStats {
                 table_id,
+                resource,
                 requested,
                 upgrade,
                 waits: totals.waits,
@@ -164,6 +340,10 @@ impl LockManager {
         Ok(())
     }
 
+    pub fn owns_ddl(&self, txn_id: TxnId) -> Result<bool, LockError> {
+        Ok(self.state()?.ddl_owner == Some(txn_id))
+    }
+
     pub fn acquire_ddl(&self, txn_id: TxnId) -> Result<(), LockError> {
         let mut state = self.state()?;
         state.check_running(txn_id)?;
@@ -175,37 +355,44 @@ impl LockManager {
         Ok(())
     }
 
-    pub fn acquire(
+    pub fn request(
         &self,
         txn_id: TxnId,
-        table_id: TableId,
+        space: Space,
+        target: Target,
         mode: LockMode,
     ) -> Result<(), LockError> {
         let mut state = self.state()?;
         state.check_running(txn_id)?;
         let transaction = state.transaction(txn_id)?;
-        let held = transaction.held.get(&table_id).copied();
+        debug_assert!(transaction.waiting.is_none());
+        // Reject inverted/equal-exclusive bounds before BTreeMap::range.
+        let (start, end) = target.span();
+        if start >= end {
+            return Ok(());
+        }
+        let (table_id, resource) = space.stats(&target);
+        let table = state.resources.entry(space).or_default();
+        let held = table.holders.get(&txn_id).and_then(|held| held.covering(&target));
         if held.is_some_and(|held| held >= mode) {
             return Ok(());
         }
-        debug_assert!(transaction.waiting.is_none()); // One synchronous owner per transaction.
-        let request = Request { transaction: txn_id, mode };
-        let table = state.tables.entry(table_id).or_default();
-        if table.queue.is_empty() && table.blockers(request).next().is_none() {
-            return state.grant(table_id, request);
+        let request = Request { transaction: txn_id, mode, target };
+        if table.blockers(&request).next().is_none() {
+            return state.grant(space, request);
         }
 
         table.queue.push_back(request);
         let changed = Arc::clone(table.changed.get_or_insert_with(Arc::default));
-        state.transaction_mut(txn_id)?.waiting = Some(table_id);
+        state.transaction_mut(txn_id)?.waiting = Some(space);
         let cycle = state.closes_cycle(txn_id);
         if !matches!(cycle, Ok(false)) {
-            let removed = state.tables.get_mut(&table_id).and_then(|table| table.queue.pop_back());
+            let removed = state.resources.get_mut(&space).and_then(|table| table.queue.pop_back());
             debug_assert_eq!(removed.map(|request| request.transaction), Some(txn_id));
             state.transaction_mut(txn_id)?.waiting = None;
             cycle?;
             if let Some(stats) = &mut state.stats {
-                stats.entry((table_id, mode, held.is_some())).or_default().deadlocks += 1;
+                stats.entry((table_id, resource, mode, held.is_some())).or_default().deadlocks += 1;
             }
             return Err(LockError::Deadlock { txn_id });
         }
@@ -220,7 +407,8 @@ impl LockManager {
                     && let Some(stats) = &mut state.stats
                 {
                     let elapsed = start.elapsed();
-                    let totals = stats.entry((table_id, mode, held.is_some())).or_default();
+                    let totals =
+                        stats.entry((table_id, resource, mode, held.is_some())).or_default();
                     totals.waits += 1;
                     totals.total_wait = totals.total_wait.saturating_add(elapsed);
                     totals.max_wait = totals.max_wait.max(elapsed);
@@ -240,13 +428,13 @@ impl LockManager {
         if state.ddl_owner == Some(txn_id) {
             state.ddl_owner = None;
         }
-        for table_id in transaction.held.into_keys() {
+        for space in transaction.held {
             let removed =
-                state.tables.get_mut(&table_id).and_then(|table| table.holders.remove(&txn_id));
+                state.resources.get_mut(&space).and_then(|table| table.holders.remove(&txn_id));
             if removed.is_none() {
-                return Err(LockError::Invariant("transaction lock missing from table owners"));
+                return Err(LockError::Invariant("transaction lock missing from resource owners"));
             }
-            state.handoff(table_id)?;
+            state.handoff(space)?;
         }
         Ok(())
     }
@@ -254,7 +442,7 @@ impl LockManager {
     pub fn stop(&self) -> Result<(), LockError> {
         let mut state = self.state()?;
         state.stopped = true;
-        for table in state.tables.values_mut() {
+        for table in state.resources.values_mut() {
             table.queue.clear();
             if let Some(changed) = table.changed.take() {
                 changed.notify_all();
@@ -280,33 +468,41 @@ impl State {
         self.transactions.get_mut(&txn_id).ok_or(LockError::TransactionNotActive { txn_id })
     }
 
-    fn grant(&mut self, table_id: TableId, request: Request) -> Result<(), LockError> {
+    fn grant(&mut self, space: Space, request: Request) -> Result<(), LockError> {
         let txn = self.transaction_mut(request.transaction)?;
-        txn.held.insert(table_id, request.mode);
+        txn.held.insert(space);
         txn.waiting = None;
-        self.tables.entry(table_id).or_default().holders.insert(request.transaction, request.mode);
+        self.resources
+            .entry(space)
+            .or_default()
+            .holders
+            .entry(request.transaction)
+            .or_default()
+            .grant(request.target, request.mode);
         Ok(())
     }
 
-    fn handoff(&mut self, table_id: TableId) -> Result<(), LockError> {
-        // Install ownership before waking the compatible FIFO prefix. A later
-        // arrival cannot barge, even if the granted thread hasn't run yet.
+    fn handoff(&mut self, space: Space) -> Result<(), LockError> {
+        // Grant before wakeup; a blocked key cannot stall unrelated keys.
         let mut granted = false;
-        while let Some(table) = self.tables.get_mut(&table_id) {
-            let next = table.queue.front().copied();
-            if let Some(next) = next.filter(|&next| table.blockers(next).next().is_none()) {
-                table.queue.pop_front();
-                self.grant(table_id, next)?;
-                granted = true;
-            } else {
+        let mut i = 0;
+        while let Some(table) = self.resources.get_mut(&space) {
+            let Some(next) = table.queue.get(i) else {
                 if let Some(changed) = table.changed.as_ref().filter(|_| granted) {
                     changed.notify_all();
                 }
                 if table.holders.is_empty() && table.queue.is_empty() {
-                    self.tables.remove(&table_id);
+                    self.resources.remove(&space);
                 }
                 break;
+            };
+            if table.blockers(next).next().is_some() {
+                i += 1;
+                continue;
             }
+            let request = table.queue.remove(i).ok_or(LockError::Invariant("missing waiter"))?;
+            self.grant(space, request)?;
+            granted = true;
         }
         Ok(())
     }
@@ -319,23 +515,15 @@ impl State {
                 continue;
             }
             let Some(resource) = self.transaction(id)?.waiting else { continue };
-            let table = self.tables.get(&resource).ok_or(LockError::Invariant(
-                "waiting transaction references a missing table queue",
+            let table = self.resources.get(&resource).ok_or(LockError::Invariant(
+                "waiting transaction references a missing resource queue",
             ))?;
             let request = table
                 .queue
                 .iter()
                 .find(|r| r.transaction == id)
-                .copied()
-                .ok_or(LockError::Invariant("waiting transaction not in its table queue"))?;
-            for blocker in table.blockers(request).chain(
-                table
-                    .queue
-                    .iter()
-                    .take_while(|r| r.transaction != id)
-                    .filter(|r| r.mode.conflicts(request.mode))
-                    .map(|r| r.transaction),
-            ) {
+                .ok_or(LockError::Invariant("waiting transaction not in its resource queue"))?;
+            for blocker in table.blockers(request) {
                 if blocker == start {
                     return Ok(true);
                 }
@@ -376,6 +564,61 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_requests_have_the_same_fifo_edges_for_deadlock_and_handoff() {
+        let locks = LockManager::default();
+        let space = Space::Primary(TableId(1));
+        for id in 1..=3 {
+            locks.begin(id, false).unwrap();
+        }
+        let span = |a, b| Target::Range(Included(vec![a]), Excluded(vec![b]));
+        locks.request(1, space, span(2, 5), LockMode::Shared).unwrap();
+        locks.request(2, space, Target::Key(vec![7]), LockMode::Shared).unwrap();
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| locks.request(2, space, span(4, 7), LockMode::Exclusive));
+            let until = Instant::now() + Duration::from_secs(5);
+            while locks.state().unwrap().transactions[&2].waiting.is_none() {
+                if Instant::now() >= until {
+                    locks.stop().unwrap();
+                    panic!("missing waiter");
+                }
+                thread::yield_now();
+            }
+            // No holder conflicts at 6, but the prior queued writer does.
+            assert_eq!(
+                locks.request(1, space, Target::Key(vec![6]), LockMode::Shared),
+                Err(LockError::Deadlock { txn_id: 1 })
+            );
+            // The excluded endpoint is independent of the queued writer.
+            locks.request(3, space, Target::Key(vec![7]), LockMode::Shared).unwrap();
+            locks.finish(1).unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+        locks.finish(2).unwrap();
+        locks.finish(3).unwrap();
+    }
+
+    #[test]
+    fn independent_keys_and_whole_space_share_one_queue() {
+        let locks = LockManager::default();
+        let space = Space::Primary(TableId(1));
+        for id in [1, 2] {
+            locks.begin(id, false).unwrap();
+            locks
+                .request(id, space, Target::Key(id.to_be_bytes().into()), LockMode::Exclusive)
+                .unwrap();
+        }
+        let request = Request { transaction: 1, mode: LockMode::Shared, target: Target::All };
+        assert_eq!(
+            locks.state().unwrap().resources[&space].blockers(&request).collect::<Vec<_>>(),
+            [2]
+        );
+        locks.finish(2).unwrap();
+        locks.request(1, space, Target::All, LockMode::Shared).unwrap();
+        locks.finish(1).unwrap();
+        assert!(locks.state().unwrap().resources.is_empty());
+    }
+
+    #[test]
     fn wait_stats_are_opt_in_and_only_include_waits_from_the_current_interval() {
         let dir = tempfile::tempdir().unwrap();
         let db = &Database::create(dir.path().join("db")).unwrap();
@@ -388,11 +631,13 @@ mod tests {
                     .statement::<_, RelationalError>(
                         Mode::Ordinary,
                         &[(table, LockMode::Exclusive)],
-                        |_| Ok(()),
+                        |s| s.lock_table(table),
                     )
                     .unwrap();
                 let worker = scope.spawn(move || {
-                    db.transact::<_, RelationalError>(Mode::Ordinary, &[(table, mode)], |_| Ok(()))
+                    db.transact::<_, RelationalError>(Mode::Ordinary, &[(table, mode)], |s| {
+                        s.lock_table(table)
+                    })
                 });
                 // Observe enqueueing only to synchronize release, not to assert stats.
                 let until = Instant::now() + Duration::from_secs(5);
@@ -400,8 +645,8 @@ mod tests {
                     .locks
                     .state()
                     .unwrap()
-                    .tables
-                    .get(&table)
+                    .resources
+                    .get(&Space::Primary(table))
                     .is_some_and(|t| !t.queue.is_empty())
                 {
                     if Instant::now() >= until {
@@ -462,7 +707,7 @@ mod tests {
                 txn.statement::<_, RelationalError>(
                     Mode::Ordinary,
                     &[(table, LockMode::Shared)],
-                    |_| Ok(()),
+                    |s| s.lock_table(table),
                 )?;
                 Ok::<_, RelationalError>(txn)
             })();
@@ -471,7 +716,7 @@ mod tests {
             txn.statement::<_, RelationalError>(
                 Mode::Ordinary,
                 &[(table, LockMode::Exclusive)],
-                |_| Ok(()),
+                |s| s.lock_table(table),
             )?;
             txn.commit()
         };

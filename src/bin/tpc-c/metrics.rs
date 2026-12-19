@@ -155,7 +155,7 @@ pub fn print(profiles: &[Profile; Kind::COUNT], elapsed: Duration, drain: Durati
 }
 
 pub fn print_lock_stats(db: &Database, stats: &[TableLockStats]) -> Result<()> {
-    println!("\nTable-lock stats (measurement including drain; warm-up excluded)");
+    println!("\nLogical lock stats (measurement including drain; warm-up excluded)");
     println!("Waits count blocked acquisitions that obtained the lock; deadlocks did not sleep.");
     if stats.is_empty() {
         println!("No waits or deadlocks recorded.");
@@ -180,8 +180,15 @@ pub fn print_lock_stats(db: &Database, stats: &[TableLockStats]) -> Result<()> {
         names.insert(schema.table_id.into(), schema.name);
     }
     println!(
-        "{:12} {:10} {:8} {:>10} {:>14} {:>12} {:>10}",
-        "Table", "Requested", "Kind", "Waits", "Total wait ms", "Max wait ms", "Deadlocks"
+        "{:12} {:12} {:10} {:8} {:>10} {:>14} {:>12} {:>10}",
+        "Table",
+        "Resource",
+        "Requested",
+        "Kind",
+        "Waits",
+        "Total wait ms",
+        "Max wait ms",
+        "Deadlocks"
     );
     for row in stats {
         let name = names.get(&row.table_id).map_or_else(
@@ -193,7 +200,8 @@ pub fn print_lock_stats(db: &Database, stats: &[TableLockStats]) -> Result<()> {
             LockMode::Exclusive => "Exclusive",
         };
         println!(
-            "{name:12} {requested:10} {:8} {:10} {:14.3} {:12.3} {:10}",
+            "{name:12} {:12} {requested:10} {:8} {:10} {:14.3} {:12.3} {:10}",
+            format!("{:?}", row.resource),
             if row.upgrade { "upgrade" } else { "fresh" },
             row.waits,
             row.total_wait.as_secs_f64() * 1000.0,

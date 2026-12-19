@@ -24,7 +24,10 @@ cargo clippy --workspace --all-targets --all-features
 `databas_storage::Storage` opens a database file and manages byte-oriented
 B+-trees. Use `Storage::write` for one atomic operation or `Storage::begin` to
 control savepoints and completion explicitly. The relational layer provides
-logical locking. Direct storage callers serialize conflicting tree access.
+logical locking. Storage latches each tree operation, including a single scan
+step or a logical undo. Direct storage callers still serialize conflicting
+keys and predicates and exclude other users of created or destroyed trees
+through transaction completion.
 
 ```rust
 use databas_storage::{Direction, KeyBounds, Storage};
@@ -50,6 +53,22 @@ owns its bytes. A scan resumes strictly past its last key when the tree
 changes. A savepoint is reusable while its undo prefix survives. If syncing
 an outcome fails after it was appended, retry the same outcome through the
 transaction handle.
+
+### Transaction locking
+
+The relational layer uses pessimistic shared/exclusive locks. Statements
+declare table permissions, then lock the primary or secondary keys and ranges
+they actually access, including misses and empty ranges. A full scan protects
+the entire scanned key space. Secondary lookups also lock the primary row;
+foreign keys synchronize on referenced values. Access paths matter: a filter
+applied after a full scan does not narrow its locks. Direct relational callers
+can use `Statement::lock_table` to reserve a whole primary key space explicitly.
+
+Locks survive statement rollback and are released only after physical commit
+or full rollback. Deadlocks abort the requesting transaction; retry the whole
+transaction. DDL still requires exclusive admission. Locks and tree latches
+are in memory and aren't restored at restart. The TPC-C runner's `--lock-stats`
+reports waits by table, resource kind, mode and upgrade status.
 
 ### Query interface
 
@@ -77,7 +96,8 @@ order.
 
 A table can declare an ordered composite primary key with `PRIMARY KEY (a, b)`
 or omit the declaration entirely. With no declared key, the engine allocates a
-hidden row ID, so identical visible rows can coexist. `CREATE UNIQUE INDEX`
+hidden row ID, so identical visible rows can coexist. IDs need not be consecutive:
+rollback, DDL and restart can leave gaps. `CREATE UNIQUE INDEX`
 enforces uniqueness for key tuples without NULL components.
 
 `SELECT`, join probes, `UPDATE`, and `DELETE` can use equality on leading key
@@ -349,12 +369,20 @@ paths. Older formats are rejected without migration.
 Restart recovery analyzes WAL transaction chains, repeats history, and logs
 compensation for incomplete transactions. `PageInit` derives a typed empty
 page from its WAL record. The allocator reserves pages at initialization but
-publishes frees only at a durable transaction outcome. Redo uses verified
+publishes frees only at a durable transaction outcome. Neither commit nor
+rollback reasserts an earlier reservation: another transaction may already
+have merged away the page. Replay follows the same rule. Redo uses verified
 page LSNs and incarnations to skip effects already reflected on disk. Data-page
 updates append a page-local operation before installing the edited bytes.
 Ordinary leaf edits redo by slot. Structural and overflow writes use byte runs.
 A checkpoint records how far data-page redo can skip independently of the WAL
 kept for undo. Current database, WAL, and doublewrite images remain readable.
+
+For tables without a primary key the existing eight-byte counter is a high-water
+mark. Ordinary inserts reserve blocks in an independent WAL-backed transaction
+before issuing IDs; recovery skips unused IDs. Under exclusive DDL the counter
+advances within the owning transaction, including for newly created trees.
+The counter encoding and database, WAL and doublewrite formats are unchanged.
 
 On existing trees, completed row edits undo by tree incarnation and key. A
 split can complete before a row is inserted, and a merge can complete after a
@@ -371,7 +399,8 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo run --release -p databas-stora
 ```
 
 The simulator runs until the time limit or the first unexpected failure. Its
-clients share the storage engine and keep operating across injected I/O errors
+clients reserve individual keys and interleave edits in the same trees,
+including during rollback. They keep operating across injected I/O errors
 and power losses. Recovery checks the B+-trees against the client transaction
 history and checks exact separators, sibling links, and allocation ownership.
 Focused scenarios cover interrupted structural changes, pending page

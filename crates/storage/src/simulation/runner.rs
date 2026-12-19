@@ -62,6 +62,8 @@ impl Simulation {
         super::doublewrite::sweep_repair()?;
         check_outcome_retries()?;
         check_savepoint_ownership()?;
+        check_shared_leaf_undo()?;
+        check_retired_split_pages()?;
         super::pager::check()?;
         super::restart::sweep_unpublished_wal()?;
         super::restart::sweep_retained_structure()?;
@@ -193,23 +195,37 @@ impl Simulation {
     }
 
     fn execute_command(&mut self, client: usize, command: Command, trace: &Trace) -> RunResult<()> {
+        // Simulate strict key ownership without a relational dependency.
+        // Skip a contended operation instead of blocking the event loop.
+        // Reservations survive savepoint undo, but clients may now interleave
+        // on the same leaves through splits, aborts and power losses.
+        if let Command::Get { tree, key }
+        | Command::Set { tree, key, .. }
+        | Command::Delete { tree, key } = command
+        {
+            let conflict = self.clients.iter().enumerate().any(|(i, other)| {
+                i != client
+                    && other
+                        .transaction
+                        .as_ref()
+                        .is_some_and(|tx| tx.reserved.contains(&(tree, key)))
+            });
+            let tx = transaction(&mut self.clients[client])?;
+            if conflict {
+                trace.note(format_args!("client {client} skipped busy key {tree}:{key}"));
+                tx.remaining -= 1;
+                return Ok(());
+            }
+            tx.reserved.insert((tree, key));
+        }
         match command {
             Command::Begin { trees, remaining, read_heavy } => {
-                if self
-                    .clients
-                    .iter()
-                    .filter_map(|client| client.transaction.as_ref())
-                    .any(|tx| trees.iter().any(|tree| tx.uses(*tree)))
-                {
-                    trace.note(format_args!("client {client} waiting for a tree"));
-                    self.clients[client].ready += 30;
-                    return Ok(());
-                }
                 let physical = self.engine()?.begin()?;
                 self.clients[client].transaction = Some(Transaction {
                     physical,
                     trees,
                     writes: Changes::new(),
+                    reserved: Default::default(),
                     savepoint: None,
                     remaining,
                     read_heavy,
@@ -479,6 +495,77 @@ fn check_outcome_retries() -> RunResult<()> {
             return Err(RunError::Mismatch(
                 "outcome retry appended or finalized incorrectly".into(),
             ));
+        }
+    }
+    Ok(())
+}
+
+// Seed 42, event 32183: a late outcome re-published a reservation that
+// another transaction's retained merge had already freed. Exercise both
+// publication paths, including replay from a pre-split bitmap.
+fn check_retired_split_pages() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let storage = open(&fs, OpenMode::CreateNew)?;
+    let root = storage.write(crate::Transaction::create_tree)?;
+    for key in 0..32u8 {
+        let mut splitter = storage.begin()?;
+        splitter.insert(root, &[key], &[key; 480])?;
+        if storage.simulation_allocated_pages()?.len() == 1 {
+            splitter.commit()?;
+            continue;
+        }
+        storage.write(|other| {
+            for previous in 0..key {
+                other.delete(root, &[previous])?;
+            }
+            Ok(())
+        })?;
+        if storage.simulation_allocated_pages()?.len() != 1 {
+            return Err(RunError::Mismatch("expected split pages to be retired".into()));
+        }
+        splitter.commit()?;
+        super::topology::verify(&storage, &[root])?;
+        let reopened = open(&fs.restart(true), OpenMode::Existing)?;
+        super::topology::verify(&reopened, &[root])?;
+        return Ok(());
+    }
+    Err(RunError::Mismatch("expected leaf to split".into()))
+}
+
+// Both clients start on one leaf. The winner forces splits while the
+// loser owns an overflow edit; neither savepoint nor abort may erase it.
+fn check_shared_leaf_undo() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let storage = open(&fs, OpenMode::CreateNew)?;
+    // Begin before the creator commits: the new root still survives this
+    // older transaction's rollback and requires logical, not physical, undo.
+    let mut loser = storage.begin()?;
+    let root = storage.write(|tx| {
+        let root = tx.create_tree()?;
+        tx.insert(root, &[0], b"initial")?;
+        Ok(root)
+    })?;
+    loser.update(root, &[0], &[3; 6000])?;
+    let mark = loser.savepoint()?;
+    loser.delete(root, &[0])?;
+    storage.write(|winner| {
+        for k in 1..=100u8 {
+            winner.insert(root, &[k], &[k; 200])?;
+        }
+        Ok(())
+    })?;
+    loser.rollback_to(&mark)?;
+    if storage.tree(root)?.get(&[0])?.is_none_or(|r| r.value() != [3; 6000]) {
+        return Err(RunError::Mismatch("lost overflow value during savepoint undo".into()));
+    }
+    loser.rollback()?;
+    let tree = storage.tree(root)?;
+    if tree.get(&[0])?.is_none_or(|r| r.value() != b"initial") {
+        return Err(RunError::Mismatch("lost original value during abort".into()));
+    }
+    for k in 1..=100u8 {
+        if tree.get(&[k])?.is_none_or(|r| r.value() != [k; 200]) {
+            return Err(RunError::Mismatch("rollback erased another transaction's row".into()));
         }
     }
     Ok(())

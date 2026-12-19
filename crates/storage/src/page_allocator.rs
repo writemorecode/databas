@@ -32,6 +32,21 @@ impl Allocation {
         self == Self::Reserved
     }
 
+    /// PageInit publishes its reservation immediately. A compensation that
+    /// restores a reservation only cancels our pending free. Never publish
+    /// Reserved again at outcome: a later structural action in another
+    /// transaction can already have removed and freed this page.
+    pub fn defer_free(self, pending: &mut BTreeSet<PageId>, page: PageId) {
+        match self {
+            Self::Free => {
+                pending.insert(page);
+            }
+            Self::Reserved => {
+                pending.remove(&page);
+            }
+        }
+    }
+
     pub fn inverse(self) -> Self {
         Self::from_allocated(!self.is_reserved())
     }

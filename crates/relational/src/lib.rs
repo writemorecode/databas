@@ -35,6 +35,7 @@ mod index_range;
 mod keys;
 mod lock_manager;
 mod records;
+mod row_ids;
 mod schema;
 mod statement;
 mod timestamp;
@@ -53,7 +54,7 @@ pub use error::{
     InvalidArgumentError, LimitExceededError, RelationalError, RelationalResult,
 };
 pub use index_range::{IndexTupleRange, IndexValueBound, IndexValueRange};
-pub use lock_manager::{LockError, LockMode, TableId, TableLockStats};
+pub use lock_manager::{LockError, LockKind, LockMode, TableId, TableLockStats};
 pub use schema::{
     ColumnSchema, DataType, IndexColumnSchema, IndexSchema, TableSchema, TupleSchema,
 };

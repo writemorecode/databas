@@ -10,7 +10,7 @@ mod undo;
 
 pub use undo::{rollback_to_savepoint, rollback_transaction, undo_restart_losers};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{InternalError, InvariantViolation, StorageError, StorageResult};
 use crate::log_manager::{
@@ -86,7 +86,7 @@ pub enum Outcome {
 
 pub struct CompletedTransaction {
     pub(crate) lsn: Lsn,
-    pub(crate) allocation_states: BTreeMap<PageId, Allocation>,
+    pub(crate) pending_frees: BTreeSet<PageId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,21 +109,20 @@ struct ActiveTransaction {
     begin_lsn: Lsn,
     head: Lsn,
     undo: Vec<UndoEntry>,
-    // The final state to publish at Commit or Rollback. The physical bitmap
-    // keeps all reservations until the outcome is durable.
-    allocation_states: BTreeMap<PageId, Allocation>,
+    // Only frees wait for a durable outcome, not reservations.
+    pending_frees: BTreeSet<PageId>,
     poisoned: bool,
     progress: UndoProgress,
     open_action: Option<ActionBoundary>,
 }
 
 impl ActiveTransaction {
-    fn new(begin_lsn: Lsn, allocation_states: BTreeMap<PageId, Allocation>) -> Self {
+    fn new(begin_lsn: Lsn, pending_frees: BTreeSet<PageId>) -> Self {
         Self {
             begin_lsn,
             head: begin_lsn,
             undo: Vec::new(),
-            allocation_states,
+            pending_frees,
             poisoned: false,
             progress: UndoProgress::Idle,
             open_action: None,
@@ -160,7 +159,7 @@ impl TransactionManager {
         txn_id: TxnId,
         begin_lsn: Lsn,
         head: Lsn,
-        pending: BTreeMap<PageId, Allocation>,
+        pending: BTreeSet<PageId>,
         chain: Vec<(&RecoveryLogRecord, Lsn)>,
     ) {
         let mut active = ActiveTransaction::new(begin_lsn, pending);
@@ -229,14 +228,12 @@ impl TransactionManager {
             .ok_or_else(|| invariant(InvariantViolation::TransactionIdExhausted))?;
         let begin_lsn = log.append_record(txn_id, ZERO_LSN, &Kind::Begin)?;
         self.max_txn_id = txn_id;
-        self.transactions.insert(txn_id, ActiveTransaction::new(begin_lsn, BTreeMap::new()));
+        self.transactions.insert(txn_id, ActiveTransaction::new(begin_lsn, BTreeSet::new()));
         Ok(txn_id)
     }
 
     pub(crate) fn page_pending_dealloc(&self, page_id: PageId) -> bool {
-        self.transactions
-            .values()
-            .any(|active| active.allocation_states.get(&page_id) == Some(&Allocation::Free))
+        self.transactions.values().any(|active| active.pending_frees.contains(&page_id))
     }
 
     pub(crate) fn record_page_init(
@@ -282,7 +279,7 @@ impl TransactionManager {
             prev_lsn,
             kind: UndoKind::Allocation { page_id, state },
         });
-        active.allocation_states.insert(page_id, state);
+        state.defer_free(&mut active.pending_frees, page_id);
         Ok(lsn)
     }
 
@@ -432,7 +429,12 @@ impl TransactionManager {
         txn_id: TxnId,
         incarnation: Lsn,
     ) -> StorageResult<bool> {
-        Ok(incarnation < self.transaction(txn_id)?.begin_lsn)
+        let active = self.transaction(txn_id)?;
+        // A caller can start a physical transaction before a different
+        // transaction creates and commits this tree. Only our own root's
+        // PageInit is on our undo stack; a later LSN alone is insufficient.
+        Ok(incarnation < active.begin_lsn
+            || active.undo.binary_search_by_key(&incarnation, |entry| entry.lsn).is_err())
     }
 
     pub(crate) fn begin_action(&mut self, txn_id: TxnId) -> StorageResult<ActionBoundary> {
@@ -551,7 +553,7 @@ impl TransactionManager {
                         undo_next_lsn: next,
                     },
                 )?;
-                active.allocation_states.insert(page_id, state);
+                state.defer_free(&mut active.pending_frees, page_id);
                 active.undo.pop();
                 Ok(UndoStep::Allocation)
             }
@@ -655,7 +657,7 @@ impl TransactionManager {
         log.flush_through(lsn)?;
         let active = self.transactions.remove(&txn_id).ok_or_else(no_active_transaction)?;
         self.unflushed_outcome = None;
-        Ok(CompletedTransaction { lsn, allocation_states: active.allocation_states })
+        Ok(CompletedTransaction { lsn, pending_frees: active.pending_frees })
     }
 
     fn active_mut(&mut self, txn_id: TxnId) -> StorageResult<&mut ActiveTransaction> {

@@ -1,6 +1,7 @@
 use std::{num::NonZeroU64, ops::Bound};
 
-use crate::TreeId;
+use crate::{TreeId, engine::shared::TreeLatch};
+use std::sync::Arc;
 
 use super::{PageCache, Record, StorageResult, TreeReader, root::read_page_kind, search::Position};
 
@@ -29,22 +30,26 @@ impl KeyBounds {
 pub struct Tree<'scope> {
     cache: &'scope PageCache,
     cursor: TreeReader,
+    latch: Arc<TreeLatch>,
     incarnation: NonZeroU64,
 }
 
 impl<'scope> Tree<'scope> {
     pub(crate) fn open(cache: &'scope PageCache, root: TreeId) -> StorageResult<Self> {
         let root = root.into();
+        let latch = cache.shared().tree_latch(root)?;
         let cursor = TreeReader::new(cache.clone(), root)?;
+        let _read = latch.read()?;
         let pin = cache.fetch_page(root)?;
         let page = pin.read()?;
         read_page_kind(page.page(), root)?;
         let incarnation =
             crate::page_recovery::PageRecovery::read(page.page()).live_incarnation(root)?;
-        Ok(Self { cache, cursor, incarnation })
+        Ok(Self { cache, cursor, incarnation, latch: Arc::clone(&latch) })
     }
 
     pub fn get(&self, key: &[u8]) -> StorageResult<Option<Record>> {
+        let _read = self.latch.read()?;
         self.cursor.get(key, Some(self.incarnation.get()))
     }
 
@@ -73,6 +78,7 @@ pub struct Scan<'scope> {
 
 impl Scan<'_> {
     pub fn next_record(&mut self) -> StorageResult<Option<Record>> {
+        let _read = self.tree.latch.read()?;
         let epoch = self.tree.epoch();
         let cursor = &self.tree.cursor;
         let position = match &self.state {

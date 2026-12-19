@@ -71,25 +71,25 @@ impl Transaction {
     /// The caller holds exclusive logical access and removes external root
     /// references in this transaction.
     pub fn destroy_tree(&self, root: TreeId) -> StorageResult<()> {
-        self.mutate(|| destroy_tree(&self.storage.page_cache, self.id, root.into()))
+        self.edit(root, || destroy_tree(&self.storage.page_cache, self.id, root.into()))
     }
 
     pub fn insert(&self, root: TreeId, key: &[u8], value: &[u8]) -> StorageResult<()> {
-        self.mutate(|| {
+        self.edit(root, || {
             TreeWriter::new(self.storage.page_cache.clone(), root.into(), self.id)?
                 .insert(key, value)
         })
     }
 
     pub fn update(&self, root: TreeId, key: &[u8], value: &[u8]) -> StorageResult<()> {
-        self.mutate(|| {
+        self.edit(root, || {
             TreeWriter::new(self.storage.page_cache.clone(), root.into(), self.id)?
                 .update(key, value)
         })
     }
 
     pub fn delete(&self, root: TreeId, key: &[u8]) -> StorageResult<()> {
-        self.mutate(|| {
+        self.edit(root, || {
             TreeWriter::new(self.storage.page_cache.clone(), root.into(), self.id)?.delete(key)
         })
     }
@@ -149,6 +149,17 @@ impl Transaction {
 
     fn journal(&self) -> StorageResult<std::sync::MutexGuard<'_, Journal>> {
         self.storage.page_cache.shared().journal()
+    }
+
+    fn edit(&self, root: TreeId, work: impl FnOnce() -> StorageResult<()>) -> StorageResult<()> {
+        let shared = self.storage.page_cache.shared();
+        let latch = shared.tree_latch(root.into())?;
+        let mut guard = latch.write(None)?;
+        let result = self.mutate(work);
+        if result.is_err() && self.status()? == TransactionStatus::RollbackOnly {
+            shared.quarantine(self.id, &latch, &mut guard)?;
+        }
+        result
     }
 
     fn mutate<T>(&self, work: impl FnOnce() -> StorageResult<T>) -> StorageResult<T> {

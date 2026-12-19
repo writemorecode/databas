@@ -159,6 +159,43 @@ fn limited_update_cannot_write_undeclared_columns_or_use_another_mutation() -> R
 }
 
 #[test]
+fn a_rolled_back_child_delete_cannot_hide_a_reference() -> RelationalResult<()> {
+    for key in [ParentKey::Primary, ParentKey::UniqueIndex] {
+        let fixture = Fixture::new()?;
+        let db = &fixture.db;
+        let (parent, child) = create_pair(db, key)?;
+        let parent_write = locks(&parent, LockMode::Exclusive);
+        let child_write = locks(&child, LockMode::Exclusive);
+        db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &row(7, "east")))?;
+        db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "east")))?;
+        let mut writer = db.begin(Mode::Ordinary)?;
+        writer.statement(Mode::Ordinary, &child_write, |s| {
+            let single =
+                s.table_scan(&child, Default::default(), Forward)?.next().transpose()?.unwrap();
+            s.delete_row(&child, &single.locator)
+        })?;
+        std::thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            scope.spawn(move || {
+                let result = db.transact(Mode::Ordinary, &parent_write, |s| {
+                    remove_parent_key(s, &parent, key)
+                });
+                let _ = send.send(result);
+            });
+            let waiting = receive.recv_timeout(Duration::from_millis(60));
+            writer.rollback()?;
+            assert!(matches!(waiting, Err(mpsc::RecvTimeoutError::Timeout)));
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced { .. }))
+            ));
+            Ok::<_, RelationalError>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_direct_child_insert_waits_for_the_parent_transaction_to_commit() -> RelationalResult<()> {
     verify_foreign_key_locks(ParentKey::Primary, true, true)
 }
@@ -237,12 +274,14 @@ fn verify_foreign_key_locks(
                 ready.send(()).unwrap();
                 let request = if parent_writer_first { &child_write } else { &parent_write };
                 tx.statement(Mode::Ordinary, request, |s| {
-                    entered.send(()).unwrap();
-                    if parent_writer_first {
+                    let result = if parent_writer_first {
                         s.insert(&child, &key)
                     } else {
                         remove_parent_key(s, &parent, parent_key)
-                    }
+                    };
+                    // Locks can block inside the mutation rather than at admission.
+                    entered.send(()).unwrap();
+                    result
                 })?;
                 tx.commit()
             };

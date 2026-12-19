@@ -40,30 +40,6 @@ pub fn index_row_key<'a>(table: &TableSchema, entry: &'a Record) -> RelationalRe
     Ok(key)
 }
 
-pub fn allocate_row_id(catalog: Catalog<'_>, table: &TableMeta) -> RelationalResult<[u8; 8]> {
-    let transaction = catalog.transaction()?;
-    let invalid = || {
-        RelationalError::Corruption(CorruptionError {
-            component: CorruptionComponent::TableRecord,
-            page_id: Some(table.root.into()),
-            kind: CorruptionKind::InvalidTableKeyMetadata { table: table.schema.name.clone() },
-        })
-    };
-    let counter = transaction.tree(table.root)?.get(TABLE_METADATA_KEY)?.ok_or_else(invalid)?;
-    let last = u64::from_be_bytes(counter.value().try_into().map_err(|_wrong_length| invalid())?);
-    let next = last
-        .checked_add(1)
-        .ok_or_else(|| {
-            RelationalError::InvalidArgument(InvalidArgumentError::RowIdsExhausted {
-                table: table.schema.name.clone(),
-            })
-        })?
-        .to_be_bytes();
-    drop(counter);
-    transaction.update(table.root, TABLE_METADATA_KEY, &next)?;
-    Ok(next)
-}
-
 pub fn row_bounds(table: &TableSchema, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> KeyBounds {
     let lower = if table.primary_key.is_empty() && matches!(lower, Bound::Unbounded) {
         Bound::Excluded(TABLE_METADATA_KEY.to_vec())
@@ -86,20 +62,14 @@ pub fn change_row(
     indexes: &[IndexMeta],
     key: &[u8],
     change: RowChange<'_>,
+    mut reserve: impl FnMut(&IndexSchema, &[u8]) -> RelationalResult<()>,
 ) -> RelationalResult<()> {
     let transaction = catalog.transaction()?;
     let values = match change {
         RowChange::Insert(values) | RowChange::Update(values) => Some(values),
         RowChange::Delete => None,
     };
-    let updated = match change {
-        RowChange::Insert(values) => {
-            transaction.insert(table.root, key, &encode_row(values)?)?;
-            None
-        }
-        RowChange::Update(values) => Some(encode_row(values)?),
-        RowChange::Delete => None,
-    };
+    let encoded = values.map(encode_row).transpose()?;
     // Use the current stored row, not caller-provided bytes, to remove index
     // entries. This also handles rows changed earlier in this statement.
     let old_keys = if !indexes.is_empty() && !matches!(change, RowChange::Insert(_)) {
@@ -117,6 +87,7 @@ pub fn change_row(
     } else {
         Vec::new()
     };
+    let mut entries = Vec::with_capacity(indexes.len());
     for (ordinal, index) in indexes.iter().enumerate() {
         let old = old_keys.get(ordinal);
         let new = values
@@ -126,6 +97,23 @@ pub fn change_row(
                 })
             })
             .transpose()?;
+        // Catalog order, then byte order within the index. The primary row
+        // is already protected; reserve both sides before changing any tree.
+        if old != new.as_ref() {
+            let mut keys = [old, new.as_ref()];
+            keys.sort_unstable();
+            for entry in keys.into_iter().flatten() {
+                reserve(&index.schema, entry)?;
+            }
+        }
+        entries.push((index, old, new));
+    }
+    if matches!(change, RowChange::Insert(_))
+        && let Some(bytes) = &encoded
+    {
+        transaction.insert(table.root, key, bytes)?;
+    }
+    for (index, old, new) in entries {
         if let Some(old) = old {
             if new.as_ref() == Some(old) {
                 if transaction.tree(index.root)?.get(old)?.is_none() {
@@ -141,7 +129,9 @@ pub fn change_row(
             transaction.insert(index.root, &new, key)?;
         }
     }
-    if let Some(bytes) = updated {
+    if matches!(change, RowChange::Update(_))
+        && let Some(bytes) = encoded
+    {
         transaction.update(table.root, key, &bytes)?;
     } else if matches!(change, RowChange::Delete) {
         transaction.delete(table.root, key)?;
