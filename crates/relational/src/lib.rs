@@ -53,7 +53,7 @@ pub use error::{
     InvalidArgumentError, LimitExceededError, RelationalError, RelationalResult,
 };
 pub use index_range::{IndexTupleRange, IndexValueBound, IndexValueRange};
-pub use lock_manager::{LockError, LockMode, TableId, TableLockStats};
+pub use lock_manager::{LockError, LockKind, LockMode, TableId, TableLockStats};
 pub use schema::{
     ColumnSchema, DataType, IndexColumnSchema, IndexSchema, TableSchema, TupleSchema,
 };
