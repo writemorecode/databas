@@ -28,8 +28,8 @@ impl Plan {
         }
     }
 
-    // Admission sorts and deduplicates these requests (including self-joins).
-    pub fn locks(&self) -> Vec<(TableId, LockMode)> {
+    // Authorization only. Scans lock the actual access paths at execution.
+    pub fn access(&self) -> Vec<(TableId, LockMode)> {
         match self {
             Self::Select(Select { source: Source::From { table, joins, .. }, .. }) => {
                 std::iter::once(table)

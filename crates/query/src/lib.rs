@@ -101,6 +101,6 @@ fn execute_plan(
     if let Some((table, mutation)) = plan.mutation_access() {
         transaction.mutation_statement(table, mutation, |access| Ok(execute::run(plan, access)?))
     } else {
-        transaction.statement(plan.mode(), &plan.locks(), |access| Ok(execute::run(plan, access)?))
+        transaction.statement(plan.mode(), &plan.access(), |access| Ok(execute::run(plan, access)?))
     }
 }

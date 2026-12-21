@@ -77,12 +77,12 @@ fn fk_column_updates_request_both_sides_of_the_relationship() {
     std::thread::scope(|scope| {
         for (hold, update) in [
             (
-                "UPDATE child SET label = 'held' WHERE id == 1;",
                 "UPDATE child SET code = 10 WHERE id == 1;",
+                "UPDATE child SET code = 20 WHERE id == 1;",
             ),
             (
-                "UPDATE parent SET label = 'held' WHERE id == 2;",
                 "UPDATE parent SET code = 21 WHERE id == 2;",
+                "UPDATE parent SET code = 11 WHERE id == 1;",
             ),
         ] {
             let send = send.clone();
@@ -90,9 +90,8 @@ fn fk_column_updates_request_both_sides_of_the_relationship() {
                 let mut session = Session::new(db);
                 let prepared =
                     session.execute_sql("BEGIN;").and_then(|_| session.execute_sql(hold));
-                // Both exclusive target locks must be held before either
-                // transaction requests its related table. No timing assumption
-                // determines which transaction closes the cycle.
+                // Child holds S(10) and needs S(20); parent holds X(20)
+                // and needs X(10). Either victim restores the other's key.
                 ready.wait();
                 let result = prepared
                     .and_then(|_| session.execute_sql(update))

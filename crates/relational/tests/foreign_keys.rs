@@ -237,12 +237,14 @@ fn verify_foreign_key_locks(
                 ready.send(()).unwrap();
                 let request = if parent_writer_first { &child_write } else { &parent_write };
                 tx.statement(Mode::Ordinary, request, |s| {
-                    entered.send(()).unwrap();
-                    if parent_writer_first {
+                    let result = if parent_writer_first {
                         s.insert(&child, &key)
                     } else {
                         remove_parent_key(s, &parent, parent_key)
-                    }
+                    };
+                    // Locks can block inside the mutation rather than at admission.
+                    entered.send(()).unwrap();
+                    result
                 })?;
                 tx.commit()
             };
