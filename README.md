@@ -54,6 +54,22 @@ changes. A savepoint is reusable while its undo prefix survives. If syncing
 an outcome fails after it was appended, retry the same outcome through the
 transaction handle.
 
+### Transaction locking
+
+The relational layer uses pessimistic shared/exclusive locks. Statements
+declare table permissions, then lock the primary or secondary keys and ranges
+they actually access, including misses and empty ranges. A full scan protects
+the entire scanned key space. Secondary lookups also lock the primary row;
+foreign keys synchronize on referenced values. Access paths matter: a filter
+applied after a full scan does not narrow its locks. Direct relational callers
+can use `Statement::lock_table` to reserve a whole primary key space explicitly.
+
+Locks survive statement rollback and are released only after physical commit
+or full rollback. Deadlocks abort the requesting transaction; retry the whole
+transaction. DDL still requires exclusive admission. Locks and tree latches
+are in memory and aren't restored at restart. The TPC-C runner's `--lock-stats`
+reports waits by table, resource kind, mode and upgrade status.
+
 ### Query interface
 
 Use `databas_query::execute(&database, &statement)` for a parsed SQL statement

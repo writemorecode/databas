@@ -74,12 +74,7 @@ impl<'db> Statement<'db> {
         }
     }
 
-    pub(crate) fn lock(
-        &self,
-        space: Space,
-        target: Target,
-        mode: LockMode,
-    ) -> RelationalResult<()> {
+    fn lock(&self, space: Space, target: Target, mode: LockMode) -> RelationalResult<()> {
         if self.ddl {
             return Ok(());
         }
@@ -227,7 +222,7 @@ impl<'db> Statement<'db> {
         }
         self.scan_table(
             table,
-            Some((table_bound(range.lower), table_bound(range.upper))),
+            (!range.is_empty()).then(|| (table_bound(range.lower), table_bound(range.upper))),
             direction,
         )
     }
@@ -291,10 +286,7 @@ impl<'db> Statement<'db> {
     ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
         let mut scan = range
             .map(|(lower, upper)| -> RelationalResult<_> {
-                let target = match (&lower, &upper) {
-                    (Bound::Included(a), Bound::Included(b)) if a == b => Target::Key(a.clone()),
-                    _ => Target::All,
-                };
+                let target = Target::scan(&lower, &upper);
                 self.lock(
                     Space::Primary(table.table.schema.table_id.into()),
                     target,
@@ -361,7 +353,7 @@ impl<'db> Statement<'db> {
         let mut trees = range
             .encode(arity)?
             .map(|(lower, upper)| -> RelationalResult<_> {
-                let mut target = Target::All;
+                let mut target = Target::scan(&lower, &upper);
                 if index.schema.unique
                     && range.equality.len() == arity
                     && !range.equality.contains(&Value::Null)
