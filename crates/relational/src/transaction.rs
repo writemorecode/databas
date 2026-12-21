@@ -18,7 +18,7 @@ enum State {
     Closed,
 }
 
-/// Owns physical transaction state and table locks. Drop attempts rollback;
+/// Owns physical transaction state and logical locks. Drop attempts rollback;
 /// use [`Self::close`] to observe cleanup failures.
 pub struct ActiveTransaction<'db> {
     database: &'db Database,
@@ -49,12 +49,12 @@ impl<'db> ActiveTransaction<'db> {
     /// restoration requires full rollback.
     ///
     /// Declare the tables and modes an ordinary statement will access. Duplicate
-    /// requests use the strongest mode. Foreign keys add shared locks on each
-    /// declared write table's parents and children, without authorizing callers
-    /// to access those tables directly. Locks are acquired in table ID order.
+    /// declarations use the strongest mode. Actual access acquires locks;
+    /// use [`Statement::lock_table`] for explicit whole-table reservation.
+    /// Foreign key checks do not authorize direct access to other tables.
     /// DDL requires the transaction to be alone and grants access to all tables
     /// (system catalogs remain read-only). Its admission failure leaves active
-    /// work intact; table-lock acquisition failure aborts the transaction.
+    /// work intact; lock acquisition failure aborts the transaction.
     /// Locks and the DDL gate are held through commit or full rollback.
     ///
     /// Owned rows may leave the callback, but live scans cannot:
@@ -81,8 +81,7 @@ impl<'db> ActiveTransaction<'db> {
     /// Runs one ordinary statement that may read and perform only the declared
     /// kind of mutation on one table. Limited updates must use
     /// [`Statement::update_row_columns`] with declared, non-primary-key slots.
-    /// Only foreign keys that this mutation can affect add shared locks; those
-    /// locks do not grant the callback direct access to other tables.
+    /// Foreign key synchronization does not grant direct access to other tables.
     /// Atomicity and lock lifetime are the same as in [`Self::statement`].
     pub fn mutation_statement<T, E: From<RelationalError>>(
         &mut self,
@@ -116,7 +115,6 @@ impl<'db> ActiveTransaction<'db> {
         }
         // Registering this transaction excludes concurrent DDL, so the
         // relationships cannot change between discovery and lock admission.
-        let mut requests = access.clone();
         let foreign_keys = if !ddl && access.values().any(|mode| *mode == LockMode::Exclusive) {
             let catalog = Catalog::in_transaction(&self.physical);
             let mut keys = catalog.foreign_keys()?;
@@ -126,37 +124,39 @@ impl<'db> ActiveTransaction<'db> {
                 let schema = catalog.table_by_id(*table)?.schema;
                 slots.retain(|slot| !schema.primary_key.contains(slot));
             }
-            let scope = mutation.as_ref().map(|(_, access)| access);
+            // Inserts and deletes also synchronize membership on the side
+            // that does not require a constraint probe.
             keys.retain(|key| {
-                let (child, parent) = (key.child.into(), key.parent.into());
-                let write_child = access.get(&child) == Some(&LockMode::Exclusive)
-                    && scope.is_none_or(|access| access.checks_child(key));
-                let write_parent = access.get(&parent) == Some(&LockMode::Exclusive)
-                    && scope.is_none_or(|access| access.checks_parent(key));
-                if write_child {
-                    requests.entry(parent).or_insert(LockMode::Shared);
-                }
-                if write_parent {
-                    requests.entry(child).or_insert(LockMode::Shared);
-                }
-                write_child || write_parent
+                [key.child, key.parent]
+                    .into_iter()
+                    .any(|id| access.get(&id.into()) == Some(&LockMode::Exclusive))
             });
             keys
         } else {
             Vec::new()
         };
-        for (table, mode) in requests {
-            if let Err(error) = self.database.locks.acquire(self.physical.id(), table, mode) {
-                self.rollback()?;
-                return Err(RelationalError::from(error).into());
-            }
-        }
         let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
-        let result = {
+        let (result, lock_failure) = {
             let mutation = mutation.map(|(_, access)| access);
-            let mut statement = Statement::new(&self.physical, ddl, access, mutation, foreign_keys);
-            catch_unwind(AssertUnwindSafe(|| work(&mut statement)))
+            let mut statement = Statement::new(
+                &self.physical,
+                &self.database.locks,
+                ddl,
+                access,
+                mutation,
+                foreign_keys,
+            );
+            let result = catch_unwind(AssertUnwindSafe(|| work(&mut statement)));
+            (result, statement.lock_failure.into_inner())
         };
+        if let Some(error) = lock_failure {
+            let rollback = self.rollback();
+            if let Err(panic) = result {
+                resume_unwind(panic);
+            }
+            rollback?;
+            return Err(RelationalError::from(error).into());
+        }
         match result {
             Ok(Ok(output))
                 if self.physical.status().map_err(RelationalError::from)?

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use crate::catalog::{Catalog, ForeignKey, IndexMeta, TableMeta, is_system_table};
 use crate::cursor::{encode_table_key, storage_direction};
 use crate::keys::{KeyRange, declared_key, is_row_key};
+use crate::lock_manager::{LockManager, Space, Target};
 use crate::records::{
     RowChange, allocate_row_id, backfill, change_row, decode_record, index_row_key, invalid_record,
     prepare_row, row_bounds,
@@ -42,6 +43,8 @@ struct ResolvedTable {
 /// against the current catalog before their storage trees are used.
 pub struct Statement<'db> {
     catalog: Catalog<'db>,
+    locks: &'db LockManager,
+    pub(crate) lock_failure: OnceCell<LockError>,
     ddl: bool,
     access: BTreeMap<TableId, LockMode>,
     mutation: Option<MutationAccess>,
@@ -52,6 +55,7 @@ pub struct Statement<'db> {
 impl<'db> Statement<'db> {
     pub(crate) fn new(
         transaction: &'db Transaction,
+        locks: &'db LockManager,
         ddl: bool,
         access: BTreeMap<TableId, LockMode>,
         mutation: Option<MutationAccess>,
@@ -59,12 +63,46 @@ impl<'db> Statement<'db> {
     ) -> Self {
         Self {
             catalog: Catalog::in_transaction(transaction),
+            locks,
+            lock_failure: OnceCell::new(),
             ddl,
             access,
             mutation,
             foreign_keys: if ddl { OnceCell::new() } else { OnceCell::from(foreign_keys) },
             tables: RefCell::default(),
         }
+    }
+
+    pub(crate) fn lock(
+        &self,
+        space: Space,
+        target: Target,
+        mode: LockMode,
+    ) -> RelationalResult<()> {
+        if self.ddl {
+            return Ok(());
+        }
+        if let Some(error) = self.lock_failure.get() {
+            return Err(error.clone().into());
+        }
+        let id = self.catalog.transaction()?.id();
+        self.locks.request(id, space, target, mode).map_err(|error| {
+            // The callback can catch errors or convert them to an opaque type.
+            // Never let a deadlock victim proceed or commit earlier statements.
+            self.lock_failure.get_or_init(|| error.clone());
+            error.into()
+        })
+    }
+
+    /// Explicitly reserve the entire primary key space in the declared mode.
+    /// A declaration alone only authorizes access; it does not reserve rows.
+    pub fn lock_table(&self, table: TableId) -> RelationalResult<()> {
+        let mode = self
+            .access
+            .get(&table)
+            .copied()
+            .ok_or(LockError::AccessNotDeclared { table_id: table, requested: LockMode::Shared })?;
+        self.lock(Space::Primary(table), Target::All, mode)
     }
 
     /// Looks up a table in the statement's catalog, including its own DDL.
@@ -218,7 +256,30 @@ impl<'db> Statement<'db> {
                 },
             ));
         }
-        self.scan_table(table, range.encode(arity)?, direction)
+        let mut bounds = range.encode(arity)?;
+        // Unlike non-unique secondary entries, a complete primary key has
+        // no locator suffix. Use the same point identity as the writer.
+        if arity != 0
+            && range.equality.len() == arity
+            && let Some((Bound::Included(lower), upper)) = &mut bounds
+        {
+            *upper = Bound::Included(lower.clone());
+        }
+        self.scan_table(table, bounds, direction)
+    }
+
+    fn scan_mode(&self) -> LockMode {
+        // The executor materializes mutation inputs before evaluating SET.
+        // Reserve them for writing before returning even the first value.
+        if self.mutation.is_some() { LockMode::Exclusive } else { LockMode::Shared }
+    }
+
+    fn write_key(&self, table: &TableSchema, key: &[u8]) -> RelationalResult<()> {
+        self.lock(
+            Space::Primary(table.table_id.into()),
+            Target::Key(key.to_vec()),
+            LockMode::Exclusive,
+        )
     }
 
     fn scan_table<'stmt>(
@@ -229,6 +290,15 @@ impl<'db> Statement<'db> {
     ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
         let mut scan = range
             .map(|(lower, upper)| -> RelationalResult<_> {
+                let target = match (&lower, &upper) {
+                    (Bound::Included(a), Bound::Included(b)) if a == b => Target::Key(a.clone()),
+                    _ => Target::All,
+                };
+                self.lock(
+                    Space::Primary(table.table.schema.table_id.into()),
+                    target,
+                    self.scan_mode(),
+                )?;
                 let bounds = row_bounds(&table.table.schema, lower, upper);
                 Ok(self
                     .catalog
@@ -290,6 +360,19 @@ impl<'db> Statement<'db> {
         let mut trees = range
             .encode(arity)?
             .map(|(lower, upper)| -> RelationalResult<_> {
+                let mut target = Target::All;
+                if index.schema.unique
+                    && range.equality.len() == arity
+                    && !range.equality.contains(&Value::Null)
+                    && let Bound::Included(key) = &lower
+                {
+                    target = Target::Key(key.clone());
+                }
+                self.lock(
+                    Space::Index(index.schema.table_id.into(), index.schema.index_id),
+                    target,
+                    self.scan_mode(),
+                )?;
                 let scan = self
                     .catalog
                     .read_tree(index.root)?
@@ -301,6 +384,13 @@ impl<'db> Statement<'db> {
             let Some((scan, tree)) = &mut trees else { return Ok(None) };
             let Some(entry) = scan.next_record()? else { return Ok(None) };
             let key = index_row_key(&table.table.schema, &entry)?;
+            // Membership is stable under the index lock, but non-indexed
+            // columns can change. Fetch the row only after acquiring its lock.
+            self.lock(
+                Space::Primary(table.table.schema.table_id.into()),
+                Target::Key(key.to_vec()),
+                self.scan_mode(),
+            )?;
             let record = tree.get(key)?.ok_or_else(|| {
                 invalid_record(&table.table.schema, key, "index entry references missing table row")
             })?;
@@ -315,6 +405,7 @@ impl<'db> Statement<'db> {
         let schema = &table.table.schema;
         let values = prepare_row(schema, values)?;
         let key = if schema.primary_key.is_empty() {
+            self.lock(Space::Primary(schema.table_id.into()), Target::All, LockMode::Exclusive)?;
             allocate_row_id(self.catalog, &table.table)?.to_vec()
         } else {
             declared_key(schema, &values)?
@@ -367,6 +458,7 @@ impl<'db> Statement<'db> {
         })?;
         let schema = &table.table.schema;
         let key = locator_key(schema, locator)?;
+        self.write_key(schema, key)?;
         let mut row = self.read_row(&table, key)?;
         for (slot, value) in assignments {
             let target = row.values.get_mut(*slot).ok_or_else(|| write_not_declared(schema))?;
@@ -391,6 +483,7 @@ impl<'db> Statement<'db> {
         values: &[Value],
     ) -> RelationalResult<()> {
         let schema = &table.table.schema;
+        self.write_key(schema, key)?;
         let values = prepare_row(schema, values)?;
         if !schema.primary_key.is_empty() && declared_key(schema, &values)? != key {
             let slot = if let [slot] = schema.primary_key.as_slice() {
@@ -426,8 +519,15 @@ impl<'db> Statement<'db> {
         key: &[u8],
         change: RowChange<'_>,
     ) -> RelationalResult<()> {
+        self.write_key(&table.table.schema, key)?;
         self.check_foreign_keys(table, key, change)?;
-        change_row(self.catalog, &table.table, self.indexes(table)?, key, change)
+        change_row(self.catalog, &table.table, self.indexes(table)?, key, change, |index, entry| {
+            self.lock(
+                Space::Index(index.table_id.into(), index.index_id),
+                Target::Key(entry.to_vec()),
+                LockMode::Exclusive,
+            )
+        })
     }
 
     fn require_ddl(&mut self) -> RelationalResult<()> {
