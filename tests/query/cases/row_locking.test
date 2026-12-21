@@ -1,0 +1,321 @@
+case disjoint_writers_share_a_leaf_and_secondary_value
+sql a
+  CREATE TABLE t (tenant INT, id INT, n INT, PRIMARY KEY (tenant, id));
+  CREATE INDEX by_n ON t (n);
+  INSERT INTO t (tenant, id, n) VALUES (1, 1, 10), (1, 2, 10);
+  BEGIN;
+  UPDATE t SET n = 20 WHERE tenant = 1 AND id = 1;
+expect affected 1
+
+sql b
+  BEGIN;
+  UPDATE t SET n = 20 WHERE tenant = 1 AND id = 2;
+expect affected 1
+
+# A scan must not see either tentative update.
+sql reader
+  SELECT id FROM t WHERE n = 20 ORDER BY id;
+wait
+
+sql b
+  COMMIT;
+expect command
+
+sql a
+  ROLLBACK;
+expect command
+
+resume reader
+expect rows
+  ["id"]
+  [2]
+
+sql
+  SELECT id, n FROM t ORDER BY id;
+expect rows
+  ["id", "n"]
+  [1, 10]
+  [2, 20]
+
+case queued_writer_precedes_later_reader_but_not_neighbor
+sql
+  CREATE TABLE t (id INT PRIMARY KEY, n INT);
+  INSERT INTO t (id, n) VALUES (1, 10), (2, 20);
+  BEGIN;
+  SELECT n FROM t WHERE id = 1;
+expect rows
+  ["n"]
+  [10]
+
+sql writer
+  BEGIN;
+  UPDATE t SET n = n + 1 WHERE id = 1;
+wait
+
+# Compatible with the holder, but not the earlier waiter.
+sql reader
+  SELECT n FROM t WHERE id = 1;
+wait
+
+sql neighbor
+  DELETE FROM t WHERE id = 2;
+expect affected 1
+
+sql
+  COMMIT;
+expect command
+
+resume writer
+expect affected 1
+
+sql writer
+  COMMIT;
+expect command
+
+resume reader
+expect rows
+  ["n"]
+  [11]
+
+case missing_point_and_empty_reverse_range_prevent_phantoms
+sql
+  CREATE TABLE t (id INT PRIMARY KEY);
+  BEGIN;
+  SELECT id FROM t WHERE id = 1;
+expect rows
+  ["id"]
+
+sql
+  SELECT id FROM t WHERE id > 3 AND id <= 6 ORDER BY id DESC;
+expect rows
+  ["id"]
+
+sql point
+  INSERT INTO t (id) VALUES (1);
+wait
+
+sql inside
+  INSERT INTO t (id) VALUES (5);
+wait
+
+sql upper
+  INSERT INTO t (id) VALUES (6);
+wait
+
+sql outside
+  INSERT INTO t (id) VALUES (2), (3), (7);
+expect affected 3
+
+sql
+  COMMIT;
+expect command
+
+resume point
+expect affected 1
+resume inside
+expect affected 1
+resume upper
+expect affected 1
+
+case secondary_gap_blocks_moves_into_range
+sql
+  CREATE TABLE t (id INT PRIMARY KEY, n INT);
+  CREATE INDEX by_n ON t (n);
+  INSERT INTO t (id, n) VALUES (1, 1), (2, 2);
+  BEGIN;
+  SELECT id FROM t WHERE n >= 10 AND n < 20 ORDER BY n;
+expect rows
+  ["id"]
+
+sql mover
+  UPDATE t SET n = 10 WHERE id = 1;
+wait
+
+sql other
+  UPDATE t SET n = 20 WHERE id = 2;
+expect affected 1
+
+sql
+  ROLLBACK;
+expect command
+
+resume mover
+expect affected 1
+
+sql
+  SELECT id FROM t WHERE n >= 10 AND n < 20 ORDER BY n;
+expect rows
+  ["id"]
+  [1]
+
+case unique_reservation_rechecks_after_rollback_and_commit
+sql
+  CREATE TABLE t (id INT PRIMARY KEY, n INT);
+  CREATE UNIQUE INDEX by_n ON t (n);
+  BEGIN;
+  INSERT INTO t (id, n) VALUES (1, 7);
+expect affected 1
+
+sql second
+  BEGIN;
+  INSERT INTO t (id, n) VALUES (2, 7);
+wait
+
+sql other
+  INSERT INTO t (id, n) VALUES (3, 8);
+expect affected 1
+
+sql
+  ROLLBACK;
+expect command
+
+resume second
+expect affected 1
+
+sql third
+  INSERT INTO t (id, n) VALUES (4, 7);
+wait
+
+sql second
+  COMMIT;
+expect command
+
+resume third
+expect execution error
+  storage error: constraint violation: duplicate key
+
+sql
+  SELECT id FROM t ORDER BY id;
+expect rows
+  ["id"]
+  [2]
+  [3]
+
+case rolled_back_child_delete_preserves_unique_parent_reference
+sql
+  CREATE TABLE parent (id INT PRIMARY KEY, code INT);
+  CREATE UNIQUE INDEX by_code ON parent (code);
+  CREATE TABLE child (id INT PRIMARY KEY, code INT, FOREIGN KEY (code) REFERENCES parent (code));
+  INSERT INTO parent (id, code) VALUES (1, 10), (2, 20);
+  INSERT INTO child (id, code) VALUES (1, 10);
+  BEGIN;
+  DELETE FROM child WHERE id = 1;
+expect affected 1
+
+sql remover
+  DELETE FROM parent WHERE id = 1;
+wait
+
+sql other
+  UPDATE parent SET code = 22 WHERE id = 2;
+expect affected 1
+
+sql
+  ROLLBACK;
+expect command
+
+resume remover
+expect execution error
+  storage error: constraint violation: foreign key on child still references parent
+
+case deadlock_victim_loses_prior_writes_and_session_can_restart
+sql a
+  CREATE TABLE t (id INT PRIMARY KEY, n INT);
+  INSERT INTO t (id, n) VALUES (1, 0), (2, 0);
+  BEGIN;
+  UPDATE t SET n = 1 WHERE id = 1;
+expect affected 1
+
+sql b
+  BEGIN;
+  UPDATE t SET n = 2 WHERE id = 2;
+expect affected 1
+
+sql a
+  UPDATE t SET n = n + 10 WHERE id = 2;
+wait
+
+sql b
+  UPDATE t SET n = 2 WHERE id = 1;
+expect transaction error
+  deadlock detected
+
+resume a
+expect affected 1
+
+sql a
+  COMMIT;
+expect command
+
+sql b
+  BEGIN;
+  SELECT id, n FROM t ORDER BY id;
+expect rows
+  ["id", "n"]
+  [1, 1]
+  [2, 10]
+
+case hidden_row_ids_survive_neighbor_abort
+sql a
+  CREATE TABLE t (n INT);
+  BEGIN;
+  INSERT INTO t (n) VALUES (10), (11);
+expect affected 2
+
+sql b
+  BEGIN;
+  INSERT INTO t (n) VALUES (20);
+expect affected 1
+
+sql a
+  ROLLBACK;
+expect command
+
+sql b
+  COMMIT;
+expect command
+
+sql
+  INSERT INTO t (n) VALUES (30), (31);
+  SELECT n FROM t ORDER BY n;
+expect rows
+  ["n"]
+  [20]
+  [30]
+  [31]
+
+case overlapping_range_waiter_participates_in_deadlock
+sql a
+  CREATE TABLE t (id INT PRIMARY KEY);
+  INSERT INTO t (id) VALUES (4), (6), (7);
+  BEGIN;
+  SELECT id FROM t WHERE id >= 2 AND id < 5;
+expect rows
+  ["id"]
+  [4]
+
+sql b
+  DELETE FROM t WHERE id >= 4 AND id < 7;
+wait
+
+# The queued range excludes 7. Only its FIFO edge, not any holder,
+# conflicts with the read of 6 and closes the cycle.
+sql c
+  SELECT id FROM t WHERE id = 7;
+expect rows
+  ["id"]
+  [7]
+
+sql a
+  SELECT id FROM t WHERE id = 6;
+expect transaction error
+  deadlock detected
+
+resume b
+expect affected 2
+
+sql
+  SELECT id FROM t ORDER BY id;
+expect rows
+  ["id"]
+  [7]

@@ -278,6 +278,16 @@ The `stop` directive stops new lock requests for the case. A SQL block can
 end with `save NAME` to hold its successful output for a later `check NAME`
 followed by an `expect` block.
 
+For concurrent transactions, end a SQL block with `wait` instead of `expect`.
+The runner starts the block on a worker and continues only after that worker
+queues for a logical lock. Finishing without blocking fails the case. Other
+sessions can now execute SQL, for example to commit the holder. Use
+`resume SESSION` followed by an expectation to collect the result before
+reusing that session (`main` for unnamed SQL). The worker continues as soon
+as its lock is granted, not when `resume` is reached. Timeouts guard against
+hangs; elapsed time never proves blocking. See
+[`row_locking.test`](tests/query/cases/row_locking.test) for examples.
+
 To bind typed SQL parameters, put `params` after the indented `sql` or
 `sql SESSION` block and before `expect` or `save`. Indent each supplied value
 by two spaces on its own line, in parameter position order. Values are passed
