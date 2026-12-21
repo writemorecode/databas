@@ -200,8 +200,8 @@ pub fn print_lock_stats(db: &Database, stats: &[TableLockStats]) -> Result<()> {
             LockMode::Exclusive => "Exclusive",
         };
         println!(
-            "{name:12} {:12?} {requested:10} {:8} {:10} {:14.3} {:12.3} {:10}",
-            row.resource,
+            "{name:12} {:12} {requested:10} {:8} {:10} {:14.3} {:12.3} {:10}",
+            format!("{:?}", row.resource),
             if row.upgrade { "upgrade" } else { "fresh" },
             row.waits,
             row.total_wait.as_secs_f64() * 1000.0,

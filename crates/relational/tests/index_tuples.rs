@@ -12,6 +12,48 @@ use databas_relational::{
 mod support;
 use support::{Fixture, column, locks, text};
 
+// cargo test --release -p databas-relational benchmark_index_range_probes -- --ignored --nocapture
+#[test]
+#[ignore = "release benchmark: distinct non-unique index probes"]
+fn benchmark_index_range_probes() -> RelationalResult<()> {
+    let fixture = Fixture::new()?;
+    let db = &fixture.db;
+    let (table, index) = db.transact(Mode::Ddl, &[], |s| {
+        let table = s.create_table(
+            "items",
+            TupleSchema {
+                columns: vec![
+                    column("id", DataType::Integer, false, true),
+                    column("revision", DataType::Integer, false, false),
+                ],
+            },
+        )?;
+        let index = s.create_index("revisions", "items", &["revision"])?;
+        Ok::<_, RelationalError>((table, index))
+    })?;
+    for count in [8_000, 16_000, 32_000] {
+        let start = std::time::Instant::now();
+        db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
+            for i in 0..count {
+                // Leave gaps so coalescing cannot hide a linear lookup.
+                let range = IndexTupleRange {
+                    equality: vec![Value::Integer(i * 2)],
+                    next: Default::default(),
+                };
+                assert!(
+                    s.index_tuple_scan(&table, &index, &range, Forward)?
+                        .next()
+                        .transpose()?
+                        .is_none()
+                );
+            }
+            Ok::<_, RelationalError>(())
+        })?;
+        eprintln!("{count} probes: {:?}", start.elapsed());
+    }
+    Ok(())
+}
+
 #[test]
 fn tuple_intervals_include_duplicate_extremes_but_not_adjacent_components() -> RelationalResult<()>
 {

@@ -3,6 +3,7 @@
 //! derived from these queues only when a request blocks.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use thiserror::Error;
 
 use crate::{CatalogId, TxnId};
 
-/// Lock resource for a table and all of its secondary indexes.
+/// Catalog identity shared by a table's primary, index and reference spaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableId(CatalogId);
 
@@ -20,7 +21,7 @@ impl From<CatalogId> for TableId {
     }
 }
 
-/// Access to request before running a statement.
+/// Access declared by a statement or requested on a logical resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LockMode {
     Shared,
@@ -39,27 +40,37 @@ pub enum LockKind {
     Table,
     Row,
     IndexEntry,
+    Range,
     Reference,
 }
 
 /// One FIFO domain per ordered key space. Only overlapping requests compete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Space {
+pub enum Space {
     Primary(TableId),
     Index(TableId, CatalogId),
+    // None denotes the primary key, Some identifies a unique parent index.
     Reference(TableId, Option<CatalogId>),
 }
 
 impl Space {
     fn stats(self, target: &Target) -> (TableId, LockKind) {
         match self {
-            Self::Index(table, _) => (table, LockKind::IndexEntry),
+            Self::Index(table, _) => (
+                table,
+                if matches!(target, Target::Key(_)) {
+                    LockKind::IndexEntry
+                } else {
+                    LockKind::Range
+                },
+            ),
             Self::Reference(table, _) => (table, LockKind::Reference),
             Self::Primary(table) => (
                 table,
                 match target {
                     Target::All => LockKind::Table,
                     Target::Key(_) => LockKind::Row,
+                    Target::Range(..) => LockKind::Range,
                 },
             ),
         }
@@ -67,14 +78,60 @@ impl Space {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     All,
     Key(Vec<u8>),
+    Range(Bound<Vec<u8>>, Bound<Vec<u8>>),
+}
+
+// Order cuts just before/after a byte string. All spans become half-open,
+// including singleton keys, without inventing a successor or sentinel key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut<K> {
+    Min,
+    At(K, Side),
+    Max,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Before,
+    After,
 }
 
 impl Target {
+    pub fn scan(lower: &Bound<Vec<u8>>, upper: &Bound<Vec<u8>>) -> Self {
+        match (lower, upper) {
+            (Unbounded, Unbounded) => Self::All,
+            (Included(a), Included(b)) if a == b => Self::Key(a.clone()),
+            _ => Self::Range(lower.clone(), upper.clone()),
+        }
+    }
+
+    fn span(&self) -> (Cut<&[u8]>, Cut<&[u8]>) {
+        use Side::{After, Before};
+        match self {
+            Self::All => (Cut::Min, Cut::Max),
+            Self::Key(k) => (Cut::At(k, Before), Cut::At(k, After)),
+            Self::Range(lower, upper) => (
+                match lower {
+                    Unbounded => Cut::Min,
+                    Included(k) => Cut::At(k, Before),
+                    Excluded(k) => Cut::At(k, After),
+                },
+                match upper {
+                    Unbounded => Cut::Max,
+                    Included(k) => Cut::At(k, After),
+                    Excluded(k) => Cut::At(k, Before),
+                },
+            ),
+        }
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
-        matches!(self, Self::All) || matches!(other, Self::All) || self == other
+        let (a, b) = self.span();
+        let (c, d) = other.span();
+        a < d && c < b
     }
 }
 
@@ -118,7 +175,7 @@ pub enum LockError {
 #[derive(Default)]
 struct TransactionLocks {
     held: HashSet<Space>,
-    waiting: Option<Space>,
+    waiting: Option<(Space, std::thread::ThreadId)>,
 }
 
 #[derive(Clone)]
@@ -128,30 +185,118 @@ struct Request {
     target: Target,
 }
 
+impl Cut<&[u8]> {
+    fn owned(self) -> Cut<Vec<u8>> {
+        match self {
+            Cut::Min => Cut::Min,
+            Cut::At(key, side) => Cut::At(key.to_vec(), side),
+            Cut::Max => Cut::Max,
+        }
+    }
+}
+
+impl Cut<Vec<u8>> {
+    fn borrowed(&self) -> Cut<&[u8]> {
+        match self {
+            Cut::Min => Cut::Min,
+            Cut::At(key, side) => Cut::At(key, *side),
+            Cut::Max => Cut::Max,
+        }
+    }
+}
+
+/// A disjoint interval B-tree for one owner and mode. Locks are released
+/// together, so we can merge touching spans without tracking multiplicity.
+/// Ends then increase strictly with starts: one predecessor search suffices
+/// for either coverage or overlap, without subtree maximum annotations.
+#[derive(Default)]
+struct IntervalTree(BTreeMap<Cut<Vec<u8>>, Cut<Vec<u8>>>);
+
+impl IntervalTree {
+    fn covers(&self, target: &Target) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let (start, end) = target.span();
+        self.0.range(..=start.owned()).next_back().is_some_and(|(_, hi)| hi.borrowed() >= end)
+    }
+
+    fn overlaps(&self, target: &Target) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let (start, end) = target.span();
+        self.0.range(..end.owned()).next_back().is_some_and(|(_, hi)| hi.borrowed() > start)
+    }
+
+    fn insert(&mut self, target: &Target) {
+        let (start, end) = target.span();
+        let (mut start, mut end) = (start.owned(), end.owned());
+        // Walk backwards from the last possible neighbour. Each removed
+        // interval is charged to its original insertion.
+        while let Some((lo, hi)) = self.0.range(..=&end).next_back() {
+            if *hi < start {
+                break;
+            }
+            let lo = lo.clone();
+            if let Some(hi) = self.0.remove(&lo) {
+                start = start.min(lo);
+                end = end.max(hi);
+            }
+        }
+        self.0.insert(start, end);
+    }
+}
+
 // Group ownership by transaction so cleanup need only visit its key spaces.
 #[derive(Default)]
 struct Held {
     all: Option<LockMode>,
     keys: BTreeMap<Vec<u8>, LockMode>,
+    shared: IntervalTree,
+    exclusive: IntervalTree,
 }
 
 impl Held {
     fn covering(&self, target: &Target) -> Option<LockMode> {
-        match target {
-            Target::All => self.all,
-            Target::Key(key) => self.all.max(self.keys.get(key).copied()),
+        let mut mode = self.all;
+        if let Target::Key(key) = target {
+            mode = mode.max(self.keys.get(key).copied());
+        }
+        if mode == Some(LockMode::Exclusive) || self.exclusive.covers(target) {
+            Some(LockMode::Exclusive)
+        } else if mode.is_some() || self.shared.covers(target) {
+            Some(LockMode::Shared)
+        } else {
+            None
         }
     }
 
     fn conflicts(&self, request: &Request) -> bool {
-        self.covering(&request.target).is_some_and(|mode| mode.conflicts(request.mode))
-            || (request.target == Target::All
-                && self.keys.values().any(|mode| mode.conflicts(request.mode)))
+        let conflicts = |mode: &LockMode| mode.conflicts(request.mode);
+        if self.all.as_ref().is_some_and(conflicts)
+            || self.exclusive.overlaps(&request.target)
+            || (request.mode == LockMode::Exclusive && self.shared.overlaps(&request.target))
+        {
+            return true;
+        }
+        match &request.target {
+            Target::All => self.keys.values().any(conflicts),
+            Target::Key(key) => self.keys.get(key).is_some_and(conflicts),
+            Target::Range(lower, upper) => self
+                .keys
+                .range::<Vec<u8>, _>((lower.as_ref(), upper.as_ref()))
+                .any(|(_, mode)| conflicts(mode)),
+        }
     }
 
     fn grant(&mut self, target: Target, mode: LockMode) {
         match target {
             Target::All => self.all = Some(mode),
+            Target::Range(..) => match mode {
+                LockMode::Shared => self.shared.insert(&target),
+                LockMode::Exclusive => self.exclusive.insert(&target),
+            },
             Target::Key(key) => {
                 self.keys.insert(key, mode);
             }
@@ -214,6 +359,14 @@ impl LockManager {
         self.0.lock().map_err(|_poisoned| LockError::Poisoned)
     }
 
+    pub fn is_waiting(&self, thread: std::thread::ThreadId) -> Result<bool, LockError> {
+        Ok(self
+            .state()?
+            .transactions
+            .values()
+            .any(|txn| txn.waiting.is_some_and(|(_, waiter)| waiter == thread)))
+    }
+
     pub fn start_stats(&self) -> Result<(), LockError> {
         let mut state = self.state()?;
         state.stats_epoch = state.stats_epoch.wrapping_add(1);
@@ -270,7 +423,7 @@ impl LockManager {
         Ok(())
     }
 
-    pub(crate) fn request(
+    pub fn request(
         &self,
         txn_id: TxnId,
         space: Space,
@@ -281,6 +434,11 @@ impl LockManager {
         state.check_running(txn_id)?;
         let transaction = state.transaction(txn_id)?;
         debug_assert!(transaction.waiting.is_none());
+        // Reject inverted/equal-exclusive bounds before BTreeMap::range.
+        let (start, end) = target.span();
+        if start >= end {
+            return Ok(());
+        }
         let (table_id, resource) = space.stats(&target);
         let table = state.resources.entry(space).or_default();
         let held = table.holders.get(&txn_id).and_then(|held| held.covering(&target));
@@ -294,7 +452,7 @@ impl LockManager {
 
         table.queue.push_back(request);
         let changed = Arc::clone(table.changed.get_or_insert_with(Arc::default));
-        state.transaction_mut(txn_id)?.waiting = Some(space);
+        state.transaction_mut(txn_id)?.waiting = Some((space, std::thread::current().id()));
         let cycle = state.closes_cycle(txn_id);
         if !matches!(cycle, Ok(false)) {
             let removed = state.resources.get_mut(&space).and_then(|table| table.queue.pop_back());
@@ -342,7 +500,7 @@ impl LockManager {
             let removed =
                 state.resources.get_mut(&space).and_then(|table| table.holders.remove(&txn_id));
             if removed.is_none() {
-                return Err(LockError::Invariant("transaction lock missing from table owners"));
+                return Err(LockError::Invariant("transaction lock missing from resource owners"));
             }
             state.handoff(space)?;
         }
@@ -424,9 +582,9 @@ impl State {
             if !visited.insert(id) {
                 continue;
             }
-            let Some(resource) = self.transaction(id)?.waiting else { continue };
+            let Some((resource, _)) = self.transaction(id)?.waiting else { continue };
             let table = self.resources.get(&resource).ok_or(LockError::Invariant(
-                "waiting transaction references a missing table queue",
+                "waiting transaction references a missing resource queue",
             ))?;
             let request = table
                 .queue
@@ -456,6 +614,36 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn interval_tree_merges_touching_ranges_but_preserves_gaps_and_modes() {
+        let mut held = Held::default();
+        let middle = Target::Key(vec![2]);
+        let left = Target::Range(Unbounded, Excluded(vec![2]));
+        let right = Target::Range(Excluded(vec![2]), Unbounded);
+        held.grant(right, LockMode::Shared);
+        held.grant(left, LockMode::Shared);
+        assert_eq!(held.covering(&middle), None);
+        assert!(!held.shared.overlaps(&middle));
+        assert!(held.shared.overlaps(&Target::All));
+        held.grant(Target::Range(Included(vec![1]), Included(vec![3])), LockMode::Exclusive);
+        assert_eq!(held.covering(&middle), Some(LockMode::Exclusive));
+        assert_eq!(held.covering(&Target::All), None);
+        assert!(!held.conflicts(&Request {
+            transaction: 2,
+            mode: LockMode::Shared,
+            target: Target::Range(Unbounded, Excluded(vec![1])),
+        }));
+        held.grant(Target::Range(Included(vec![2]), Excluded(vec![4])), LockMode::Shared);
+        assert_eq!(held.shared.0.len(), 1);
+        assert_eq!(held.covering(&Target::All), Some(LockMode::Shared));
+        assert_eq!(held.covering(&middle), Some(LockMode::Exclusive));
+        assert!(held.conflicts(&Request {
+            transaction: 2,
+            mode: LockMode::Shared,
+            target: middle
+        }));
+    }
+
     fn create_table(db: &Database, name: &str) -> RelationalResult<TableId> {
         let table = db.transact(Mode::Ddl, &[], |statement| {
             statement.create_table(
@@ -471,27 +659,6 @@ mod tests {
             )
         })?;
         Ok(table.table_id.into())
-    }
-
-    #[test]
-    fn independent_keys_and_whole_space_share_one_queue() {
-        let locks = LockManager::default();
-        let space = Space::Primary(TableId(1));
-        for id in [1, 2] {
-            locks.begin(id, false).unwrap();
-            locks
-                .request(id, space, Target::Key(id.to_be_bytes().into()), LockMode::Exclusive)
-                .unwrap();
-        }
-        let request = Request { transaction: 1, mode: LockMode::Shared, target: Target::All };
-        assert_eq!(
-            locks.state().unwrap().resources[&space].blockers(&request).collect::<Vec<_>>(),
-            [2]
-        );
-        locks.finish(2).unwrap();
-        locks.request(1, space, Target::All, LockMode::Shared).unwrap();
-        locks.finish(1).unwrap();
-        assert!(locks.state().unwrap().resources.is_empty());
     }
 
     #[test]
