@@ -1,6 +1,6 @@
 //! Repeat physical history before handing pages to logical or physical undo.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::disk_manager::PageFile;
 use crate::error::{
@@ -18,16 +18,16 @@ use super::data::DataRedo;
 /// Applying them earlier would make a persisted bitmap LSN unsafe for redo.
 #[derive(Default)]
 pub(super) struct AllocationReplay {
-    pending: HashMap<TxnId, BTreeMap<PageId, Allocation>>,
+    pending: HashMap<TxnId, BTreeSet<PageId>>,
 }
 
 impl AllocationReplay {
-    pub(super) fn take_pending(&mut self, txn_id: TxnId) -> BTreeMap<PageId, Allocation> {
+    pub(super) fn take_pending(&mut self, txn_id: TxnId) -> BTreeSet<PageId> {
         self.pending.remove(&txn_id).unwrap_or_default()
     }
 
     fn request(&mut self, txn_id: TxnId, page_id: PageId, state: Allocation) {
-        self.pending.entry(txn_id).or_default().insert(page_id, state);
+        state.defer_free(self.pending.entry(txn_id).or_default(), page_id);
     }
 
     fn publish(
@@ -38,8 +38,8 @@ impl AllocationReplay {
         lsn: Lsn,
     ) -> StorageResult<()> {
         if let Some(changes) = self.pending.remove(&txn_id) {
-            for (page_id, state) in changes {
-                set_allocation(disk, allocator, page_id, state, lsn)?;
+            for page_id in changes {
+                set_allocation(disk, allocator, page_id, Allocation::Free, lsn)?;
             }
         }
         Ok(())

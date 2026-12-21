@@ -189,6 +189,8 @@ impl Storage {
 
     /// Validates every B+-tree page reachable from `root_page_id`.
     pub fn validate_tree_page_formats(&self, root_page_id: PageId) -> StorageResult<()> {
+        let latch = self.page_cache.shared().tree_latch(root_page_id)?;
+        let _guard = latch.read()?;
         validate_tree_page_formats(&self.page_cache, root_page_id)
     }
 

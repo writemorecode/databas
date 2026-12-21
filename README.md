@@ -24,7 +24,10 @@ cargo clippy --workspace --all-targets --all-features
 `databas_storage::Storage` opens a database file and manages byte-oriented
 B+-trees. Use `Storage::write` for one atomic operation or `Storage::begin` to
 control savepoints and completion explicitly. The relational layer provides
-logical locking. Direct storage callers serialize conflicting tree access.
+logical locking. Storage latches each tree operation, including a single scan
+step or a logical undo. Direct storage callers still serialize conflicting
+keys and predicates and exclude other users of created or destroyed trees
+through transaction completion.
 
 ```rust
 use databas_storage::{Direction, KeyBounds, Storage};
@@ -349,7 +352,9 @@ paths. Older formats are rejected without migration.
 Restart recovery analyzes WAL transaction chains, repeats history, and logs
 compensation for incomplete transactions. `PageInit` derives a typed empty
 page from its WAL record. The allocator reserves pages at initialization but
-publishes frees only at a durable transaction outcome. Redo uses verified
+publishes frees only at a durable transaction outcome. Neither commit nor
+rollback reasserts an earlier reservation: another transaction may already
+have merged away the page. Replay follows the same rule. Redo uses verified
 page LSNs and incarnations to skip effects already reflected on disk. Data-page
 updates append a page-local operation before installing the edited bytes.
 Ordinary leaf edits redo by slot. Structural and overflow writes use byte runs.
