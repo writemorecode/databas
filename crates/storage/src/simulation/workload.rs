@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Savepoint, Transaction as PhysicalTransaction};
 
@@ -9,6 +9,7 @@ pub const KEYS: u64 = 1_024;
 pub type Contents = BTreeMap<Vec<u8>, Vec<u8>>;
 pub type Changes = BTreeMap<(usize, Vec<u8>), Option<Vec<u8>>>;
 
+#[derive(Debug, Default)]
 pub struct Rng(u64);
 
 impl Rng {
@@ -65,7 +66,7 @@ impl Client {
 
     pub fn plan(&mut self, index: usize) -> Command {
         let rng = &mut self.rng;
-        let Some(transaction) = &self.transaction else {
+        let Some(transaction) = &mut self.transaction else {
             let first = tree_choice(rng, index);
             let second = rng.chance(10).then(|| tree_choice(rng, index));
             let mut trees = vec![first];
@@ -76,6 +77,9 @@ impl Client {
             let remaining = if rng.chance(64) { 24 + rng.below(72) } else { 1 + rng.below(8) };
             return Command::Begin { trees, remaining, read_heavy: rng.chance(3) };
         };
+        if let Some(apply) = transaction.pending.take() {
+            return apply;
+        }
         if transaction.remaining == 0 {
             return if rng.chance(12) { Command::Rollback } else { Command::Commit };
         }
@@ -119,7 +123,10 @@ pub struct Transaction {
     pub physical: PhysicalTransaction,
     pub trees: Vec<usize>,
     pub writes: Changes,
+    pub reserved: BTreeSet<(usize, u64)>,
     pub savepoint: Option<(Savepoint, Changes)>,
+    // The lookup and physical modification are separate scheduling events.
+    pub pending: Option<Command>,
     pub remaining: u64,
     pub read_heavy: bool,
 }
@@ -136,6 +143,7 @@ pub enum Command {
     Get { tree: usize, key: u64 },
     Set { tree: usize, key: u64, len: usize, token: u64 },
     Delete { tree: usize, key: u64 },
+    Apply { tree: usize, key: u64, existed: bool, value: Option<(usize, u64)> },
     Savepoint,
     RollbackToSavepoint,
     Commit,
