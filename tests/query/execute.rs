@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use databas::error::DatabaseError;
 use databas::query::QueryOutput;
@@ -9,6 +12,27 @@ use similar::TextDiff;
 
 use crate::fixture::{Action, Case, Expected, SqlResult};
 
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn await_lock(
+    database: &Database,
+    worker: &thread::ScopedJoinHandle<'_, ()>,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if database.is_waiting_for_lock(worker.thread().id()).map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+        if worker.is_finished() {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for a lock request".into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
     let dir =
         tempfile::tempdir().map_err(|error| format!("creating temporary directory: {error}"))?;
@@ -17,37 +41,85 @@ pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
     let mut sessions = BTreeMap::new();
     let mut saved = BTreeMap::new();
 
-    let mut result = case.steps.iter().try_for_each(|step| {
-        let result = match &step.action {
-            Action::Sql { session, sql, params, result } => {
-                let session = sessions.entry(*session).or_insert_with(|| Session::new(&database));
-                let output = match params {
-                    Some(params) => session.execute_sql_with_params(sql, params),
-                    None => session.execute_sql(sql),
-                };
-                match result {
-                    SqlResult::Expect(expected) => compare(expected, output.as_ref()),
-                    SqlResult::Save(name) => output
-                        .map(|output| {
-                            saved.insert(*name, output);
-                        })
-                        .map_err(|error| format!("saving result {name}: {}", render_error(&error))),
-                }
-                .map_err(|error| match params {
-                    Some(params) => {
-                        let values = params.iter().map(render_value).collect::<Vec<_>>().join(", ");
-                        format!("{sql}\nparams: [{values}]\n{error}")
+    // Even an ordinary statement can hang if a regression locks too much.
+    let concurrent = case
+        .steps
+        .iter()
+        .any(|step| matches!(step.action, Action::Sql { session, .. } if session != "main"));
+    let mut result = thread::scope(|scope| {
+        let mut pending = BTreeMap::new();
+        let result = case.steps.iter().try_for_each(|step| {
+            let mut run = || match &step.action {
+                Action::Sql { session: name, sql, params, result } => {
+                    let mut session =
+                        sessions.remove(name).unwrap_or_else(|| Session::new(&database));
+                    let execute = move || {
+                        let output = session
+                            .execute_sql_with_params(sql, params.as_deref().unwrap_or_default());
+                        (session, output)
+                    };
+                    let (session, output) = if concurrent || matches!(result, SqlResult::Wait) {
+                        let (send, receive) = mpsc::channel();
+                        let worker = scope.spawn(move || {
+                            let _ = send.send(execute());
+                        });
+                        if matches!(result, SqlResult::Wait)
+                            && await_lock(&database, &worker)
+                                .map_err(|e| format!("{name}: {sql}\n{e}"))?
+                        {
+                            pending.insert(*name, receive);
+                            return Ok(());
+                        }
+                        receive.recv_timeout(TIMEOUT).map_err(|e| format!("{name}: {sql}\n{e}"))?
+                    } else {
+                        execute()
+                    };
+                    sessions.insert(*name, session);
+                    match result {
+                        SqlResult::Wait => {
+                            let actual = output.as_ref().map_or_else(render_error, render_output);
+                            Err(format!("expected {name} to wait, got {actual}"))
+                        }
+                        SqlResult::Expect(expected) => compare(expected, output.as_ref()),
+                        SqlResult::Save(name) => output
+                            .map(|output| {
+                                saved.insert(*name, output);
+                            })
+                            .map_err(|error| {
+                                format!("saving result {name}: {}", render_error(&error))
+                            }),
                     }
-                    None => format!("{sql}\n{error}"),
-                })
-            }
-            Action::Check { name, expected } => saved
-                .remove(name)
-                .ok_or_else(|| format!("no saved result named {name}"))
-                .and_then(|output| compare(expected, Ok(&output))),
-            Action::Stop => database.stop().map_err(|error| error.to_string()),
-        };
-        result.map_err(|error| format!("{}:{}\n{error}", path.display(), step.line))
+                    .map_err(|error| match params {
+                        Some(params) => {
+                            let values =
+                                params.iter().map(render_value).collect::<Vec<_>>().join(", ");
+                            format!("{sql}\nparams: [{values}]\n{error}")
+                        }
+                        None => format!("{sql}\n{error}"),
+                    })
+                }
+                Action::Resume { session: name, expected } => {
+                    let (session, output) = pending
+                        .remove(name)
+                        .ok_or_else(|| format!("no pending SQL for {name}"))?
+                        .recv_timeout(TIMEOUT)
+                        .map_err(|e| format!("resuming {name}: {e}"))?;
+                    sessions.insert(*name, session);
+                    compare(expected, output.as_ref())
+                }
+                Action::Check { name, expected } => saved
+                    .remove(name)
+                    .ok_or_else(|| format!("no saved result named {name}"))
+                    .and_then(|output| compare(expected, Ok(&output))),
+                Action::Stop => database.stop().map_err(|error| error.to_string()),
+            };
+            run().map_err(|error| format!("{}:{}\n{error}", path.display(), step.line))
+        });
+        if result.is_err() {
+            // Wake blocked workers before the scope joins them.
+            let _ = database.stop();
+        }
+        result
     });
 
     for (name, session) in sessions {
@@ -133,6 +205,9 @@ fn render_error(error: &DatabaseError<'_>) -> String {
         DatabaseError::Parser(_) => "parse error",
         DatabaseError::Planner(_) => "planning error",
         DatabaseError::Executor(_) => "execution error",
+        DatabaseError::Storage(RelationalError::Lock(LockError::Deadlock { .. })) => {
+            return "transaction error\ndeadlock detected".to_owned();
+        }
         DatabaseError::Storage(RelationalError::Lock(LockError::Canceled { .. })) => {
             return "transaction error\nlock request was canceled".to_owned();
         }

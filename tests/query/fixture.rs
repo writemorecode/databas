@@ -18,12 +18,14 @@ pub struct Step<'a> {
 pub enum Action<'a> {
     Sql { session: &'a str, sql: String, params: Option<Vec<Value>>, result: SqlResult<'a> },
     Check { name: &'a str, expected: Expected },
+    Resume { session: &'a str, expected: Expected },
     Stop,
 }
 
 pub enum SqlResult<'a> {
     Expect(Expected),
     Save(&'a str),
+    Wait,
 }
 
 pub enum Expected {
@@ -35,6 +37,7 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
     let mut lines = source.lines().enumerate().map(|(index, line)| (index + 1, line)).peekable();
     let mut cases: Vec<Case<'_>> = Vec::new();
     let mut names = BTreeSet::new();
+    let mut waiting = BTreeSet::new();
     let mut saved = BTreeSet::new();
 
     while let Some((line, directive)) = lines.next() {
@@ -46,6 +49,9 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
             let name = parse_name(name).ok_or_else(|| invalid("invalid case name"))?;
             if cases.last().is_some_and(|case| case.steps.is_empty()) {
                 return Err(invalid("previous case has no steps"));
+            }
+            if !waiting.is_empty() {
+                return Err(invalid("previous case has unresumed sessions"));
             }
             if !saved.is_empty() {
                 return Err(invalid("previous case has unchecked saved results"));
@@ -63,6 +69,9 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
                 Some(name) => parse_name(name).ok_or_else(|| invalid("invalid session name"))?,
                 None => "main",
             };
+            if waiting.contains(session) {
+                return Err(invalid("resume the session before reusing it"));
+            }
             let sql = block(&mut lines);
             if sql.trim().is_empty() {
                 return Err(invalid("expected an indented SQL block"));
@@ -86,10 +95,13 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
                 None
             };
             let (result_line, result_directive) = lines.next().ok_or_else(|| {
-                invalid("expected 'expect RESULT' or 'save NAME' after SQL or params")
+                invalid("expected 'expect RESULT', 'wait' or 'save NAME' after SQL or params")
             })?;
             let invalid_result = |message| format!("{}:{result_line}: {message}", path.display());
-            let result = if let Some(name) = result_directive.strip_prefix("save ") {
+            let result = if result_directive == "wait" {
+                waiting.insert(session);
+                SqlResult::Wait
+            } else if let Some(name) = result_directive.strip_prefix("save ") {
                 let name = parse_name(name).ok_or_else(|| invalid_result("invalid result name"))?;
                 if !saved.insert(name) {
                     return Err(invalid_result("result name is already in use"));
@@ -101,6 +113,16 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
                 )
             };
             Action::Sql { session, sql, params, result }
+        } else if let Some(session) = directive.strip_prefix("resume ") {
+            if !waiting.remove(session) {
+                return Err(invalid("session is not waiting"));
+            }
+            skip_separators(&mut lines);
+            let (line, directive) =
+                lines.next().ok_or_else(|| invalid("expected 'expect RESULT' after resume"))?;
+            let expected = expectation(directive, &mut lines)
+                .map_err(|message| format!("{}:{line}: {message}", path.display()))?;
+            Action::Resume { session, expected }
         } else if let Some(name) = directive.strip_prefix("check ") {
             let name = parse_name(name).ok_or_else(|| invalid("invalid result name"))?;
             if !saved.remove(name) {
@@ -115,7 +137,9 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
         } else if directive == "stop" {
             Action::Stop
         } else {
-            return Err(invalid("expected 'case NAME', 'sql [SESSION]', 'check NAME', or 'stop'"));
+            return Err(invalid(
+                "expected 'case NAME', 'sql [SESSION]', 'resume SESSION', 'check NAME', or 'stop'",
+            ));
         };
         case.steps.push(Step { line, action });
     }
@@ -125,6 +149,9 @@ pub fn parse<'a>(path: &Path, source: &'a str) -> Result<Vec<Case<'a>>, String> 
     };
     if last.steps.is_empty() {
         return Err(format!("{}: case {} has no steps", path.display(), last.name));
+    }
+    if !waiting.is_empty() {
+        return Err(format!("{}: case {} has unresumed sessions", path.display(), last.name));
     }
     if !saved.is_empty() {
         return Err(format!("{}: case {} has unchecked saved results", path.display(), last.name));
