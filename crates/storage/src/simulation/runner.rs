@@ -65,6 +65,9 @@ impl Simulation {
         super::pager::check()?;
         super::restart::sweep_unpublished_wal()?;
         super::restart::sweep_retained_structure()?;
+        super::restart::check_crossed_rollbacks()?;
+        super::restart::check_crossed_splits()?;
+        super::restart::sweep_shared_tree()?;
         super::restart::sweep_split_prefixes()?;
         super::restart::check_deep_tree_repair()?;
         let mut rng = Rng::new(seed);

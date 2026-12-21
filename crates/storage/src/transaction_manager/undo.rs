@@ -51,16 +51,34 @@ fn undo_one(
         };
         match step {
             UndoStep::Done => return Ok(false),
+            UndoStep::ReleaseTree(root) => {
+                *pager.shared().tree_latch(root)?.write(Some(txn_id))? = None;
+            }
             UndoStep::Allocation => {}
             UndoStep::Page(restore) => {
                 pager.restore_rollback_page(&restore)?;
                 pager.shared().journal()?.transactions.finish_page_undo(txn_id)?;
             }
             UndoStep::Logical { inverse, boundary } => {
+                let shared = pager.shared();
+                let latch = shared.tree_latch(inverse.root)?;
+                let mut guard = latch.write(Some(txn_id))?;
+                // A scan may have stepped between prepare_undo and taking the latch.
+                pager.invalidate_scans_for_rollback();
                 let result =
                     crate::btree::TreeWriter::apply_inverse(pager.clone(), txn_id, &inverse);
-                let Journal { transactions, log } = &mut *pager.shared().journal()?;
-                transactions.finish_logical_undo(log, txn_id, boundary, result.is_ok())?;
+                let completion = {
+                    let Journal { transactions, log } = &mut *shared.journal()?;
+                    let completion =
+                        transactions.finish_logical_undo(log, txn_id, boundary, result.is_ok());
+                    if (result.is_err() || completion.is_err())
+                        && transactions.interrupt_tree(txn_id, inverse.root)?
+                    {
+                        *guard = Some(txn_id);
+                    }
+                    completion
+                };
+                completion?;
                 result?;
             }
         }

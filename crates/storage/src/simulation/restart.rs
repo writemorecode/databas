@@ -59,6 +59,140 @@ pub(super) fn sweep_unpublished_wal() -> RunResult<()> {
     })
 }
 
+// Each transaction edits one tree, then runs out of frames trying to
+// allocate overflow storage while holding the opposite tree's leaf.
+pub(super) fn check_crossed_rollbacks() -> RunResult<()> {
+    let db = Storage::open_in(
+        FileSystem::Memory(MemoryFs::default()),
+        Path::new(DATABASE),
+        StorageOptions { cache_frames: 1 },
+        OpenMode::CreateNew,
+    )?;
+    let left = db.write(crate::Transaction::create_tree)?;
+    let right = db.write(crate::Transaction::create_tree)?;
+    let mut a = db.begin()?;
+    let mut b = db.begin()?;
+    a.insert(left, b"small", b"a")?;
+    b.insert(right, b"small", b"b")?;
+    for (tx, root) in [(&a, right), (&b, left)] {
+        if !matches!(
+            tx.insert(root, b"large", &[1; PAGE_SIZE * 3]),
+            Err(StorageError::LimitExceeded(
+                crate::error::LimitExceededError::CacheCapacityExhausted
+            ))
+        ) {
+            return Err(RunError::Mismatch("expected overflow allocation to exhaust cache".into()));
+        }
+    }
+    a.rollback()?;
+    b.rollback()?;
+    for root in [left, right] {
+        let tree = db.tree(root)?;
+        if tree.get(b"small")?.is_some() || tree.get(b"large")?.is_some() {
+            return Err(RunError::Mismatch("crossed rollback left a record".into()));
+        }
+    }
+    Ok(())
+}
+
+// Unlike the one-frame case, both splits have rewritten the original leaf
+// when the second allocation fails. Each tree must stay closed until its
+// owner restores that leaf, but not while it undoes its earlier insert.
+pub(super) fn check_crossed_splits() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let db = open(&fs, OpenMode::CreateNew)?;
+    let left = db.write(crate::Transaction::create_tree)?;
+    let right = db.write(crate::Transaction::create_tree)?;
+    let value = [0x5c; 499];
+    for root in [left, right] {
+        db.write(|tx| {
+            for key in 1..=6 {
+                tx.insert(root, &[key], &value)?;
+            }
+            Ok(())
+        })?;
+    }
+    let mut a = db.begin()?;
+    let mut b = db.begin()?;
+    a.insert(left, &[7], &value)?;
+    b.insert(right, &[7], &value)?;
+    for (tx, root) in [(&a, right), (&b, left)] {
+        fs.arm(Fault {
+            skip: 1,
+            effect: Effect::Error {
+                operation: Operation::Resize,
+                kind: io::ErrorKind::Other,
+                after: false,
+            },
+        });
+        if tx.insert(root, &[8], &value).is_ok() || fs.take_hit().is_none() {
+            return Err(RunError::Mismatch("expected interrupted root split".into()));
+        }
+        if !matches!(db.validate_tree_page_formats(root.into()),
+            Err(StorageError::Internal(InternalError::InvariantViolation(
+                InvariantViolation::UnfinishedTreeAction { txn_id }
+            ))) if txn_id == tx.id())
+        {
+            return Err(RunError::Mismatch("validation bypassed interrupted split".into()));
+        }
+    }
+    if !matches!(a.rollback(), Err(StorageError::Internal(InternalError::InvariantViolation(
+        InvariantViolation::UnfinishedTreeAction { txn_id }
+    ))) if txn_id == b.id())
+    {
+        return Err(RunError::Mismatch("rollback bypassed interrupted split".into()));
+    }
+    db.validate_tree_page_formats(right.into())?;
+    b.rollback()?;
+    a.rollback()?;
+    let rows =
+        (1..=6).map(|key| (vec![key], value.to_vec())).collect::<super::workload::Contents>();
+    oracle::reconcile(&db, &[left, right], &mut vec![rows.clone(), rows], None)?;
+    Ok(())
+}
+
+// Seed 42, event 32183: a late commit could republish pages already
+// retired by another transaction's merge. Cut recovery on both sides of
+// the late outcome, with a durable bitmap from before the split.
+pub(super) fn sweep_shared_tree() -> RunResult<()> {
+    let fs = MemoryFs::default();
+    let storage = open(&fs, OpenMode::CreateNew)?;
+    let root = storage.write(crate::Transaction::create_tree)?;
+    let value = [0x5c; 499];
+    storage.write(|tx| {
+        for key in 1..=7 {
+            tx.insert(root, &[key], &value)?;
+        }
+        Ok(())
+    })?;
+    storage.checkpoint()?;
+    check_layout(&fs, root, PageKind::RawLeaf, 1)?;
+
+    let mut splitter = storage.begin()?;
+    splitter.insert(root, &[8], &value)?;
+    if storage.simulation_allocated_pages()?.len() != 3 {
+        return Err(RunError::Mismatch("expected a root split".into()));
+    }
+    storage.write(|tx| {
+        for key in 1..=7 {
+            tx.delete(root, &[key])?;
+        }
+        Ok(())
+    })?;
+    let mut expected = vec![super::workload::Contents::new()];
+    sweep_recovery_cuts(&fs, "shared merge before splitter commit", |_, db| {
+        oracle::reconcile(db, &[root], &mut expected, None)?;
+        Ok(())
+    })?;
+    splitter.commit()?;
+    expected[0].insert(vec![8], value.to_vec());
+    oracle::reconcile(&storage, &[root], &mut expected, None)?;
+    sweep_recovery_cuts(&fs, "shared merge after splitter commit", |_, db| {
+        oracle::reconcile(db, &[root], &mut expected, None)?;
+        Ok(())
+    })
+}
+
 pub(super) fn sweep_retained_structure() -> RunResult<()> {
     let fs = MemoryFs::default();
     let storage = open(&fs, OpenMode::CreateNew)?;

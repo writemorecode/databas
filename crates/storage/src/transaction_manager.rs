@@ -10,7 +10,7 @@ mod undo;
 
 pub use undo::{rollback_to_savepoint, rollback_transaction, undo_restart_losers};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::error::{InternalError, InvariantViolation, StorageError, StorageResult};
 use crate::log_manager::{
@@ -49,6 +49,7 @@ pub struct PageRestore {
 /// Work that must run without holding the transaction/WAL latches.
 pub enum UndoStep {
     Done,
+    ReleaseTree(PageId),
     Allocation,
     Page(PageRestore),
     Logical { inverse: LogicalUndo, boundary: ActionBoundary },
@@ -86,7 +87,7 @@ pub enum Outcome {
 
 pub struct CompletedTransaction {
     pub(crate) lsn: Lsn,
-    pub(crate) allocation_states: BTreeMap<PageId, Allocation>,
+    pub(crate) pending_frees: BTreeSet<PageId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,24 +110,25 @@ struct ActiveTransaction {
     begin_lsn: Lsn,
     head: Lsn,
     undo: Vec<UndoEntry>,
-    // The final state to publish at Commit or Rollback. The physical bitmap
-    // keeps all reservations until the outcome is durable.
-    allocation_states: BTreeMap<PageId, Allocation>,
+    // Only frees wait for a durable outcome, not reservations.
+    pending_frees: BTreeSet<PageId>,
     poisoned: bool,
     progress: UndoProgress,
     open_action: Option<ActionBoundary>,
+    interrupted_root: Option<PageId>,
 }
 
 impl ActiveTransaction {
-    fn new(begin_lsn: Lsn, allocation_states: BTreeMap<PageId, Allocation>) -> Self {
+    fn new(begin_lsn: Lsn, pending_frees: BTreeSet<PageId>) -> Self {
         Self {
             begin_lsn,
             head: begin_lsn,
             undo: Vec::new(),
-            allocation_states,
+            pending_frees,
             poisoned: false,
             progress: UndoProgress::Idle,
             open_action: None,
+            interrupted_root: None,
         }
     }
     fn append(&mut self, log: &mut LogManager, txn_id: TxnId, kind: &Kind) -> StorageResult<Lsn> {
@@ -160,7 +162,7 @@ impl TransactionManager {
         txn_id: TxnId,
         begin_lsn: Lsn,
         head: Lsn,
-        pending: BTreeMap<PageId, Allocation>,
+        pending: BTreeSet<PageId>,
         chain: Vec<(&RecoveryLogRecord, Lsn)>,
     ) {
         let mut active = ActiveTransaction::new(begin_lsn, pending);
@@ -229,14 +231,12 @@ impl TransactionManager {
             .ok_or_else(|| invariant(InvariantViolation::TransactionIdExhausted))?;
         let begin_lsn = log.append_record(txn_id, ZERO_LSN, &Kind::Begin)?;
         self.max_txn_id = txn_id;
-        self.transactions.insert(txn_id, ActiveTransaction::new(begin_lsn, BTreeMap::new()));
+        self.transactions.insert(txn_id, ActiveTransaction::new(begin_lsn, BTreeSet::new()));
         Ok(txn_id)
     }
 
     pub(crate) fn page_pending_dealloc(&self, page_id: PageId) -> bool {
-        self.transactions
-            .values()
-            .any(|active| active.allocation_states.get(&page_id) == Some(&Allocation::Free))
+        self.transactions.values().any(|active| active.pending_frees.contains(&page_id))
     }
 
     pub(crate) fn record_page_init(
@@ -282,7 +282,7 @@ impl TransactionManager {
             prev_lsn,
             kind: UndoKind::Allocation { page_id, state },
         });
-        active.allocation_states.insert(page_id, state);
+        state.defer_free(&mut active.pending_frees, page_id);
         Ok(lsn)
     }
 
@@ -390,6 +390,25 @@ impl TransactionManager {
         Ok(())
     }
 
+    // A failed operation may have opened an action but only reserved private
+    // pages. Only edits to pages or pending frees need to exclude other users.
+    pub(crate) fn interrupt_tree(&mut self, txn_id: TxnId, root: PageId) -> StorageResult<bool> {
+        let active = self.active_mut(txn_id)?;
+        let Some(boundary) = active.open_action else { return Ok(false) };
+        if active.interrupted_root.is_some()
+            || !active.undo[boundary.undo_len..].iter().any(|entry| {
+                matches!(
+                    entry.kind,
+                    UndoKind::Page { .. } | UndoKind::Allocation { state: Allocation::Free, .. }
+                )
+            })
+        {
+            return Ok(false);
+        }
+        active.interrupted_root = Some(root);
+        Ok(true)
+    }
+
     pub(crate) fn status(&self, txn_id: TxnId) -> TransactionStatus {
         if let Some(state) = self.pending_outcome(txn_id) {
             return match state.outcome {
@@ -432,7 +451,12 @@ impl TransactionManager {
         txn_id: TxnId,
         incarnation: Lsn,
     ) -> StorageResult<bool> {
-        Ok(incarnation < self.transaction(txn_id)?.begin_lsn)
+        let active = self.transaction(txn_id)?;
+        // A caller can start a physical transaction before a different
+        // transaction creates and commits this tree. Only our own root's
+        // PageInit is on our undo stack; a later LSN alone is insufficient.
+        Ok(incarnation < active.begin_lsn
+            || active.undo.binary_search_by_key(&incarnation, |entry| entry.lsn).is_err())
     }
 
     pub(crate) fn begin_action(&mut self, txn_id: TxnId) -> StorageResult<ActionBoundary> {
@@ -512,6 +536,11 @@ impl TransactionManager {
         let active = self.active_mut(txn_id)?;
         if active.open_action.is_some_and(|boundary| active.undo.len() <= boundary.undo_len) {
             active.open_action = None;
+            // Do not carry a quarantine into an older inverse: another
+            // transaction may be unwinding the same trees in reverse order.
+            if let Some(root) = active.interrupted_root.take() {
+                return Ok(UndoStep::ReleaseTree(root));
+            }
         }
         if undo_len == active.undo.len() {
             return Ok(UndoStep::Done);
@@ -551,7 +580,7 @@ impl TransactionManager {
                         undo_next_lsn: next,
                     },
                 )?;
-                active.allocation_states.insert(page_id, state);
+                state.defer_free(&mut active.pending_frees, page_id);
                 active.undo.pop();
                 Ok(UndoStep::Allocation)
             }
@@ -585,6 +614,8 @@ impl TransactionManager {
     ) -> StorageResult<()> {
         let active = self.active_mut(txn_id)?;
         let progress = std::mem::replace(&mut active.progress, UndoProgress::Idle);
+        // Keep the physical prefix protected even if appending SkipUndo fails.
+        active.open_action = Some(boundary);
         if !completed || !matches!(progress, UndoProgress::WritingInverse) {
             active.poisoned = true;
             return Ok(()); // The inverse's physical prefix is still undoable.
@@ -596,7 +627,9 @@ impl TransactionManager {
         active
             .append(log, txn_id, &Kind::SkipUndo { undo_next_lsn: next })
             .inspect_err(|_| self.record_failure(txn_id))?;
-        self.active_mut(txn_id)?.undo.truncate(index);
+        let active = self.active_mut(txn_id)?;
+        active.undo.truncate(index);
+        active.open_action = None;
         Ok(())
     }
 
@@ -655,7 +688,7 @@ impl TransactionManager {
         log.flush_through(lsn)?;
         let active = self.transactions.remove(&txn_id).ok_or_else(no_active_transaction)?;
         self.unflushed_outcome = None;
-        Ok(CompletedTransaction { lsn, allocation_states: active.allocation_states })
+        Ok(CompletedTransaction { lsn, pending_frees: active.pending_frees })
     }
 
     fn active_mut(&mut self, txn_id: TxnId) -> StorageResult<&mut ActiveTransaction> {
