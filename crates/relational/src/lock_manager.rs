@@ -255,6 +255,10 @@ impl LockManager {
         Ok(())
     }
 
+    pub fn owns_ddl(&self, txn_id: TxnId) -> Result<bool, LockError> {
+        Ok(self.state()?.ddl_owner == Some(txn_id))
+    }
+
     pub fn acquire_ddl(&self, txn_id: TxnId) -> Result<(), LockError> {
         let mut state = self.state()?;
         state.check_running(txn_id)?;

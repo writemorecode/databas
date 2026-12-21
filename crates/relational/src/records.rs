@@ -40,30 +40,6 @@ pub fn index_row_key<'a>(table: &TableSchema, entry: &'a Record) -> RelationalRe
     Ok(key)
 }
 
-pub fn allocate_row_id(catalog: Catalog<'_>, table: &TableMeta) -> RelationalResult<[u8; 8]> {
-    let transaction = catalog.transaction()?;
-    let invalid = || {
-        RelationalError::Corruption(CorruptionError {
-            component: CorruptionComponent::TableRecord,
-            page_id: Some(table.root.into()),
-            kind: CorruptionKind::InvalidTableKeyMetadata { table: table.schema.name.clone() },
-        })
-    };
-    let counter = transaction.tree(table.root)?.get(TABLE_METADATA_KEY)?.ok_or_else(invalid)?;
-    let last = u64::from_be_bytes(counter.value().try_into().map_err(|_wrong_length| invalid())?);
-    let next = last
-        .checked_add(1)
-        .ok_or_else(|| {
-            RelationalError::InvalidArgument(InvalidArgumentError::RowIdsExhausted {
-                table: table.schema.name.clone(),
-            })
-        })?
-        .to_be_bytes();
-    drop(counter);
-    transaction.update(table.root, TABLE_METADATA_KEY, &next)?;
-    Ok(next)
-}
-
 pub fn row_bounds(table: &TableSchema, lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>) -> KeyBounds {
     let lower = if table.primary_key.is_empty() && matches!(lower, Bound::Unbounded) {
         Bound::Excluded(TABLE_METADATA_KEY.to_vec())

@@ -138,14 +138,8 @@ impl<'db> ActiveTransaction<'db> {
         let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
         let (result, lock_failure) = {
             let mutation = mutation.map(|(_, access)| access);
-            let mut statement = Statement::new(
-                &self.physical,
-                &self.database.locks,
-                ddl,
-                access,
-                mutation,
-                foreign_keys,
-            );
+            let mut statement =
+                Statement::new(&self.physical, self.database, ddl, access, mutation, foreign_keys);
             let result = catch_unwind(AssertUnwindSafe(|| work(&mut statement)));
             (result, statement.lock_failure.into_inner())
         };

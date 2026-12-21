@@ -80,7 +80,8 @@ order.
 
 A table can declare an ordered composite primary key with `PRIMARY KEY (a, b)`
 or omit the declaration entirely. With no declared key, the engine allocates a
-hidden row ID, so identical visible rows can coexist. `CREATE UNIQUE INDEX`
+hidden row ID, so identical visible rows can coexist. IDs need not be consecutive:
+rollback, DDL and restart can leave gaps. `CREATE UNIQUE INDEX`
 enforces uniqueness for key tuples without NULL components.
 
 `SELECT`, join probes, `UPDATE`, and `DELETE` can use equality on leading key
@@ -360,6 +361,12 @@ updates append a page-local operation before installing the edited bytes.
 Ordinary leaf edits redo by slot. Structural and overflow writes use byte runs.
 A checkpoint records how far data-page redo can skip independently of the WAL
 kept for undo. Current database, WAL, and doublewrite images remain readable.
+
+For tables without a primary key the existing eight-byte counter is a high-water
+mark. Ordinary inserts reserve blocks in an independent WAL-backed transaction
+before issuing IDs; recovery skips unused IDs. Under exclusive DDL the counter
+advances within the owning transaction, including for newly created trees.
+The counter encoding and database, WAL and doublewrite formats are unchanged.
 
 On existing trees, completed row edits undo by tree incarnation and key. A
 split can complete before a row is inserted, and a merge can complete after a
