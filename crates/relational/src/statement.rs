@@ -6,13 +6,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::rc::Rc;
 
+use crate::Database;
 use crate::catalog::{Catalog, ForeignKey, IndexMeta, TableMeta, is_system_table};
 use crate::cursor::{encode_table_key, storage_direction};
 use crate::keys::{KeyRange, declared_key, is_row_key};
-use crate::lock_manager::{LockManager, Space, Target};
+use crate::lock_manager::{Space, Target};
 use crate::records::{
-    RowChange, allocate_row_id, backfill, change_row, decode_record, index_row_key, invalid_record,
-    prepare_row, row_bounds,
+    RowChange, backfill, change_row, decode_record, index_row_key, invalid_record, prepare_row,
+    row_bounds,
 };
 use crate::storage::{KeyBounds, Transaction};
 use crate::{
@@ -43,7 +44,7 @@ struct ResolvedTable {
 /// against the current catalog before their storage trees are used.
 pub struct Statement<'db> {
     catalog: Catalog<'db>,
-    locks: &'db LockManager,
+    database: &'db Database,
     pub(crate) lock_failure: OnceCell<LockError>,
     ddl: bool,
     access: BTreeMap<TableId, LockMode>,
@@ -55,7 +56,7 @@ pub struct Statement<'db> {
 impl<'db> Statement<'db> {
     pub(crate) fn new(
         transaction: &'db Transaction,
-        locks: &'db LockManager,
+        database: &'db Database,
         ddl: bool,
         access: BTreeMap<TableId, LockMode>,
         mutation: Option<MutationAccess>,
@@ -63,7 +64,7 @@ impl<'db> Statement<'db> {
     ) -> Self {
         Self {
             catalog: Catalog::in_transaction(transaction),
-            locks,
+            database,
             lock_failure: OnceCell::new(),
             ddl,
             access,
@@ -86,7 +87,7 @@ impl<'db> Statement<'db> {
             return Err(error.clone().into());
         }
         let id = self.catalog.transaction()?.id();
-        self.locks.request(id, space, target, mode).map_err(|error| {
+        self.database.locks.request(id, space, target, mode).map_err(|error| {
             // The callback can catch errors or convert them to an opaque type.
             // Never let a deadlock victim proceed or commit earlier statements.
             self.lock_failure.get_or_init(|| error.clone());
@@ -398,15 +399,17 @@ impl<'db> Statement<'db> {
         }))
     }
 
-    /// Inserts a row using its declared primary key or a new transactional row ID.
+    /// Inserts using the declared primary key or a hidden, potentially nonconsecutive ID.
     pub fn insert(&self, table: &TableSchema, values: &[Value]) -> RelationalResult<()> {
         let table =
             self.authorize_mutation(table, |access| matches!(access, MutationAccess::Insert))?;
         let schema = &table.table.schema;
         let values = prepare_row(schema, values)?;
         let key = if schema.primary_key.is_empty() {
-            self.lock(Space::Primary(schema.table_id.into()), Target::All, LockMode::Exclusive)?;
-            allocate_row_id(self.catalog, &table.table)?.to_vec()
+            self.database
+                .row_ids
+                .allocate(self.database, self.catalog.transaction()?, &table.table)?
+                .to_vec()
         } else {
             declared_key(schema, &values)?
         };
@@ -535,6 +538,7 @@ impl<'db> Statement<'db> {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::DdlRequired));
         }
         // DDL can replace a catalog object, including one whose ID was reused.
+        self.database.row_ids.invalidate()?;
         self.tables.get_mut().clear();
         self.foreign_keys.take();
         Ok(())
