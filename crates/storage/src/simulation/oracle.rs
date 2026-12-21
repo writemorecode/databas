@@ -62,6 +62,34 @@ pub fn reconcile(
     )))
 }
 
+/// Key reservations make the active write sets disjoint, so overlay order
+/// cannot affect the physical image visible between simulator events.
+pub fn check_live<'a>(
+    reader: &Tree<'_>,
+    tree: usize,
+    committed: &Contents,
+    active: impl Iterator<Item = &'a Changes>,
+) -> RunResult<()> {
+    let mut expected = committed.clone();
+    for ((t, key), value) in active.flatten() {
+        if *t == tree {
+            if let Some(value) = value {
+                expected.insert(key.clone(), value.clone());
+            } else {
+                expected.remove(key);
+            }
+        }
+    }
+    let actual = scan(reader, Direction::Forward)?;
+    if actual != expected {
+        return Err(RunError::Mismatch(format!(
+            "after undo: {}",
+            difference(tree, &expected, &actual)
+        )));
+    }
+    Ok(())
+}
+
 fn scan(tree: &Tree<'_>, direction: Direction) -> RunResult<Contents> {
     let mut actual = Contents::new();
     let mut scan = tree.scan(KeyBounds::all(), direction);
@@ -191,6 +219,77 @@ pub(super) fn check_bounded_scans() -> RunResult<()> {
         return Err(RunError::Mismatch("exhausted scan resumed after root reuse".into()));
     }
     check_payload_limits(&storage)
+}
+
+/// Keep a real cursor alive while other transactions edit, split and undo
+/// pages. At each step the oracle seeks strictly beyond the last returned key.
+pub(super) fn check_interleaved_scans(seed: u64) -> RunResult<()> {
+    use super::workload::{Rng, key, value};
+    use crate::{
+        StorageOptions,
+        filesystem::{FileSystem, OpenMode, memory::MemoryFs},
+    };
+    use std::{ops::Bound, path::Path};
+
+    let mut rng = Rng::new(seed);
+    let storage = Storage::open_in(
+        FileSystem::Memory(MemoryFs::default()),
+        Path::new("cursor.db"),
+        StorageOptions { cache_frames: 16 },
+        OpenMode::CreateNew,
+    )?;
+    let mut model = Contents::new();
+    let root = storage.write(|tx| {
+        let root = tx.create_tree()?;
+        for i in 0..64 {
+            let k = key(i * 2);
+            let v = value(360, rng.next());
+            tx.insert(root, &k, &v)?;
+            model.insert(k, v);
+        }
+        Ok(root)
+    })?;
+    for direction in [Direction::Forward, Direction::Reverse] {
+        let tree = storage.tree(root)?;
+        let mut scan = tree.scan(KeyBounds::all(), direction);
+        let mut last = Bound::Unbounded;
+        loop {
+            let expected = match direction {
+                Direction::Forward => model.range((last, Bound::Unbounded)).next(),
+                Direction::Reverse => model.range((Bound::Unbounded, last)).next_back(),
+            };
+            let actual = scan.next_record()?;
+            if actual.as_ref().map(|r| (r.key(), r.value()))
+                != expected.map(|(k, v)| (k.as_slice(), v.as_slice()))
+            {
+                return Err(RunError::Mismatch(format!("stale {direction:?} scan after edit")));
+            }
+            let Some(row) = actual else { break };
+            last = Bound::Excluded(row.key().to_vec());
+
+            let k = key(rng.below(128));
+            let mut tx = storage.begin()?;
+            let edit = if model.contains_key(&k) {
+                tx.delete(root, &k)?;
+                None
+            } else {
+                let v = value(480, rng.next());
+                tx.insert(root, &k, &v)?;
+                Some(v)
+            };
+            if rng.chance(3) {
+                tx.rollback()?;
+            } else {
+                tx.commit()?;
+                if let Some(v) = edit {
+                    model.insert(k, v);
+                } else {
+                    model.remove(&k);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_payload_limits(storage: &Storage) -> RunResult<()> {

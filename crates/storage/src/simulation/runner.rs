@@ -41,6 +41,7 @@ struct Stats {
     commits: u64,
     rollbacks: u64,
     savepoint_rollbacks: u64,
+    live_tree_checks: u64,
     checkpoints: u64,
     partial_checkpoints: u64,
     writebacks: u64,
@@ -59,6 +60,7 @@ impl Simulation {
         super::compatibility::check_baseline_images()?;
         super::compatibility::check_malformed_pages()?;
         oracle::check_bounded_scans()?;
+        oracle::check_interleaved_scans(seed)?;
         super::doublewrite::sweep_repair()?;
         check_outcome_retries()?;
         check_savepoint_ownership()?;
@@ -155,8 +157,28 @@ impl Simulation {
         trace.event(event, now, format_args!("client {client} {command:?}"));
         self.clients[client].ready = now + self.clients[client].delay(&command);
         let commit = matches!(command, Command::Commit).then_some(client);
+        let undo_trees = if matches!(command, Command::Rollback | Command::RollbackToSavepoint) {
+            transaction(&mut self.clients[client])?.trees.clone()
+        } else {
+            Vec::new()
+        };
         let result = self.execute_command(client, command, trace);
-        self.complete(result, commit, trace)
+        self.complete(result, commit, trace)?;
+        if self.storage.is_some() && !undo_trees.is_empty() && !self.fs.armed() {
+            // Physical reads see every uncommitted edit. Reconstruct that view
+            // independently, before a later rollback or crash can mask damage.
+            for tree in undo_trees {
+                let active = self.clients.iter().filter_map(|c| c.transaction.as_ref());
+                oracle::check_live(
+                    &self.engine()?.tree(self.roots[tree])?,
+                    tree,
+                    &self.model[tree],
+                    active.map(|tx| &tx.writes),
+                )?;
+                self.stats.live_tree_checks += 1;
+            }
+        }
+        Ok(())
     }
 
     fn next_fault(&mut self) -> Fault {
@@ -196,24 +218,39 @@ impl Simulation {
     }
 
     fn execute_command(&mut self, client: usize, command: Command, trace: &Trace) -> RunResult<()> {
+        // Simulate strict key ownership without a relational dependency.
+        // Skip a contended operation instead of blocking the event loop.
+        // Reservations survive savepoint undo, but clients may now interleave
+        // on the same leaves through splits, aborts and power losses.
+        if let Command::Get { tree, key }
+        | Command::Set { tree, key, .. }
+        | Command::Delete { tree, key } = command
+        {
+            let conflict = self.clients.iter().enumerate().any(|(i, other)| {
+                i != client
+                    && other
+                        .transaction
+                        .as_ref()
+                        .is_some_and(|tx| tx.reserved.contains(&(tree, key)))
+            });
+            let tx = transaction(&mut self.clients[client])?;
+            if conflict {
+                trace.note(format_args!("client {client} skipped busy key {tree}:{key}"));
+                tx.remaining -= 1;
+                return Ok(());
+            }
+            tx.reserved.insert((tree, key));
+        }
         match command {
             Command::Begin { trees, remaining, read_heavy } => {
-                if self
-                    .clients
-                    .iter()
-                    .filter_map(|client| client.transaction.as_ref())
-                    .any(|tx| trees.iter().any(|tree| tx.uses(*tree)))
-                {
-                    trace.note(format_args!("client {client} waiting for a tree"));
-                    self.clients[client].ready += 30;
-                    return Ok(());
-                }
                 let physical = self.engine()?.begin()?;
                 self.clients[client].transaction = Some(Transaction {
                     physical,
                     trees,
                     writes: Changes::new(),
+                    reserved: Default::default(),
                     savepoint: None,
+                    pending: None,
                     remaining,
                     read_heavy,
                 });
@@ -260,30 +297,45 @@ impl Simulation {
                 self.stats.gets += 1;
             }
             Command::Set { tree, key, len, token } => {
-                let prior = self.access(client, tree, key)?;
-                let value = workload::value(len, token);
-                let key = workload::key(key);
-                let tx = transaction(&mut self.clients[client])?;
-                let root = self.roots[tree];
-                if prior.is_some() {
-                    tx.physical.update(root, &key, &value)?;
-                } else {
-                    tx.physical.insert(root, &key, &value)?;
-                }
-                tx.writes.insert((tree, key), Some(value));
-                self.stats.sets += 1;
+                self.prepare(client, tree, key, Some((len, token)))?;
             }
             Command::Delete { tree, key } => {
-                let prior = self.access(client, tree, key)?;
+                self.prepare(client, tree, key, None)?;
+            }
+            Command::Apply { tree, key, existed, value } => {
                 let tx = transaction(&mut self.clients[client])?;
                 let key = workload::key(key);
-                if prior.is_some() {
-                    tx.physical.delete(self.roots[tree], &key)?;
+                let root = self.roots[tree];
+                let value = value.map(|(len, token)| workload::value(len, token));
+                if let Some(bytes) = &value {
+                    if existed {
+                        tx.physical.update(root, &key, bytes)?;
+                    } else {
+                        tx.physical.insert(root, &key, bytes)?;
+                    }
+                    self.stats.sets += 1;
+                } else {
+                    if existed {
+                        tx.physical.delete(root, &key)?;
+                    }
+                    self.stats.deletes += 1;
                 }
-                tx.writes.insert((tree, key), None);
-                self.stats.deletes += 1;
+                tx.writes.insert((tree, key), value);
             }
         }
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        client: usize,
+        tree: usize,
+        key: u64,
+        value: Option<(usize, u64)>,
+    ) -> RunResult<()> {
+        let existed = self.access(client, tree, key)?.is_some();
+        transaction(&mut self.clients[client])?.pending =
+            Some(Command::Apply { tree, key, existed, value });
         Ok(())
     }
 
@@ -406,13 +458,14 @@ impl Simulation {
     pub fn summary(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} gets, {} sets, {} deletes, {} commits, {} rollbacks, {} savepoint rollbacks, {} checkpoints ({} partial), {} writeback events, {} I/O calls, {} short I/O faults, {} I/O errors, {} power losses ({} during recovery), {} verified recoveries, {} interrupted commits visible and {} unchanged",
+            "{} gets, {} sets, {} deletes, {} commits, {} rollbacks, {} savepoint rollbacks, {} live tree checks after undo, {} checkpoints ({} partial), {} writeback events, {} I/O calls, {} short I/O faults, {} I/O errors, {} power losses ({} during recovery), {} verified recoveries, {} interrupted commits visible and {} unchanged",
             s.gets,
             s.sets,
             s.deletes,
             s.commits,
             s.rollbacks,
             s.savepoint_rollbacks,
+            s.live_tree_checks,
             s.checkpoints,
             s.partial_checkpoints,
             s.writebacks,
