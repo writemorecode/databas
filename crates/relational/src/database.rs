@@ -29,6 +29,11 @@ impl Database {
         Self::from_storage(Storage::create(path)?)
     }
 
+    /// Creates an isolated, volatile database with no files on disk.
+    pub fn in_memory() -> RelationalResult<Self> {
+        Self::from_storage(Storage::in_memory()?)
+    }
+
     /// Recovers and opens an existing database.
     pub fn open(path: impl AsRef<Path>) -> RelationalResult<Self> {
         Self::from_storage(Storage::open(path)?)

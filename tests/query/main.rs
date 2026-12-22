@@ -10,7 +10,7 @@ mod execute;
 mod fixture;
 
 const USAGE: &str = "\
-Usage: cargo test --test query -- [--file PATH] [--list] [--exact] [CASE ...]
+Usage: cargo test --test query -- [--disk] [--file PATH] [--list] [--exact] [CASE ...]
 
 With --file, CASE arguments select exact names in that file. Otherwise, filters
 match substrings of FILE::CASE, or full names with --exact.";
@@ -22,6 +22,7 @@ struct Options {
     exact: bool,
     list: bool,
     ignored: bool,
+    disk: bool,
 }
 
 impl Options {
@@ -35,6 +36,7 @@ impl Options {
                 "--file" if options.file.is_none() => {
                     options.file = Some(args.next().ok_or("--file requires a path")?.into());
                 }
+                "--disk" => options.disk = true,
                 "--list" => options.list = true,
                 "--exact" => options.exact = true,
                 "--ignored" => options.ignored = true,
@@ -138,7 +140,7 @@ fn run(options: &Options) -> Result<bool, String> {
     let mut failed = 0;
     for (path, case, id) in selected {
         let start = Instant::now();
-        let result = execute::run(path, &case);
+        let result = execute::run(path, &case, options.disk);
         let elapsed = start.elapsed();
         match result {
             Ok(()) => {

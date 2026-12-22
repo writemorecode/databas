@@ -47,6 +47,18 @@ impl Storage {
         Self::open_in(FileSystem::Os, path.as_ref(), StorageOptions::default(), OpenMode::CreateNew)
     }
 
+    /// Creates isolated, volatile storage, including the WAL and doublewrite file.
+    /// Each virtual file is limited to 512 MiB.
+    pub fn in_memory() -> StorageResult<Self> {
+        // The backing files already live in RAM; keep the preallocated cache small.
+        Self::open_in(
+            FileSystem::Memory(Default::default()),
+            Path::new("memory.db"),
+            StorageOptions { cache_frames: 256 },
+            OpenMode::CreateNew,
+        )
+    }
+
     /// Opens an existing storage with default options.
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
         Self::open_in(FileSystem::Os, path.as_ref(), StorageOptions::default(), OpenMode::Existing)

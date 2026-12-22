@@ -54,6 +54,34 @@ impl std::fmt::Display for SessionOutput {
     }
 }
 
+/// A stateful SQL connection. Requests share transaction state until closed.
+pub trait QueryExecutor {
+    /// Executes a request with positional parameters (empty for plain SQL).
+    fn execute<'sql>(
+        &mut self,
+        sql: &'sql str,
+        params: &[Value],
+    ) -> Result<SessionOutput, DatabaseError<'sql>>;
+
+    /// Rolls back any remaining explicit transaction and reports cleanup errors.
+    fn close(self) -> Result<(), RelationalError>;
+}
+
+// Disk and memory databases share the same SQL and transaction semantics.
+impl QueryExecutor for Session<'_> {
+    fn execute<'sql>(
+        &mut self,
+        sql: &'sql str,
+        params: &[Value],
+    ) -> Result<SessionOutput, DatabaseError<'sql>> {
+        self.execute_sql_with_params(sql, params)
+    }
+
+    fn close(self) -> Result<(), RelationalError> {
+        Session::close(self)
+    }
+}
+
 /// SQL execution context for a single database handle.
 pub struct Session<'db> {
     database: &'db Database,

@@ -222,8 +222,10 @@ The marker remains after the last foreign key is dropped. `FOREIGN` and
 ### Query execution tests
 
 Use the query fixtures for SQL execution coverage. Run them with
-`cargo test --test query`. Each named case gets a fresh database in a
-temporary directory. The runner reports elapsed time per
+`cargo test --test query`. Each named case gets a fresh in-memory database,
+including its WAL and doublewrite file. Use `cargo test --test query -- --disk`
+to run the same cases against temporary database files instead.
+The runner reports elapsed time per
 case and prints a unified diff with the fixture location and SQL on a mismatch.
 Case timing includes database creation and cleanup. The workspace test suite
 also runs these cases, and `cargo nextest run -p databas --test query` runs them

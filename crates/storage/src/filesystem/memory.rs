@@ -32,12 +32,14 @@ pub enum Operation {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "simulation")]
 pub enum Effect {
     Short { operation: Operation, limit: usize },
     Error { operation: Operation, kind: io::ErrorKind, after: bool },
     PowerLoss { after: bool },
 }
 
+#[cfg(feature = "simulation")]
 impl Effect {
     fn matches(self, op: Operation) -> bool {
         match self {
@@ -48,6 +50,7 @@ impl Effect {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "simulation")]
 pub struct Fault {
     /// Number of matching calls before the fault fires.
     pub skip: u64,
@@ -55,6 +58,7 @@ pub struct Fault {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "simulation")]
 pub struct Hit {
     pub io: u64,
     pub operation: Operation,
@@ -68,7 +72,10 @@ impl MemoryFs {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
 
+#[cfg(feature = "simulation")]
+impl MemoryFs {
     pub fn arm(&self, fault: Fault) {
         self.state().fault = Some(fault);
     }
@@ -171,7 +178,9 @@ impl MemoryFs {
     pub fn writeback_directory(&self, path: &Path) {
         self.state().persist_directory(parent(path));
     }
+}
 
+impl MemoryFs {
     pub fn open(&self, path: &Path, mode: OpenMode) -> io::Result<MemoryFile> {
         self.state().call(Operation::Open, |state, _| {
             let id = match (state.live_names.get(path).copied(), mode) {
@@ -222,13 +231,27 @@ struct State {
     durable_names: BTreeMap<PathBuf, FileId>,
     files: BTreeMap<FileId, Inode>,
     next_id: FileId,
+    #[cfg(feature = "simulation")]
     io: u64,
+    #[cfg(feature = "simulation")]
     powered_off: bool,
+    #[cfg(feature = "simulation")]
     fault: Option<Fault>,
+    #[cfg(feature = "simulation")]
     hit: Option<Hit>,
 }
 
 impl State {
+    #[cfg(not(feature = "simulation"))]
+    fn call<T>(
+        &mut self,
+        _operation: Operation,
+        action: impl FnOnce(&mut Self, usize) -> io::Result<T>,
+    ) -> io::Result<T> {
+        action(self, usize::MAX)
+    }
+
+    #[cfg(feature = "simulation")]
     fn call<T>(
         &mut self,
         operation: Operation,
@@ -349,6 +372,7 @@ struct Inode {
 }
 
 impl Inode {
+    #[cfg(feature = "simulation")]
     fn from_durable(image: Image) -> Self {
         Self { live: image.clone(), durable: image, ..Self::default() }
     }
@@ -380,6 +404,7 @@ impl Inode {
         }
     }
 
+    #[cfg(feature = "simulation")]
     fn persist_sector(&mut self, sector: usize) {
         if let Some(target) = self.durable.sectors.get_mut(sector) {
             *target = self.live.sectors[sector].clone();
@@ -518,11 +543,13 @@ fn file_offset(offset: u64) -> io::Result<usize> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::FileTooLarge))
 }
 
+#[cfg(feature = "simulation")]
 #[allow(clippy::cast_possible_truncation)] // The remainder fits in the original bound.
 fn bounded_index(choice: u64, bound: usize) -> usize {
     (choice % bound as u64) as usize
 }
 
+#[cfg(feature = "simulation")]
 impl MemoryFs {
     /// Restore immutable durable file images with their original inode identities.
     pub fn from_durable_fixture(mut archive: &[u8]) -> io::Result<Self> {

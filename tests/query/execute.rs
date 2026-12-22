@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use databas::error::DatabaseError;
 use databas::query::QueryOutput;
 use databas::relational::{Database, LockError, RelationalError, Value};
-use databas::session::{Session, SessionOutput};
+use databas::session::{QueryExecutor, Session, SessionOutput};
 use similar::TextDiff;
 
 use crate::fixture::{Action, Case, Expected, SqlResult};
@@ -15,12 +15,12 @@ use crate::fixture::{Action, Case, Expected, SqlResult};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn await_lock(
-    database: &Database,
+    is_waiting_for_lock: impl Fn(thread::ThreadId) -> Result<bool, RelationalError>,
     worker: &thread::ScopedJoinHandle<'_, ()>,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        if database.is_waiting_for_lock(worker.thread().id()).map_err(|e| e.to_string())? {
+        if is_waiting_for_lock(worker.thread().id()).map_err(|e| e.to_string())? {
             return Ok(true);
         }
         if worker.is_finished() {
@@ -33,11 +33,32 @@ fn await_lock(
     }
 }
 
-pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
-    let dir =
-        tempfile::tempdir().map_err(|error| format!("creating temporary directory: {error}"))?;
-    let database = Database::create(dir.path().join("query.db"))
-        .map_err(|error| format!("creating temporary database: {error}"))?;
+pub fn run(path: &Path, case: &Case<'_>, disk: bool) -> Result<(), String> {
+    let dir;
+    let database = if disk {
+        dir = tempfile::tempdir()
+            .map_err(|error| format!("creating temporary directory: {error}"))?;
+        Database::create(dir.path().join("query.db"))
+    } else {
+        Database::in_memory()
+    }
+    .map_err(|error| format!("creating database: {error}"))?;
+    run_steps(
+        path,
+        case,
+        || Session::new(&database),
+        || database.stop(),
+        |id| database.is_waiting_for_lock(id),
+    )
+}
+
+fn run_steps<E: QueryExecutor + Send>(
+    path: &Path,
+    case: &Case<'_>,
+    connect: impl Fn() -> E,
+    stop: impl Fn() -> Result<(), RelationalError>,
+    is_waiting_for_lock: impl Fn(thread::ThreadId) -> Result<bool, RelationalError>,
+) -> Result<(), String> {
     let mut sessions = BTreeMap::new();
     let mut saved = BTreeMap::new();
 
@@ -51,11 +72,9 @@ pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
         let result = case.steps.iter().try_for_each(|step| {
             let mut run = || match &step.action {
                 Action::Sql { session: name, sql, params, result } => {
-                    let mut session =
-                        sessions.remove(name).unwrap_or_else(|| Session::new(&database));
+                    let mut session = sessions.remove(name).unwrap_or_else(&connect);
                     let execute = move || {
-                        let output = session
-                            .execute_sql_with_params(sql, params.as_deref().unwrap_or_default());
+                        let output = session.execute(sql, params.as_deref().unwrap_or_default());
                         (session, output)
                     };
                     let (session, output) = if concurrent || matches!(result, SqlResult::Wait) {
@@ -64,7 +83,7 @@ pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
                             let _ = send.send(execute());
                         });
                         if matches!(result, SqlResult::Wait)
-                            && await_lock(&database, &worker)
+                            && await_lock(&is_waiting_for_lock, &worker)
                                 .map_err(|e| format!("{name}: {sql}\n{e}"))?
                         {
                             pending.insert(*name, receive);
@@ -111,13 +130,13 @@ pub fn run(path: &Path, case: &Case<'_>) -> Result<(), String> {
                     .remove(name)
                     .ok_or_else(|| format!("no saved result named {name}"))
                     .and_then(|output| compare(expected, Ok(&output))),
-                Action::Stop => database.stop().map_err(|error| error.to_string()),
+                Action::Stop => stop().map_err(|error| error.to_string()),
             };
             run().map_err(|error| format!("{}:{}\n{error}", path.display(), step.line))
         });
         if result.is_err() {
             // Wake blocked workers before the scope joins them.
-            let _ = database.stop();
+            let _ = stop();
         }
         result
     });
