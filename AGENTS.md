@@ -14,6 +14,10 @@ Databas is an educational relational database in a Rust 2024 workspace. Use the 
 
 Binaries live in `src/bin/`, including the `tpc-c` stress runner. See the [benchmark instructions](README.md#tpc-c-derived-stress-benchmark) for reproducible runs.
 
+## Documentation
+
+Do not modify `README.md` or create new Markdown files for documentation.
+
 ## Development checks
 
 ```sh
@@ -46,4 +50,4 @@ For a quick deterministic simulator run, use `--events N` instead of `--duration
 
 - Follow `rustfmt.toml` and the workspace Clippy lints in `Cargo.toml`. Use typed errors and propagate `Result` rather than introducing `unwrap`, `expect`, or panics in production paths. Use checked conversions rather than lossy casts.
 - Keep SQL semantics out of storage and transport concerns out of the query crate. When adding SQL syntax, cover parsing and end-to-end behavior; put constraint enforcement in the relational layer so it applies to non-SQL callers too.
-- Treat page, WAL, doublewrite, catalog, and protocol layouts as compatibility surfaces. For changes that affect them, document compatibility and recovery implications and update the relevant [README guidance](README.md#database-file-format).
+- Treat page, WAL, doublewrite, catalog, and protocol layouts as compatibility surfaces. For changes that affect them, describe compatibility and recovery implications in your change summary. See the [database file format guidance](README.md#database-file-format) for context.
