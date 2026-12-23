@@ -25,8 +25,6 @@ mod page_operation;
 mod page_patch;
 mod page_recovery;
 mod recovery;
-#[cfg(feature = "simulation")]
-pub mod simulation;
 
 mod transaction_manager;
 

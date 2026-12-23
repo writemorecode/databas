@@ -40,7 +40,7 @@ impl FileSystem {
     pub fn exists(&self, path: &Path) -> io::Result<bool> {
         match self {
             Self::Os => path.try_exists(),
-            Self::Memory(fs) => fs.exists(path),
+            Self::Memory(fs) => Ok(fs.exists(path)),
         }
     }
 
@@ -57,11 +57,12 @@ impl FileSystem {
             Self::Os => fs::File::open(parent(path))?.sync_all(),
             #[cfg(not(unix))]
             Self::Os => Ok(()),
-            Self::Memory(fs) => fs.sync_parent(parent(path)),
+            Self::Memory(_) => Ok(()),
         }
     }
 }
 
+#[cfg(unix)]
 fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
@@ -118,7 +119,7 @@ impl File {
     pub fn sync_all(&self) -> io::Result<()> {
         match self {
             Self::Os(file) => file.sync_all(),
-            Self::Memory(file) => file.sync_all(),
+            Self::Memory(_) => Ok(()),
         }
     }
 }

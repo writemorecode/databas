@@ -289,8 +289,6 @@ impl TreeWriter {
             let mut parent_maximum = None;
             let mut retired = None;
             let mut parent_empty = false;
-            #[cfg(feature = "simulation")]
-            let incoming_split = matches!(change, Change::Split { .. });
             let rewrite = match change {
                 Change::Split { pages, maximum } => {
                     let left = SeparatedChild { page: child, separator: pages.separator };
@@ -367,10 +365,6 @@ impl TreeWriter {
                     Change::Empty
                 }
             } else if rewrite && !Self::interior_children_fit(&children.separated) {
-                #[cfg(feature = "simulation")]
-                if !incoming_split {
-                    self.page_cache.note_separator_growth();
-                }
                 Change::Split {
                     pages: self.split_existing_interior_page(parent, &children, &mut overflow)?,
                     maximum: parent_maximum,

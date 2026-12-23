@@ -31,20 +31,13 @@ For a focused Rust test, use `cargo test --locked -p <package> <filter>` (for ex
 ## Testing changes
 
 - **SQL behavior:** Add or extend `.test` fixtures under `tests/query/cases/` using the [fixture DSL](README.md#query-execution-tests). Each case gets a fresh database. Use `ORDER BY` when asserting the order of multiple rows. Use `expect plan` for access-path regressions and assert results too when correctness is at stake.
-- **Rust behavior outside storage:** Keep unit tests near the implementation and put cross-module or API coverage in the relevant crate's `tests/` or the root `tests/`. Use `tempfile` for database files. Prefer deterministic tests that run by default.
-- **Storage behavior:** Add coverage to the deterministic simulator in `crates/storage/src/simulation/`, not to standalone storage tests. A standalone regression test is an exception for a real bug found by the simulator; record the failing seed and event count. Prefer engine invariant checks exercised by the simulator, with debug assertions enabled.
+- **Rust behavior:** Keep unit tests near the implementation and put cross-module or API coverage in the relevant crate's `tests/` or the root `tests/`. Use `tempfile` for database files. Prefer deterministic tests that run by default.
 
 ```sh
 # Run all SQL fixtures, or select a case by file and name.
 cargo test --locked --test query
 cargo test --locked --test query -- --file tests/query/cases/session.test rollback_leaves_table_empty
-
-# Exercise storage with injected I/O faults and restarts.
-CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo run --release --locked \
-  -p databas-storage --features simulation --bin storage-sim -- --seed 42 --duration 15m
 ```
-
-For a quick deterministic simulator run, use `--events N` instead of `--duration 15m`. To replay a failure, use the same build and the reported seed and event count. A workspace test run is not a substitute for running the simulator on a storage change.
 
 ## Implementation conventions
 

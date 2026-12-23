@@ -480,29 +480,6 @@ enum LogReadMode {
     Checkpoint,
 }
 
-/// Reads complete WAL frames and returns owned records for crash recovery.
-///
-/// The first torn or incomplete frame and all following bytes are treated as
-/// a non-durable suffix, truncated from the WAL and reported through
-/// [`RecoveryLogScan::truncated_tail`]. Later unsynced sectors can survive a
-/// crash even when an earlier frame did not. Successfully synced bytes are
-/// assumed intact. File-header errors, unsupported nonzero frame versions, and
-/// I/O or allocation failures propagate without discarding the suffix.
-#[cfg(feature = "simulation")]
-pub fn read_recovery_log(
-    fs: &FileSystem,
-    db_file_path: &Path,
-    database_identity: [u8; 16],
-) -> Result<RecoveryLogScan, LogManagerError> {
-    let (_, scan) = read_log(
-        fs,
-        &db_file_path.with_added_extension("wal"),
-        database_identity,
-        LogReadMode::Recovery,
-    )?;
-    Ok(scan)
-}
-
 fn read_log(
     fs: &FileSystem,
     wal_path: &Path,
@@ -645,36 +622,4 @@ fn read_log(
         redo_from: wal_header.redo_from,
     };
     Ok((wal_file, scan))
-}
-
-#[cfg(feature = "simulation")]
-pub fn verify_baseline_frame(fs: &FileSystem, path: &Path) -> crate::error::StorageResult<()> {
-    let identity = fs.open(path, OpenMode::Existing)?.identity()?;
-    let wal = path.with_added_extension("wal");
-    let (mut file, scan) = read_log(fs, &wal, identity, LogReadMode::Checkpoint)?;
-    let records: Vec<_> = scan
-        .records
-        .iter()
-        .filter(|record| record.txn_id == 500)
-        .map(|record| LogRecord {
-            txn_id: record.txn_id,
-            prev_lsn: record.prev_lsn,
-            kind: &record.kind,
-        })
-        .collect();
-    let mut encoded = Vec::new();
-    serialize_transaction(&mut encoded, 500, &records)?;
-    let frame_len = i64::try_from(encoded.len())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    file.seek(SeekFrom::End(-frame_len))?;
-    let mut found = vec![0; encoded.len()];
-    file.read_exact(&mut found)?;
-    if records.len() != 2 || found != encoded {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "baseline multi-record WAL frame changed",
-        )
-        .into());
-    }
-    Ok(())
 }

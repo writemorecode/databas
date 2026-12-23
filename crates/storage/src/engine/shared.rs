@@ -101,15 +101,6 @@ impl Shared {
         allocator.validate_bounds(disk.page_count())
     }
 
-    #[cfg(feature = "simulation")]
-    pub fn simulation_allocated_pages(&self) -> StorageResult<Vec<PageId>> {
-        let allocator = self.allocator()?;
-        let disk = self.disk()?;
-        Ok((1..disk.page_count())
-            .filter(|&id| !PageAllocator::is_metadata(id) && allocator.is_allocated(id))
-            .collect())
-    }
-
     pub fn new_page(&self, txn_id: TxnId, kind: PageInitKind) -> StorageResult<(PageId, Lsn)> {
         let mut journal = self.journal()?;
         let Journal { transactions, log } = &mut *journal;
