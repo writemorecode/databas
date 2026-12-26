@@ -20,6 +20,42 @@ type Sector = [u8; SECTOR_SIZE];
 pub struct MemoryFs(Arc<Mutex<State>>);
 
 impl MemoryFs {
+    /// Ordinary ephemeral databases need no second copy. The simulator opts
+    /// into a stable image, including a separately persisted directory.
+    pub(crate) fn simulated() -> Self {
+        let fs = Self::default();
+        fs.state().durable = Some(Durable::default());
+        fs
+    }
+
+    pub(crate) fn sync_parent(&self, path: &Path) {
+        let mut state = self.state();
+        let State { names, durable, .. } = &mut *state;
+        if let Some(stable) = durable {
+            stable.names.retain(|name, _| name.parent() != path.parent());
+            for (name, id) in names.iter().filter(|(name, _)| name.parent() == path.parent()) {
+                stable.names.insert(name.clone(), *id);
+            }
+            stable
+                .images
+                .retain(|id, _| names.values().chain(stable.names.values()).any(|n| n == id));
+        }
+    }
+
+    /// Fork after power loss: no volatile data, open descriptors or locks.
+    pub(crate) fn restart(&self) -> Self {
+        let state = self.state();
+        let stable = state.durable.clone().unwrap_or_default();
+        let mut next =
+            State { names: stable.names.clone(), next_id: state.next_id, ..State::default() };
+        for id in stable.names.values() {
+            let image = stable.images.get(id).cloned().unwrap_or_default();
+            next.files.insert(*id, Inode { image, ..Inode::default() });
+        }
+        next.durable = Some(stable);
+        Self(Arc::new(Mutex::new(next)))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -59,8 +95,15 @@ impl MemoryFs {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct Durable {
+    names: BTreeMap<PathBuf, FileId>,
+    images: BTreeMap<FileId, Image>,
+}
+
 #[derive(Debug, Default)]
 struct State {
+    durable: Option<Durable>,
     names: BTreeMap<PathBuf, FileId>,
     files: BTreeMap<FileId, Inode>,
     next_id: FileId,
@@ -77,7 +120,7 @@ impl State {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Image {
     len: usize,
     sectors: Vec<Option<Box<Sector>>>,
@@ -153,6 +196,30 @@ pub struct MemoryFile {
 }
 
 impl MemoryFile {
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        let mut state = self.fs.state();
+        let State { files, durable, .. } = &mut *state;
+        if let Some(stable) = durable {
+            let file = files.get(&self.id).ok_or(io::ErrorKind::NotFound)?;
+            stable.images.insert(self.id, file.image.clone());
+        }
+        Ok(())
+    }
+
+    // Persist only the written prefix, even if a subsequent sync never runs.
+    pub(crate) fn tear(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let start = file_offset(offset)?;
+        file_offset(offset.saturating_add(bytes.len() as u64))?;
+        let mut state = self.fs.state();
+        if let Some(stable) = &mut state.durable {
+            let image = stable.images.entry(self.id).or_default();
+            let mut torn = Inode { image: std::mem::take(image), ..Inode::default() };
+            torn.write(start, bytes);
+            *image = torn.image;
+        }
+        Ok(())
+    }
+
     pub fn identity(&self) -> [u8; 16] {
         let mut identity = [0; 16];
         identity[8..].copy_from_slice(&self.id.to_le_bytes());
