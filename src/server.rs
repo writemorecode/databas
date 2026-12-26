@@ -142,7 +142,7 @@ impl Server {
             if checkpoint_shutdown.stopped.load(Ordering::Acquire) {
                 return;
             }
-            if let Err(error) = database.checkpoint() {
+            if let Err(error) = futures::executor::block_on(database.checkpoint()) {
                 checkpoint_shutdown.stop();
                 let _ = failures.send(error);
             }
@@ -321,7 +321,7 @@ fn handle_connection(
 
     let mut session = Session::new(database);
     let result = handle_queries(stream, &mut session, shutdown);
-    let cleanup = session.close();
+    let cleanup = futures::executor::block_on(session.close());
     // Preserve the original critical failure, but never hide failed cleanup
     // behind an ordinary disconnect, malformed frame, or socket timeout.
     if matches!(result, Err(ConnectionError::Storage(_))) {
@@ -390,7 +390,7 @@ fn handle_queries(
         if shutdown.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        match session.execute_sql_with_params(sql, &params) {
+        match futures::executor::block_on(session.execute_sql_with_params(sql, &params)) {
             Ok(SessionOutput::Statement(output)) => send_output(stream, output)?,
             Ok(SessionOutput::CommandOk) => {
                 protocol::write_frame(stream, COMPLETE, &[COMPLETE_COMMAND_OK])?;
@@ -560,7 +560,8 @@ mod tests {
     #[test]
     fn supervisor_detects_panicked_worker_with_a_full_queue() {
         let dir = tempdir().unwrap();
-        let database = Database::create(dir.path().join("panic.db")).unwrap();
+        let database =
+            futures::executor::block_on(Database::create(dir.path().join("panic.db"))).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = Server::new(listener, database, "main").unwrap();
@@ -630,12 +631,12 @@ mod tests {
         let (address_sender, address_receiver) = mpsc::sync_channel(1);
 
         let server_thread = thread::spawn(move || {
-            let database = Database::create(server_path).unwrap();
+            let database = futures::executor::block_on(Database::create(server_path)).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             address_sender.send(listener.local_addr().unwrap()).unwrap();
             let server = Server::new(listener, database, "main").unwrap();
             server.serve_one().unwrap();
-            server.database.flush().unwrap();
+            futures::executor::block_on(server.database.flush()).unwrap();
         });
 
         let address = address_receiver.recv().unwrap();
@@ -730,16 +731,17 @@ mod tests {
         drop(client);
         server_thread.join().unwrap();
 
-        let reopened = Database::open(&path).unwrap();
+        let reopened = futures::executor::block_on(Database::open(&path)).unwrap();
         let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) =
-            Session::new(&reopened).execute_sql(sales_sql).unwrap()
+            futures::executor::block_on(Session::new(&reopened).execute_sql(sales_sql)).unwrap()
         else {
             panic!("expected rows from SELECT");
         };
         assert_eq!(rows.into_iter().collect::<Result<Vec<_>, _>>().unwrap(), vec![sale]);
-        let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) =
-            Session::new(&reopened).execute_sql("SELECT name FROM items WHERE id == 2;").unwrap()
-        else {
+        let SessionOutput::Statement(QueryOutput::Rows { rows, .. }) = futures::executor::block_on(
+            Session::new(&reopened).execute_sql("SELECT name FROM items WHERE id == 2;"),
+        )
+        .unwrap() else {
             panic!("expected rows from SELECT");
         };
         let values = rows.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
@@ -749,7 +751,8 @@ mod tests {
     #[test]
     fn client_binds_typed_params_without_changing_transaction_state_on_mismatch() {
         let dir = tempdir().unwrap();
-        let database = Database::create(dir.path().join("params.db")).unwrap();
+        let database =
+            futures::executor::block_on(Database::create(dir.path().join("params.db"))).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = Server::new(listener, database, "main").unwrap();
@@ -800,7 +803,7 @@ mod tests {
         let (address_sender, address_receiver) = mpsc::sync_channel(1);
 
         let server_thread = thread::spawn(move || {
-            let database = Database::create(path).unwrap();
+            let database = futures::executor::block_on(Database::create(path)).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             address_sender.send(listener.local_addr().unwrap()).unwrap();
             let server = Server::new(listener, database, "main").unwrap();

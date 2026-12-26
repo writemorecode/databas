@@ -10,20 +10,23 @@
 //!     StatementTransactionMode as Mode, TupleSchema, Value,
 //! };
 //!
-//! let db = Database::open_or_create("example.db")?;
-//! let table = db.transact(Mode::Ddl, &[], |s| {
+//! use futures::TryStreamExt;
+//! # async fn example() -> Result<(), RelationalError> {
+//! let db = Database::open_or_create("example.db").await?;
+//! let table = db.transact(Mode::Ddl, &[], async |s| {
 //!     s.create_table("items", TupleSchema { columns: vec![ColumnSchema {
 //!         name: "id".into(), data_type: DataType::Integer,
 //!         nullable: false, primary_key: true,
-//!     }] })
-//! })?;
+//!     }] }).await
+//! }).await?;
 //! let access = [(table.table_id.into(), LockMode::Exclusive)];
-//! let rows = db.transact(Mode::Ordinary, &access, |s| {
-//!     s.insert(&table, &[Value::Integer(7)])?;
-//!     s.table_scan(&table, Default::default(), ScanDirection::Forward)?.collect::<Result<Vec<_>, _>>()
-//! })?;
+//! let rows = db.transact(Mode::Ordinary, &access, async |s| {
+//!     s.insert(&table, &[Value::Integer(7)]).await?;
+//!     s.table_scan(&table, Default::default(), ScanDirection::Forward).await?.try_collect::<Vec<_>>().await
+//! }).await?;
 //! assert_eq!(rows[0].values, [Value::Integer(7)]);
-//! # Ok::<(), RelationalError>(())
+//! # Ok(())
+//! # }
 //! ```
 
 mod catalog;

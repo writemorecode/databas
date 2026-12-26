@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 databas-relational = { path = "../relational" }
 databas-sql-parser = { path = "../sql-parser" }
+futures = "0.3.34"
 thiserror = "2.0.18"
 
 [lints]

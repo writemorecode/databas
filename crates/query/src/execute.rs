@@ -1,5 +1,6 @@
 //! Execute a compiled statement within its relational savepoint and lock scope.
 
+use futures::{Stream, StreamExt, future, stream};
 use std::cmp::Ordering as Cmp;
 
 use crate::expression::{Expr, sort_compare};
@@ -15,9 +16,9 @@ mod scan;
 
 type Result<T> = std::result::Result<T, ExecutorError>;
 
-pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
+pub async fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
     match plan {
-        Plan::Select(query) => select(query, statement),
+        Plan::Select(query) => select(query, statement).await,
         Plan::Explain(text) => Ok(QueryOutput::Explain(text)),
         Plan::Insert { table, columns, rows } => {
             let count = rows.len() as u64;
@@ -26,12 +27,12 @@ pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
                 for (&slot, value) in columns.iter().zip(row) {
                     values[slot] = value;
                 }
-                statement.insert(&table, &values)?;
+                statement.insert(&table, &values).await?;
             }
             Ok(QueryOutput::RowsAffected(count))
         }
         Plan::Mutate { table, input, mutation } => {
-            mutate(&table, input.as_ref(), mutation, statement)
+            mutate(&table, input.as_ref(), mutation, statement).await
         }
         Plan::Schema(change) => {
             match change {
@@ -39,69 +40,68 @@ pub fn run(plan: Plan, statement: &mut Statement<'_>) -> Result<QueryOutput> {
                     let columns = primary_key
                         .as_ref()
                         .map(|columns| columns.iter().map(String::as_str).collect::<Vec<_>>());
-                    statement.create_table_with_keys(
-                        &name,
-                        schema,
-                        columns.as_deref(),
-                        &foreign_keys,
-                    )?;
+                    statement
+                        .create_table_with_keys(&name, schema, columns.as_deref(), &foreign_keys)
+                        .await?;
                 }
                 SchemaChange::CreateIndex { name, table, columns, unique } => {
                     let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
                     if unique {
-                        statement.create_unique_index(&name, &table, &columns)?;
+                        statement.create_unique_index(&name, &table, &columns).await?;
                     } else {
-                        statement.create_index(&name, &table, &columns)?;
+                        statement.create_index(&name, &table, &columns).await?;
                     }
                 }
-                SchemaChange::DropTable(name) => statement.drop_table(&name)?,
-                SchemaChange::DropIndex(name) => statement.drop_index(&name)?,
+                SchemaChange::DropTable(name) => statement.drop_table(&name).await?,
+                SchemaChange::DropIndex(name) => statement.drop_index(&name).await?,
             }
             Ok(QueryOutput::SchemaAffected)
         }
     }
 }
 
-fn select(query: Select, statement: &Statement<'_>) -> Result<QueryOutput> {
+async fn select(query: Select, statement: &Statement<'_>) -> Result<QueryOutput> {
     let rows = match &query.source {
-        Source::Empty => select_rows(std::iter::empty(), &query)?,
-        Source::OneRow => select_rows(std::iter::once(Ok(Vec::new())), &query)?,
+        Source::Empty => select_rows(stream::empty(), &query).await?,
+        Source::OneRow => select_rows(stream::iter([Ok(Vec::new())]), &query).await?,
         Source::From { table, access, joins } => {
-            let rows = scan::open_access(statement, table, access)?.map(|row| Ok(row?.values));
+            let rows =
+                scan::open_access(statement, table, access).await?.map(|row| Ok(row?.values));
             if joins.is_empty() {
-                select_rows(rows, &query)?
+                select_rows(rows, &query).await?
             } else {
-                select_rows(join::apply(statement, rows, joins), &query)?
+                select_rows(join::apply(statement, rows, joins), &query).await?
             }
         }
     };
     Ok(QueryOutput::Rows { columns: query.columns, rows })
 }
 
-fn select_rows(
-    rows: impl Iterator<Item = Result<Vec<Value>>>,
+async fn select_rows(
+    rows: impl Stream<Item = Result<Vec<Value>>>,
     query: &Select,
 ) -> Result<Vec<Result<Vec<Value>>>> {
     let rows = filter(rows, query.predicate.as_ref(), Vec::as_slice);
     if let Some(aggregation) = &query.aggregation {
-        let rows = aggregate::apply(rows, aggregation)?;
-        order_project(rows.into_iter().map(Ok), query)
+        let rows = aggregate::apply(rows, aggregation).await?;
+        order_project(stream::iter(rows.into_iter().map(Ok)), query).await
     } else {
-        order_project(rows, query)
+        order_project(rows, query).await
     }
 }
 
-fn order_project(
-    rows: impl Iterator<Item = Result<Vec<Value>>>,
+async fn order_project(
+    rows: impl Stream<Item = Result<Vec<Value>>>,
     query: &Select,
 ) -> Result<Vec<Result<Vec<Value>>>> {
     if query.sort.is_empty() {
-        Ok(project_window(rows, query))
+        Ok(project_window(rows, query).await)
     } else {
         // A sort must consume its input, including errors, before returning
         // any rows. Projection errors, by contrast, stay in the output stream.
         let mut sorted = Vec::new();
-        for row in rows {
+        futures::pin_mut!(rows);
+        while let Some(row) = rows.next().await {
             let row = row?;
             for term in &query.sort {
                 term.column.read(&row)?;
@@ -109,7 +109,7 @@ fn order_project(
             sorted.push(row);
         }
         sorted.sort_unstable_by(|a, b| compare_rows(a, b, &query.sort));
-        Ok(project_window(sorted.into_iter().map(Ok), query))
+        Ok(project_window(stream::iter(sorted.into_iter().map(Ok)), query).await)
     }
 }
 
@@ -128,51 +128,47 @@ fn compare_rows(a: &[Value], b: &[Value], terms: &[SortTerm]) -> Cmp {
     Cmp::Equal
 }
 
-fn project_window(
-    rows: impl Iterator<Item = Result<Vec<Value>>>,
+async fn project_window(
+    rows: impl Stream<Item = Result<Vec<Value>>>,
     query: &Select,
 ) -> Vec<Result<Vec<Value>>> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut rows = rows
-        .map(|row| {
-            let row = row?;
-            match &query.projection {
-                Some(expressions) => {
-                    expressions.iter().map(|expr| Ok(expr.eval(&row)?.into_owned())).collect()
-                }
-                None => Ok(row),
-            }
-        })
-        .filter(|row: &Result<Vec<Value>>| {
-            !query.distinct
-                || match row {
-                    Ok(row) => seen.insert(key::Key(row.clone())),
-                    // Errors are observations, not set values: never deduplicate them.
-                    Err(_) => true,
-                }
-        });
-    // OFFSET must not hide a failure, even in a discarded row. Such a failure
-    // consumes one offset slot and one slot of the output limit.
     let mut offset = query.offset;
-    let rows = std::iter::from_fn(move || {
-        while offset > 0 {
+    let limit = query.limit.map_or(usize::MAX, |limit| limit as usize);
+    let mut output = Vec::new();
+    futures::pin_mut!(rows);
+    while output.len() < limit {
+        let Some(row) = rows.next().await else { break };
+        let row = row.and_then(|row| match &query.projection {
+            Some(expressions) => {
+                expressions.iter().map(|expr| Ok(expr.eval(&row)?.into_owned())).collect()
+            }
+            None => Ok(row),
+        });
+        if query.distinct
+            && let Ok(row) = &row
+            && !seen.insert(key::Key(row.clone()))
+        {
+            continue;
+        }
+        // OFFSET discards values, not errors. A skipped error also uses a limit slot.
+        if offset > 0 {
             offset -= 1;
-            let row = rows.next()?;
-            if row.is_err() {
-                return Some(row);
+            if row.is_ok() {
+                continue;
             }
         }
-        rows.next()
-    });
-    rows.take(query.limit.map_or(usize::MAX, |limit| limit as usize)).collect()
+        output.push(row);
+    }
+    output
 }
 
 fn filter<'a, T: 'a>(
-    rows: impl Iterator<Item = Result<T>> + 'a,
+    rows: impl Stream<Item = Result<T>> + 'a,
     predicate: Option<&'a Expr>,
     slots: impl Fn(&T) -> &[Value] + 'a,
-) -> impl Iterator<Item = Result<T>> + 'a {
-    rows.filter_map(move |row| {
+) -> impl Stream<Item = Result<T>> + 'a {
+    rows.map(move |row| {
         let Some(predicate) = predicate else { return Some(row) };
         let row = match row {
             Ok(row) => row,
@@ -187,47 +183,40 @@ fn filter<'a, T: 'a>(
             Err(error) => Some(Err(error)),
         }
     })
+    .filter_map(future::ready)
 }
 
-fn mutate(
+async fn mutate(
     table: &TableSchema,
     input: Option<&MutationInput>,
     mutation: Mutation,
     statement: &Statement<'_>,
 ) -> Result<QueryOutput> {
     let Some(input) = input else { return Ok(QueryOutput::RowsAffected(0)) };
-    let mut scan = scan::open_access(statement, table, &input.access)?;
-    let mut ordered = matches!(input.access, Access::Secondary { .. }).then(|| {
-        let mut candidates = scan.by_ref().collect::<Vec<_>>();
-        // Evaluate mutations in the same row order as the table scan, even
-        // if the lookup index sorts them differently. A cursor failure has
-        // no row key and remains last (the cursor is exhausted after it).
+    let mut candidates =
+        scan::open_access(statement, table, &input.access).await?.collect::<Vec<_>>().await;
+    if matches!(input.access, Access::Secondary { .. }) {
         candidates.sort_unstable_by(|a, b| match (a, b) {
             (Ok(a), Ok(b)) => a.locator.cmp(&b.locator),
             (Ok(_), Err(_)) => Cmp::Less,
             (Err(_), Ok(_)) => Cmp::Greater,
             (Err(_), Err(_)) => Cmp::Equal,
         });
-        candidates.into_iter()
-    });
-    let rows = std::iter::from_fn(move || match &mut ordered {
-        Some(rows) => rows.next(),
-        None => scan.next(),
-    });
-    let rows = filter(rows, input.predicate.as_ref(), |row| &row.values);
+    }
+    let rows = filter(stream::iter(candidates), input.predicate.as_ref(), |row| &row.values);
     // Release the scan before writing. Retain row errors in primary-key order
     // so a later predicate failure does not mask an earlier mutation error.
     let count = match mutation {
         Mutation::Delete => {
-            let locators = rows.map(|row| row.map(|row| row.locator)).collect::<Vec<_>>();
+            let locators = rows.map(|row| row.map(|row| row.locator)).collect::<Vec<_>>().await;
             let count = locators.len();
             for locator in locators {
-                statement.delete_row(table, &locator?)?;
+                statement.delete_row(table, &locator?).await?;
             }
             count
         }
         Mutation::Update(assignments) => {
-            let rows = rows.collect::<Vec<_>>();
+            let rows = rows.collect::<Vec<_>>().await;
             let count = rows.len();
             let mut replacements = Vec::with_capacity(assignments.len());
             for row in rows {
@@ -246,7 +235,7 @@ fn mutate(
                     }
                     replacements.push((column.slot, value));
                 }
-                statement.update_row_columns(table, &locator, &replacements)?;
+                statement.update_row_columns(table, &locator, &replacements).await?;
                 replacements.clear();
             }
             count

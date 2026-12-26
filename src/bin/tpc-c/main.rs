@@ -208,12 +208,13 @@ fn load_command(path: &std::path::Path, mut args: impl Iterator<Item = OsString>
         return Err(BenchError::new("--warehouses must be positive"));
     }
     let started = Instant::now();
-    let db = Database::create(path)
+    let db = futures::executor::block_on(Database::create(path))
         .map_err(|error| BenchError::new(format!("create {}: {error}", path.display())))?;
     let mut session = Session::new(&db);
     load::load(&mut session, Scale::new(warehouses, smoke), &mut Rng(seed))?;
-    session.close().map_err(|error| BenchError::new(format!("close loader session: {error}")))?;
-    db.checkpoint()
+    futures::executor::block_on(session.close())
+        .map_err(|error| BenchError::new(format!("close loader session: {error}")))?;
+    futures::executor::block_on(db.checkpoint())
         .map_err(|error| BenchError::new(format!("checkpoint loaded database: {error}")))?;
     println!(
         "loaded {} ({warehouses} warehouses; seed {seed}) in {:.2}s",

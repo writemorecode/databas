@@ -24,7 +24,7 @@ impl<'a> DataRedo<'a> {
         Self { records, pages: HashMap::new() }
     }
 
-    pub(super) fn initialize(
+    pub(super) async fn initialize(
         &mut self,
         disk: &mut PageFile,
         page_id: PageId,
@@ -32,14 +32,14 @@ impl<'a> DataRedo<'a> {
         kind: PageInitKind,
     ) -> StorageResult<()> {
         let target = PageRecovery { incarnation: lsn, lsn };
-        if self.needs_redo(disk, page_id, target, true)? {
-            disk.write_page(page_id, &kind.image(lsn))?;
+        if self.needs_redo(disk, page_id, target, true).await? {
+            disk.write_page(page_id, &kind.image(lsn)).await?;
             self.pages.insert(page_id, target);
         }
         Ok(())
     }
 
-    pub(super) fn replay(
+    pub(super) async fn replay(
         &mut self,
         disk: &mut PageFile,
         page_id: PageId,
@@ -55,9 +55,9 @@ impl<'a> DataRedo<'a> {
         {
             return Err(invalid_metadata(page_id, PageRecovery { lsn: before, ..target }));
         }
-        if self.needs_redo(disk, page_id, target, false)? {
+        if self.needs_redo(disk, page_id, target, false).await? {
             let mut image = [0; PAGE_SIZE];
-            disk.read_page(page_id, &mut image)?;
+            disk.read_page(page_id, &mut image).await?;
             let current = validate_data(page_id, &image)?;
             if let Some((before_lsn, undo)) = baseline
                 && (current.lsn != before_lsn
@@ -72,13 +72,13 @@ impl<'a> DataRedo<'a> {
                 ));
             }
             apply_operation(page_id, &mut image, target, redo)?;
-            disk.write_page(page_id, &image)?;
+            disk.write_page(page_id, &image).await?;
             self.pages.insert(page_id, target);
         }
         Ok(())
     }
 
-    fn needs_redo(
+    async fn needs_redo(
         &mut self,
         disk: &mut PageFile,
         page_id: PageId,
@@ -89,7 +89,7 @@ impl<'a> DataRedo<'a> {
             Some(*current)
         } else {
             let mut image = [0; PAGE_SIZE];
-            match disk.read_page(page_id, &mut image) {
+            match disk.read_page(page_id, &mut image).await {
                 Ok(()) if initializing && image.iter().all(|byte| *byte == 0) => None,
                 // A durable initializer can reconstruct this page without
                 // interpreting any bytes from the former owner or a hole.

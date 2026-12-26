@@ -56,13 +56,13 @@ pub enum RowChange<'a> {
     Delete,
 }
 
-pub fn change_row(
+pub async fn change_row(
     catalog: Catalog<'_>,
     table: &TableMeta,
     indexes: &[IndexMeta],
     key: &[u8],
     change: RowChange<'_>,
-    mut reserve: impl FnMut(&IndexSchema, &[u8]) -> RelationalResult<()>,
+    mut reserve: impl AsyncFnMut(&IndexSchema, &[u8]) -> RelationalResult<()>,
 ) -> RelationalResult<()> {
     let transaction = catalog.transaction()?;
     let values = match change {
@@ -74,8 +74,10 @@ pub fn change_row(
     // entries. This also handles rows changed earlier in this statement.
     let old_keys = if !indexes.is_empty() && !matches!(change, RowChange::Insert(_)) {
         let old = transaction
-            .tree(table.root)?
-            .get(key)?
+            .tree(table.root)
+            .await?
+            .get(key)
+            .await?
             .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
         let refs = record_refs(&table.schema, key, old.value())?;
         indexes
@@ -103,7 +105,7 @@ pub fn change_row(
             let mut keys = [old, new.as_ref()];
             keys.sort_unstable();
             for entry in keys.into_iter().flatten() {
-                reserve(&index.schema, entry)?;
+                reserve(&index.schema, entry).await?;
             }
         }
         entries.push((index, old, new));
@@ -111,48 +113,48 @@ pub fn change_row(
     if matches!(change, RowChange::Insert(_))
         && let Some(bytes) = &encoded
     {
-        transaction.insert(table.root, key, bytes)?;
+        transaction.insert(table.root, key, bytes).await?;
     }
     for (index, old, new) in entries {
         if let Some(old) = old {
             if new.as_ref() == Some(old) {
-                if transaction.tree(index.root)?.get(old)?.is_none() {
+                if transaction.tree(index.root).await?.get(old).await?.is_none() {
                     return Err(RelationalError::InvalidArgument(
                         InvalidArgumentError::KeyNotFound,
                     ));
                 }
                 continue;
             }
-            transaction.delete(index.root, old)?;
+            transaction.delete(index.root, old).await?;
         }
         if let Some(new) = new {
-            transaction.insert(index.root, &new, key)?;
+            transaction.insert(index.root, &new, key).await?;
         }
     }
     if matches!(change, RowChange::Update(_))
         && let Some(bytes) = encoded
     {
-        transaction.update(table.root, key, &bytes)?;
+        transaction.update(table.root, key, &bytes).await?;
     } else if matches!(change, RowChange::Delete) {
-        transaction.delete(table.root, key)?;
+        transaction.delete(table.root, key).await?;
     }
     Ok(())
 }
 
-pub fn backfill(
+pub async fn backfill(
     catalog: Catalog<'_>,
     table: &TableMeta,
     index: &IndexMeta,
 ) -> RelationalResult<()> {
     let bounds = row_bounds(&table.schema, Bound::Unbounded, Bound::Unbounded);
-    let mut rows = catalog.read_tree(table.root)?.scan(bounds, Direction::Forward);
+    let mut rows = catalog.read_tree(table.root).await?.scan(bounds, Direction::Forward);
     let transaction = catalog.transaction()?;
-    while let Some(record) = rows.next_record()? {
+    while let Some(record) = rows.next_record().await? {
         let key = record.key();
         let refs = record_refs(&table.schema, key, record.value())?;
         let entry =
             entry_key(&table.schema, &index.schema, key, refs.len(), |i| refs.get(i).copied())?;
-        transaction.insert(index.root, &entry, key)?;
+        transaction.insert(index.root, &entry, key).await?;
     }
     Ok(())
 }

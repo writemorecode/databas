@@ -30,7 +30,7 @@ impl AllocationReplay {
         state.defer_free(self.pending.entry(txn_id).or_default(), page_id);
     }
 
-    fn publish(
+    async fn publish(
         &mut self,
         disk: &mut PageFile,
         allocator: &mut PageAllocator,
@@ -39,7 +39,7 @@ impl AllocationReplay {
     ) -> StorageResult<()> {
         if let Some(changes) = self.pending.remove(&txn_id) {
             for page_id in changes {
-                set_allocation(disk, allocator, page_id, Allocation::Free, lsn)?;
+                set_allocation(disk, allocator, page_id, Allocation::Free, lsn).await?;
             }
         }
         Ok(())
@@ -48,7 +48,7 @@ impl AllocationReplay {
 
 /// Repeat retained history, including losers and CLRs, subject to each
 /// verified page's redo watermark.
-pub(super) fn redo(
+pub(super) async fn redo(
     records: &[RecoveryLogRecord],
     redo_from: Lsn,
     disk: &mut PageFile,
@@ -64,7 +64,8 @@ pub(super) fn redo(
                 let target = PageRecovery { incarnation: *incarnation, lsn: record.lsn };
                 data.replay(disk, *page_id, target, Some((*before_lsn, undo)), |image| {
                     redo.apply(image)
-                })?;
+                })
+                .await?;
             }
             Kind::PageCompensation { page_id, incarnation, redo, .. }
                 if record.lsn >= redo_from =>
@@ -72,13 +73,14 @@ pub(super) fn redo(
                 let target = PageRecovery { incarnation: *incarnation, lsn: record.lsn };
                 data.replay(disk, *page_id, target, None, |image| {
                     Ok(redo.apply(image).map_err(LogManagerError::from)?)
-                })?;
+                })
+                .await?;
             }
             Kind::PageInit { page_id, kind } => {
-                set_allocation(disk, allocator, *page_id, Allocation::Reserved, record.lsn)?;
+                set_allocation(disk, allocator, *page_id, Allocation::Reserved, record.lsn).await?;
                 allocations.request(record.txn_id, *page_id, Allocation::Reserved);
                 if record.lsn >= redo_from {
-                    data.initialize(disk, *page_id, record.lsn, *kind)?;
+                    data.initialize(disk, *page_id, record.lsn, *kind).await?;
                 }
             }
             Kind::PageDealloc { page_id } => {
@@ -92,7 +94,7 @@ pub(super) fn redo(
                 );
             }
             Kind::Commit | Kind::Rollback => {
-                allocations.publish(disk, allocator, record.txn_id, record.lsn)?;
+                allocations.publish(disk, allocator, record.txn_id, record.lsn).await?;
             }
             Kind::PageUpdate { .. }
             | Kind::PageCompensation { .. }
@@ -104,7 +106,7 @@ pub(super) fn redo(
     Ok(allocations)
 }
 
-fn set_allocation(
+async fn set_allocation(
     disk: &mut PageFile,
     allocator: &mut PageAllocator,
     page_id: PageId,
@@ -120,7 +122,7 @@ fn set_allocation(
         }));
     }
     if state.is_reserved() {
-        allocator.ensure_page(disk, page_id)?;
+        allocator.ensure_page(disk, page_id).await?;
     }
     // Several different bits on one bitmap can share the outcome LSN. Equal
     // LSNs are safe to reapply because the transitions set absolute states.

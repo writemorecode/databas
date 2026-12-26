@@ -11,7 +11,7 @@ pub(super) fn cell_corruption(page_id: PageId, kind: CorruptionKind) -> StorageE
     })
 }
 
-pub(super) fn materialize_payload(
+pub(super) async fn materialize_payload(
     page_cache: &PageCache,
     page_id: PageId,
     inline_payload: &[u8],
@@ -26,7 +26,8 @@ pub(super) fn materialize_payload(
     payload.extend_from_slice(inline_payload);
     match first_overflow_page_id {
         Some(first_overflow_page_id) => {
-            overflow::append_exact(page_cache, first_overflow_page_id, &mut payload, payload_len)?
+            overflow::append_exact(page_cache, first_overflow_page_id, &mut payload, payload_len)
+                .await?
         }
         None if payload.len() != payload_len => {
             return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));

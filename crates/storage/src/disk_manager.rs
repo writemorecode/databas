@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::{collections::BTreeMap, io::SeekFrom, path::Path};
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 use thiserror::Error;
@@ -46,6 +42,19 @@ pub struct LockedFile {
     home_len: u64,
 }
 
+/// Independent positional cursor, validated under the writer lease.
+/// Cache ownership excludes writes to this page until the load is published.
+pub struct PageRead(File, PageId);
+
+impl PageRead {
+    pub async fn execute(mut self, buf: &mut [u8; PAGE_SIZE]) -> DiskManagerResult<()> {
+        read_home(&mut self.0, self.1, buf).await?;
+        verify_checksum(self.1, buf)?;
+        PageTrailer::view_mut(buf).checksum.set(0);
+        Ok(())
+    }
+}
+
 pub struct PageFile {
     file: File,
     page_count: u64,
@@ -53,10 +62,14 @@ pub struct PageFile {
 }
 
 impl LockedFile {
-    pub(crate) fn open(fs: &FileSystem, path: &Path, mode: OpenMode) -> DiskManagerResult<Self> {
-        let mut file = fs.open(path, mode)?;
-        file.try_lock()?;
-        let home_len = file.len()?;
+    pub(crate) async fn open(
+        fs: &FileSystem,
+        path: &Path,
+        mode: OpenMode,
+    ) -> DiskManagerResult<Self> {
+        let file = fs.open(path, mode).await?;
+        file.try_lock().await?;
+        let home_len = file.len().await?;
         Ok(Self { file, home_len })
     }
 
@@ -64,17 +77,21 @@ impl LockedFile {
         self.home_len == 0
     }
 
-    pub(crate) fn create(self, fs: &FileSystem, path: &Path) -> DiskManagerResult<PageFile> {
+    pub(crate) async fn create(self, fs: &FileSystem, path: &Path) -> DiskManagerResult<PageFile> {
         debug_assert!(self.is_empty());
-        let protection = Doublewrite::create(fs, path, &self.file)?;
+        let protection = Doublewrite::create(fs, path, &self.file).await?;
         Ok(PageFile { file: self.file, page_count: 0, protection })
     }
 
-    pub(crate) fn identity(&self) -> std::io::Result<[u8; 16]> {
-        self.file.identity()
+    pub(crate) async fn identity(&self) -> std::io::Result<[u8; 16]> {
+        self.file.identity().await
     }
 
-    pub(crate) fn prepare(mut self, fs: &FileSystem, path: &Path) -> StorageResult<PendingRepair> {
+    pub(crate) async fn prepare(
+        mut self,
+        fs: &FileSystem,
+        path: &Path,
+    ) -> StorageResult<PendingRepair> {
         let home_len = self.home_len;
         if home_len == 0 {
             return Err(missing_header());
@@ -83,7 +100,7 @@ impl LockedFile {
         let short_tail = !home_len.is_multiple_of(PAGE_SIZE as u64);
         let mut home = [0; PAGE_SIZE];
         let home_checksum = if complete_pages > 0 {
-            read_home(&mut self.file, DATABASE_HEADER_PAGE_ID, &mut home)?;
+            read_home(&mut self.file, DATABASE_HEADER_PAGE_ID, &mut home).await?;
             let checksum = verify_checksum(DATABASE_HEADER_PAGE_ID, &home);
             if checksum.is_ok() {
                 // A staged copy must never mask an intact, incompatible database.
@@ -93,7 +110,7 @@ impl LockedFile {
         } else {
             Err(DiskManagerError::InvalidFileSize { size: home_len })
         };
-        let Some(mut protection) = StagedDoublewrite::open(fs, path, &self.file)? else {
+        let Some(mut protection) = StagedDoublewrite::open(fs, path, &self.file).await? else {
             if short_tail {
                 return Err(DiskManagerError::InvalidFileSize { size: home_len }.into());
             }
@@ -105,7 +122,7 @@ impl LockedFile {
         let mut required_len = home_len;
         // Validate even superseded slots. Installing intermediate versions would
         // expose them to a second crash during repair.
-        for (id, image) in protection.pending()? {
+        for (id, image) in protection.pending().await? {
             verify_checksum(id, &image)?;
             if id == DATABASE_HEADER_PAGE_ID {
                 DatabaseHeader::validate_page(&image)?;
@@ -126,16 +143,16 @@ impl LockedFile {
 }
 
 impl PendingRepair {
-    pub(crate) fn install(self) -> DiskManagerResult<PageFile> {
+    pub(crate) async fn install(self) -> DiskManagerResult<PageFile> {
         let Self { mut file, protection, latest, home_len, required_len } = self;
         let complete_pages = home_len / PAGE_SIZE as u64;
         if required_len > home_len {
-            file.set_len(required_len)?;
+            file.set_len(required_len).await?;
         }
         let mut home = [0; PAGE_SIZE];
         for (id, image) in latest {
             if id < complete_pages {
-                read_home(&mut file, id, &mut home)?;
+                read_home(&mut file, id, &mut home).await?;
                 if verify_checksum(id, &home).is_ok()
                     && (version(&home) > version(&image) || home == image)
                 {
@@ -144,9 +161,9 @@ impl PendingRepair {
             }
             // Equal stamps can contain different bytes. The last staged
             // image wins the tie, including bitmap writes at one commit LSN.
-            write_home(&mut file, id, &image)?;
+            write_home(&mut file, id, &image).await?;
         }
-        let protection = protection.install(&file)?;
+        let protection = protection.install(&file).await?;
         Ok(PageFile { file, page_count: required_len / PAGE_SIZE as u64, protection })
     }
 }
@@ -156,48 +173,54 @@ impl PageFile {
         self.page_count
     }
 
-    pub(crate) fn ensure_page_exists(&mut self, page_id: PageId) -> DiskManagerResult<()> {
+    pub(crate) async fn ensure_page_exists(&mut self, page_id: PageId) -> DiskManagerResult<()> {
         if page_id < self.page_count {
             return Ok(());
         }
 
         let new_file_size = page_end(page_id)?;
-        self.file.set_len(new_file_size)?;
+        self.file.set_len(new_file_size).await?;
         let first_new_page = self.page_count;
         self.page_count = page_id + 1;
         for id in first_new_page..=page_id {
-            self.write_page(id, &[0; PAGE_SIZE])?;
+            self.write_page(id, &[0; PAGE_SIZE]).await?;
         }
-        self.sync()
+        self.sync().await
     }
 
-    pub(crate) fn sync(&mut self) -> DiskManagerResult<()> {
-        Ok(self.protection.sync(&self.file)?)
+    pub(crate) async fn sync(&mut self) -> DiskManagerResult<()> {
+        Ok(self.protection.sync(&self.file).await?)
     }
 
     /// Extends the database file by one page.
     /// Returns page ID of the new page.
-    pub(crate) fn new_page(&mut self, image: &[u8; PAGE_SIZE]) -> DiskManagerResult<PageId> {
+    pub(crate) async fn new_page(&mut self, image: &[u8; PAGE_SIZE]) -> DiskManagerResult<PageId> {
         let page_id = self.page_count;
         let new_file_size = page_end(page_id)?;
-        self.file.set_len(new_file_size)?;
+        self.file.set_len(new_file_size).await?;
         self.page_count += 1;
-        self.write_page(page_id, image)?;
+        self.write_page(page_id, image).await?;
         Ok(page_id)
     }
 
     /// Verify a disk page and return the logical image (with a zero footer).
-    pub(crate) fn read_page(
+    pub(crate) async fn read_page(
         &mut self,
         page_id: PageId,
         buf: &mut [u8; PAGE_SIZE],
     ) -> DiskManagerResult<()> {
         self.protection.ensure_healthy()?;
         self.check_extent(page_id)?;
-        read_home(&mut self.file, page_id, buf)?;
+        read_home(&mut self.file, page_id, buf).await?;
         verify_checksum(page_id, buf)?;
         PageTrailer::view_mut(buf).checksum.set(0);
         Ok(())
+    }
+
+    pub(crate) fn prepare_read(&self, page_id: PageId) -> DiskManagerResult<PageRead> {
+        self.protection.ensure_healthy()?;
+        self.check_extent(page_id)?;
+        Ok(PageRead(self.file.clone(), page_id))
     }
 
     fn check_extent(&self, page_id: PageId) -> DiskManagerResult<()> {
@@ -208,7 +231,7 @@ impl PageFile {
     }
 
     /// Write page buffer `buf` to page `page_id`.
-    pub(crate) fn write_page(
+    pub(crate) async fn write_page(
         &mut self,
         page_id: PageId,
         buf: &[u8; PAGE_SIZE],
@@ -219,13 +242,17 @@ impl PageFile {
         let checksum = checksum(page_id, &page);
         PageTrailer::view_mut(&mut page).checksum.set(checksum);
 
-        Ok(self.protection.write_page(&mut self.file, page_id, &page)?)
+        Ok(self.protection.write_page(&mut self.file, page_id, &page).await?)
     }
 }
 
-fn read_home(file: &mut File, page: PageId, buffer: &mut [u8; PAGE_SIZE]) -> DiskManagerResult<()> {
+async fn read_home(
+    file: &mut File,
+    page: PageId,
+    buffer: &mut [u8; PAGE_SIZE],
+) -> DiskManagerResult<()> {
     file.seek(SeekFrom::Start(page * PAGE_SIZE as u64))?;
-    file.read_exact(buffer)?;
+    file.read_exact(buffer).await?;
     Ok(())
 }
 

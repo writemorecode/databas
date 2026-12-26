@@ -12,7 +12,7 @@ use crate::plan::{JoinAccess, Probe, TupleProbe};
 use crate::relational::{DataType, Database, TableSchema, Value};
 use crate::sql_parser::parser::op::Op;
 
-pub fn join_access(
+pub async fn join_access(
     database: &Database,
     table: &TableSchema,
     start: usize,
@@ -53,7 +53,7 @@ pub fn join_access(
     };
     let primary_score = primary.as_ref().map_or_else(|| (0, integer.is_some()), IndexPrefix::score);
 
-    let indexes = database.index_schemas_for_table(table)?;
+    let indexes = database.index_schemas_for_table(table).await?;
     let secondary = indexes
         .into_iter()
         .map(|index| {

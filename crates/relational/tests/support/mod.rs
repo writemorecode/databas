@@ -4,6 +4,7 @@ use databas_relational::{
     ColumnSchema, DataType, Database, LockMode, RelationalResult, Row, ScanDirection::Forward,
     StatementTransactionMode as Mode, TableId, TableKey, TableSchema, TupleSchema, Value,
 };
+use futures::{StreamExt, TryStreamExt};
 
 pub struct Fixture {
     pub db: Database,
@@ -13,27 +14,35 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> RelationalResult<Self> {
         let dir = tempfile::tempdir()?;
-        let db = Database::create(dir.path().join("test.db"))?;
+        let db = futures::executor::block_on(Database::create(dir.path().join("test.db")))?;
         Ok(Self { db, dir })
     }
 
     pub fn reopen(self) -> RelationalResult<Self> {
         let Self { db, dir } = self;
         drop(db);
-        let db = Database::open(dir.path().join("test.db"))?;
+        let db = futures::executor::block_on(Database::open(dir.path().join("test.db")))?;
         Ok(Self { db, dir })
     }
 
     pub fn create_table(&self, name: &str) -> RelationalResult<TableSchema> {
-        self.db.transact(Mode::Ddl, &[], |s| s.create_table(name, schema()))
+        futures::executor::block_on(
+            self.db.transact(Mode::Ddl, &[], async |s| s.create_table(name, schema()).await),
+        )
     }
 
     pub fn keys(&self, table: &TableSchema) -> RelationalResult<Vec<TableKey>> {
-        self.db.transact(Mode::Ordinary, &locks(table, LockMode::Shared), |s| {
-            s.table_scan(table, Default::default(), Forward)?
-                .map(|r| r.map(|r| integer_id(&r)))
-                .collect()
-        })
+        futures::executor::block_on(self.db.transact(
+            Mode::Ordinary,
+            &locks(table, LockMode::Shared),
+            async |s| {
+                s.table_scan(table, Default::default(), Forward)
+                    .await?
+                    .map(|r| r.map(|r| integer_id(&r)))
+                    .try_collect()
+                    .await
+            },
+        ))
     }
 }
 

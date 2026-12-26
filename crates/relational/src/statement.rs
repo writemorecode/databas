@@ -1,10 +1,15 @@
 //! Scoped, SQL-independent relational work. Cursors borrow a statement, but
 //! neither rows nor schema descriptions borrow storage pages.
 
+use futures::{
+    StreamExt,
+    stream::{self, LocalBoxStream},
+};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::rc::Rc;
+pub type RowStream<'a> = LocalBoxStream<'a, RelationalResult<Row>>;
 
 use crate::Database;
 use crate::catalog::{Catalog, ForeignKey, IndexMeta, TableMeta, is_system_table};
@@ -74,7 +79,7 @@ impl<'db> Statement<'db> {
         }
     }
 
-    fn lock(&self, space: Space, target: Target, mode: LockMode) -> RelationalResult<()> {
+    async fn lock(&self, space: Space, target: Target, mode: LockMode) -> RelationalResult<()> {
         if self.ddl {
             return Ok(());
         }
@@ -82,7 +87,7 @@ impl<'db> Statement<'db> {
             return Err(error.clone().into());
         }
         let id = self.catalog.transaction()?.id();
-        self.database.locks.request(id, space, target, mode).map_err(|error| {
+        self.database.locks.request(id, space, target, mode).await.map_err(|error| {
             // The callback can catch errors or convert them to an opaque type.
             // Never let a deadlock victim proceed or commit earlier statements.
             self.lock_failure.get_or_init(|| error.clone());
@@ -92,65 +97,69 @@ impl<'db> Statement<'db> {
 
     /// Explicitly reserve the entire primary key space in the declared mode.
     /// A declaration alone only authorizes access; it does not reserve rows.
-    pub fn lock_table(&self, table: TableId) -> RelationalResult<()> {
+    pub async fn lock_table(&self, table: TableId) -> RelationalResult<()> {
         let mode = self
             .access
             .get(&table)
             .copied()
             .ok_or(LockError::AccessNotDeclared { table_id: table, requested: LockMode::Shared })?;
-        self.lock(Space::Primary(table), Target::All, mode)
+        self.lock(Space::Primary(table), Target::All, mode).await
     }
 
     /// Looks up a table in the statement's catalog, including its own DDL.
-    pub fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
+    pub async fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
         if let Some(table) =
             self.tables.borrow().values().find(|table| table.table.schema.name == name)
         {
             return Ok(table.table.schema.clone());
         }
-        Ok(self.remember(self.catalog.table(name)?).table.schema.clone())
+        Ok(self.remember(self.catalog.table(name).await?).table.schema.clone())
     }
 
     /// Returns the table's secondary indexes in catalog ID order.
-    pub fn index_schemas_for_table(
+    pub async fn index_schemas_for_table(
         &self,
         table: &TableSchema,
     ) -> RelationalResult<Vec<IndexSchema>> {
-        let table = self.resolve(table)?;
-        Ok(self.indexes(&table)?.iter().map(|index| index.schema.clone()).collect())
+        let table = self.resolve(table).await?;
+        Ok(self.indexes(&table).await?.iter().map(|index| index.schema.clone()).collect())
     }
 
     /// Creates a table, taking any flagged primary-key columns in row order.
     /// With no declared key, the engine allocates a hidden row ID per insert.
-    pub fn create_table(&mut self, name: &str, row: TupleSchema) -> RelationalResult<TableSchema> {
-        self.create_table_with_keys(name, row, None, &[])
+    pub async fn create_table(
+        &mut self,
+        name: &str,
+        row: TupleSchema,
+    ) -> RelationalResult<TableSchema> {
+        self.create_table_with_keys(name, row, None, &[]).await
     }
 
     /// Creates a table with immediate foreign keys and no explicit key order.
-    pub fn create_table_with_foreign_keys(
+    pub async fn create_table_with_foreign_keys(
         &mut self,
         name: &str,
         row: TupleSchema,
         foreign_keys: &[ForeignKeyDefinition],
     ) -> RelationalResult<TableSchema> {
-        self.create_table_with_keys(name, row, None, foreign_keys)
+        self.create_table_with_keys(name, row, None, foreign_keys).await
     }
 
     /// Creates a table with an explicit, ordered primary key. The row schema
     /// must not also mark any columns as primary keys.
-    pub fn create_table_with_primary_key(
+    pub async fn create_table_with_primary_key(
         &mut self,
         name: &str,
         row: TupleSchema,
         key_columns: &[&str],
     ) -> RelationalResult<TableSchema> {
-        self.create_table_with_keys(name, row, Some(key_columns), &[])
+        self.create_table_with_keys(name, row, Some(key_columns), &[]).await
     }
 
     /// Creates a table with an optional explicit primary key order and immediate
     /// foreign keys. With no explicit order, takes flagged columns in row order.
     /// References are resolved under the DDL gate, including self-references.
-    pub fn create_table_with_keys(
+    pub async fn create_table_with_keys(
         &mut self,
         name: &str,
         row: TupleSchema,
@@ -158,31 +167,31 @@ impl<'db> Statement<'db> {
         foreign_keys: &[ForeignKeyDefinition],
     ) -> RelationalResult<TableSchema> {
         self.require_ddl()?;
-        self.catalog.create_table(name, row, key_columns, foreign_keys)
+        self.catalog.create_table(name, row, key_columns, foreign_keys).await
     }
 
     /// Creates a non-unique secondary index and backfills existing rows.
-    pub fn create_index(
+    pub async fn create_index(
         &mut self,
         name: &str,
         table_name: &str,
         columns: &[&str],
     ) -> RelationalResult<IndexSchema> {
-        self.create_secondary_index(name, table_name, columns, false)
+        self.create_secondary_index(name, table_name, columns, false).await
     }
 
     /// Creates a unique secondary index and backfills existing rows. Tuples
     /// containing any NULL are distinct for uniqueness purposes.
-    pub fn create_unique_index(
+    pub async fn create_unique_index(
         &mut self,
         name: &str,
         table_name: &str,
         columns: &[&str],
     ) -> RelationalResult<IndexSchema> {
-        self.create_secondary_index(name, table_name, columns, true)
+        self.create_secondary_index(name, table_name, columns, true).await
     }
 
-    fn create_secondary_index(
+    async fn create_secondary_index(
         &mut self,
         name: &str,
         table_name: &str,
@@ -190,33 +199,33 @@ impl<'db> Statement<'db> {
         unique: bool,
     ) -> RelationalResult<IndexSchema> {
         self.require_ddl()?;
-        let table = self.catalog.table(table_name)?;
-        let index = self.catalog.create_index(name, &table.schema, columns, unique)?;
-        backfill(self.catalog, &table, &index)?;
+        let table = self.catalog.table(table_name).await?;
+        let index = self.catalog.create_index(name, &table.schema, columns, unique).await?;
+        backfill(self.catalog, &table, &index).await?;
         Ok(index.schema)
     }
 
     /// Drops a table and all of its secondary indexes.
-    pub fn drop_table(&mut self, name: &str) -> RelationalResult<()> {
+    pub async fn drop_table(&mut self, name: &str) -> RelationalResult<()> {
         self.require_ddl()?;
-        self.catalog.drop_table(name)
+        self.catalog.drop_table(name).await
     }
 
-    pub fn drop_index(&mut self, name: &str) -> RelationalResult<()> {
+    pub async fn drop_index(&mut self, name: &str) -> RelationalResult<()> {
         self.require_ddl()?;
-        self.catalog.drop_index(name)
+        self.catalog.drop_index(name).await
     }
 
     /// Streams rows in primary-key (or hidden row ID) order. Nonempty bounds
     /// require a single INT primary key. After a write to the scanned tree,
     /// traversal resumes strictly beyond the last emitted key.
-    pub fn table_scan<'stmt>(
+    pub async fn table_scan<'stmt>(
         &'stmt self,
         table: &TableSchema,
         range: TableKeyRange,
         direction: ScanDirection,
-    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
-        let table = self.authorize(table, LockMode::Shared)?;
+    ) -> RelationalResult<RowStream<'stmt>> {
+        let table = self.authorize(table, LockMode::Shared).await?;
         if range.lower.is_some() || range.upper.is_some() {
             require_integer_key(&table.table.schema)?;
         }
@@ -225,17 +234,18 @@ impl<'db> Statement<'db> {
             (!range.is_empty()).then(|| (table_bound(range.lower), table_bound(range.upper))),
             direction,
         )
+        .await
     }
 
     /// Streams rows directly from the clustered tree, bounding leading primary-key
     /// columns in declaration order. Use `table_scan` for bounded single-INT scans.
-    pub fn table_tuple_scan<'stmt>(
+    pub async fn table_tuple_scan<'stmt>(
         &'stmt self,
         table: &TableSchema,
         range: &IndexTupleRange,
         direction: ScanDirection,
-    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
-        let table = self.authorize(table, LockMode::Shared)?;
+    ) -> RelationalResult<RowStream<'stmt>> {
+        let table = self.authorize(table, LockMode::Shared).await?;
         let schema = &table.table.schema;
         let arity = schema.primary_key.len();
         let bound_columns = range.bound_columns();
@@ -261,7 +271,7 @@ impl<'db> Statement<'db> {
         {
             *upper = Bound::Included(lower.clone());
         }
-        self.scan_table(table, bounds, direction)
+        self.scan_table(table, bounds, direction).await
     }
 
     fn scan_mode(&self) -> LockMode {
@@ -270,57 +280,58 @@ impl<'db> Statement<'db> {
         if self.mutation.is_some() { LockMode::Exclusive } else { LockMode::Shared }
     }
 
-    fn write_key(&self, table: &TableSchema, key: &[u8]) -> RelationalResult<()> {
+    async fn write_key(&self, table: &TableSchema, key: &[u8]) -> RelationalResult<()> {
         self.lock(
             Space::Primary(table.table_id.into()),
             Target::Key(key.to_vec()),
             LockMode::Exclusive,
         )
+        .await
     }
 
-    fn scan_table<'stmt>(
-        &'stmt self,
+    async fn scan_table(
+        &self,
         table: Rc<ResolvedTable>,
         range: Option<KeyRange>,
         direction: ScanDirection,
-    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
-        let mut scan = range
-            .map(|(lower, upper)| -> RelationalResult<_> {
-                let target = Target::scan(&lower, &upper);
-                self.lock(
-                    Space::Primary(table.table.schema.table_id.into()),
-                    target,
-                    self.scan_mode(),
-                )?;
-                let bounds = row_bounds(&table.table.schema, lower, upper);
-                Ok(self
-                    .catalog
-                    .read_tree(table.table.root)?
-                    .scan(bounds, storage_direction(direction)))
-            })
-            .transpose()?;
-        Ok(scan_rows(move || {
+    ) -> RelationalResult<RowStream<'_>> {
+        let mut scan = if let Some((lower, upper)) = range {
+            let target = Target::scan(&lower, &upper);
+            self.lock(Space::Primary(table.table.schema.table_id.into()), target, self.scan_mode())
+                .await?;
+            let bounds = row_bounds(&table.table.schema, lower, upper);
+            Some(
+                self.catalog
+                    .read_tree(table.table.root)
+                    .await?
+                    .scan(bounds, storage_direction(direction)),
+            )
+        } else {
+            None
+        };
+        Ok(scan_rows(async move || {
             let Some(scan) = &mut scan else { return Ok(None) };
-            let Some(record) = scan.next_record()? else { return Ok(None) };
+            let Some(record) = scan.next_record().await? else { return Ok(None) };
             decode_record(&table.table.schema, &record).map(Some)
         }))
     }
 
     /// Streams rows in secondary-index order, optionally bounding its first column.
     /// See [`Self::index_tuple_scan`] for bound types and tie ordering.
-    pub fn index_scan<'stmt>(
+    pub async fn index_scan<'stmt>(
         &'stmt self,
         table: &TableSchema,
         index: &IndexSchema,
         range: &IndexValueRange,
         direction: ScanDirection,
-    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
+    ) -> RelationalResult<RowStream<'stmt>> {
         self.index_tuple_scan(
             table,
             index,
             &IndexTupleRange { equality: Vec::new(), next: range.clone() },
             direction,
         )
+        .await
     }
 
     /// Streams rows in index tuple order, with the row locator as the tiebreaker.
@@ -330,16 +341,17 @@ impl<'db> Statement<'db> {
     /// direction; reverse scans also reverse ties.
     /// A live scan can see changes to the index. Collect mutation targets
     /// before writing if those writes could move entries within the scan.
-    pub fn index_tuple_scan<'stmt>(
+    pub async fn index_tuple_scan<'stmt>(
         &'stmt self,
         table: &TableSchema,
         index: &IndexSchema,
         range: &IndexTupleRange,
         direction: ScanDirection,
-    ) -> RelationalResult<impl Iterator<Item = RelationalResult<Row>> + use<'stmt, 'db>> {
-        let table = self.authorize(table, LockMode::Shared)?;
+    ) -> RelationalResult<RowStream<'stmt>> {
+        let table = self.authorize(table, LockMode::Shared).await?;
         let index = self
-            .indexes(&table)?
+            .indexes(&table)
+            .await?
             .iter()
             .find(|candidate| candidate.schema == *index)
             .ok_or_else(|| schema_mismatch(&index.name))?;
@@ -350,32 +362,33 @@ impl<'db> Statement<'db> {
                 arity,
             }));
         }
-        let mut trees = range
-            .encode(arity)?
-            .map(|(lower, upper)| -> RelationalResult<_> {
-                let mut target = Target::scan(&lower, &upper);
-                if index.schema.unique
-                    && range.equality.len() == arity
-                    && !range.equality.contains(&Value::Null)
-                    && let Bound::Included(key) = &lower
-                {
-                    target = Target::Key(key.clone());
-                }
-                self.lock(
-                    Space::Index(index.schema.table_id.into(), index.schema.index_id),
-                    target,
-                    self.scan_mode(),
-                )?;
-                let scan = self
-                    .catalog
-                    .read_tree(index.root)?
-                    .scan(KeyBounds::new(lower, upper), storage_direction(direction));
-                Ok((scan, self.catalog.read_tree(table.table.root)?))
-            })
-            .transpose()?;
-        Ok(scan_rows(move || {
+        let mut trees = if let Some((lower, upper)) = range.encode(arity)? {
+            let mut target = Target::scan(&lower, &upper);
+            if index.schema.unique
+                && range.equality.len() == arity
+                && !range.equality.contains(&Value::Null)
+                && let Bound::Included(key) = &lower
+            {
+                target = Target::Key(key.clone());
+            }
+            self.lock(
+                Space::Index(index.schema.table_id.into(), index.schema.index_id),
+                target,
+                self.scan_mode(),
+            )
+            .await?;
+            let scan = self
+                .catalog
+                .read_tree(index.root)
+                .await?
+                .scan(KeyBounds::new(lower, upper), storage_direction(direction));
+            Some((scan, self.catalog.read_tree(table.table.root).await?))
+        } else {
+            None
+        };
+        Ok(scan_rows(async move || {
             let Some((scan, tree)) = &mut trees else { return Ok(None) };
-            let Some(entry) = scan.next_record()? else { return Ok(None) };
+            let Some(entry) = scan.next_record().await? else { return Ok(None) };
             let key = index_row_key(&table.table.schema, &entry)?;
             // Membership is stable under the index lock, but non-indexed
             // columns can change. Fetch the row only after acquiring its lock.
@@ -383,8 +396,9 @@ impl<'db> Statement<'db> {
                 Space::Primary(table.table.schema.table_id.into()),
                 Target::Key(key.to_vec()),
                 self.scan_mode(),
-            )?;
-            let record = tree.get(key)?.ok_or_else(|| {
+            )
+            .await?;
+            let record = tree.get(key).await?.ok_or_else(|| {
                 invalid_record(&table.table.schema, key, "index entry references missing table row")
             })?;
             decode_record(&table.table.schema, &record).map(Some)
@@ -392,99 +406,105 @@ impl<'db> Statement<'db> {
     }
 
     /// Inserts using the declared primary key or a hidden, potentially nonconsecutive ID.
-    pub fn insert(&self, table: &TableSchema, values: &[Value]) -> RelationalResult<()> {
-        let table =
-            self.authorize_mutation(table, |access| matches!(access, MutationAccess::Insert))?;
+    pub async fn insert(&self, table: &TableSchema, values: &[Value]) -> RelationalResult<()> {
+        let table = self
+            .authorize_mutation(table, |access| matches!(access, MutationAccess::Insert))
+            .await?;
         let schema = &table.table.schema;
         let values = prepare_row(schema, values)?;
         let key = if schema.primary_key.is_empty() {
             self.database
                 .row_ids
-                .allocate(self.database, self.catalog.transaction()?, &table.table)?
+                .allocate(self.database, self.catalog.transaction()?, &table.table)
+                .await?
                 .to_vec()
         } else {
             declared_key(schema, &values)?
         };
-        self.change_row(&table, &key, RowChange::Insert(&values))
+        self.change_row(&table, &key, RowChange::Insert(&values)).await
     }
 
     /// Replaces a row in a table with a single INT primary key.
-    pub fn update(
+    pub async fn update(
         &self,
         table: &TableSchema,
         key: TableKey,
         values: &[Value],
     ) -> RelationalResult<()> {
-        self.update_row(table, &integer_locator(table, key)?, values)
+        self.update_row(table, &integer_locator(table, key)?, values).await
     }
 
     /// Deletes a row from a table with a single INT primary key.
-    pub fn delete(&self, table: &TableSchema, key: TableKey) -> RelationalResult<()> {
-        self.delete_row(table, &integer_locator(table, key)?)
+    pub async fn delete(&self, table: &TableSchema, key: TableKey) -> RelationalResult<()> {
+        self.delete_row(table, &integer_locator(table, key)?).await
     }
 
     /// Replaces a row found by a scan. Its row ID or declared key cannot change.
     /// A mutation statement with limited update access must use
     /// [`Self::update_row_columns`] instead.
-    pub fn update_row(
+    pub async fn update_row(
         &self,
         table: &TableSchema,
         locator: &RowLocator,
         values: &[Value],
     ) -> RelationalResult<()> {
-        let table = self.authorize_mutation(table, |_| false)?;
+        let table = self.authorize_mutation(table, |_| false).await?;
         let key = locator_key(&table.table.schema, locator)?;
-        self.replace_row(&table, key, values)
+        self.replace_row(&table, key, values).await
     }
 
     /// Sets only the specified columns, taking all other values from the
     /// current stored row. A mutation statement must have declared each slot.
-    pub fn update_row_columns(
+    pub async fn update_row_columns(
         &self,
         table: &TableSchema,
         locator: &RowLocator,
         assignments: &[(usize, Value)],
     ) -> RelationalResult<()> {
-        let table = self.authorize_mutation(table, |access| match access {
-            MutationAccess::Update(slots) => assignments
-                .iter()
-                .all(|(slot, _)| slots.contains(slot) && !table.primary_key.contains(slot)),
-            _ => false,
-        })?;
+        let table = self
+            .authorize_mutation(table, |access| match access {
+                MutationAccess::Update(slots) => assignments
+                    .iter()
+                    .all(|(slot, _)| slots.contains(slot) && !table.primary_key.contains(slot)),
+                _ => false,
+            })
+            .await?;
         let schema = &table.table.schema;
         let key = locator_key(schema, locator)?;
-        self.write_key(schema, key)?;
-        let mut row = self.read_row(&table, key)?;
+        self.write_key(schema, key).await?;
+        let mut row = self.read_row(&table, key).await?;
         for (slot, value) in assignments {
             let target = row.values.get_mut(*slot).ok_or_else(|| write_not_declared(schema))?;
             *target = value.clone();
         }
-        self.replace_row(&table, key, &row.values)
+        self.replace_row(&table, key, &row.values).await
     }
 
-    fn read_row(&self, table: &ResolvedTable, key: &[u8]) -> RelationalResult<Row> {
+    async fn read_row(&self, table: &ResolvedTable, key: &[u8]) -> RelationalResult<Row> {
         let record = self
             .catalog
-            .read_tree(table.table.root)?
-            .get(key)?
+            .read_tree(table.table.root)
+            .await?
+            .get(key)
+            .await?
             .ok_or(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))?;
         decode_record(&table.table.schema, &record)
     }
 
-    fn replace_row(
+    async fn replace_row(
         &self,
         table: &ResolvedTable,
         key: &[u8],
         values: &[Value],
     ) -> RelationalResult<()> {
         let schema = &table.table.schema;
-        self.write_key(schema, key)?;
+        self.write_key(schema, key).await?;
         let values = prepare_row(schema, values)?;
         if !schema.primary_key.is_empty() && declared_key(schema, &values)? != key {
             let slot = if let [slot] = schema.primary_key.as_slice() {
                 *slot
             } else {
-                let old = self.read_row(table, key)?;
+                let old = self.read_row(table, key).await?;
                 schema
                     .primary_key
                     .iter()
@@ -497,32 +517,46 @@ impl<'db> Statement<'db> {
                 column: schema.row.columns[slot].name.clone(),
             }));
         }
-        self.change_row(table, key, RowChange::Update(&values))
+        self.change_row(table, key, RowChange::Update(&values)).await
     }
 
     /// Deletes a row found by a scan.
-    pub fn delete_row(&self, table: &TableSchema, locator: &RowLocator) -> RelationalResult<()> {
-        let table =
-            self.authorize_mutation(table, |access| matches!(access, MutationAccess::Delete))?;
+    pub async fn delete_row(
+        &self,
+        table: &TableSchema,
+        locator: &RowLocator,
+    ) -> RelationalResult<()> {
+        let table = self
+            .authorize_mutation(table, |access| matches!(access, MutationAccess::Delete))
+            .await?;
         let key = locator_key(&table.table.schema, locator)?;
-        self.change_row(&table, key, RowChange::Delete)
+        self.change_row(&table, key, RowChange::Delete).await
     }
 
-    fn change_row(
+    async fn change_row(
         &self,
         table: &ResolvedTable,
         key: &[u8],
         change: RowChange<'_>,
     ) -> RelationalResult<()> {
-        self.write_key(&table.table.schema, key)?;
-        self.check_foreign_keys(table, key, change)?;
-        change_row(self.catalog, &table.table, self.indexes(table)?, key, change, |index, entry| {
-            self.lock(
-                Space::Index(index.table_id.into(), index.index_id),
-                Target::Key(entry.to_vec()),
-                LockMode::Exclusive,
-            )
-        })
+        self.write_key(&table.table.schema, key).await?;
+        self.check_foreign_keys(table, key, change).await?;
+        change_row(
+            self.catalog,
+            &table.table,
+            self.indexes(table).await?,
+            key,
+            change,
+            async |index, entry| {
+                self.lock(
+                    Space::Index(index.table_id.into(), index.index_id),
+                    Target::Key(entry.to_vec()),
+                    LockMode::Exclusive,
+                )
+                .await
+            },
+        )
+        .await
     }
 
     fn require_ddl(&mut self) -> RelationalResult<()> {
@@ -536,7 +570,7 @@ impl<'db> Statement<'db> {
         Ok(())
     }
 
-    fn resolve(&self, schema: &TableSchema) -> RelationalResult<Rc<ResolvedTable>> {
+    async fn resolve(&self, schema: &TableSchema) -> RelationalResult<Rc<ResolvedTable>> {
         if let Some(table) = self.tables.borrow().get(&schema.table_id.into()) {
             return if table.table.schema == *schema {
                 Ok(Rc::clone(table))
@@ -544,7 +578,7 @@ impl<'db> Statement<'db> {
                 Err(schema_mismatch(&schema.name))
             };
         }
-        let table = self.catalog.table(&schema.name)?;
+        let table = self.catalog.table(&schema.name).await?;
         if table.schema != *schema {
             return Err(schema_mismatch(&schema.name));
         }
@@ -558,12 +592,12 @@ impl<'db> Statement<'db> {
         table
     }
 
-    fn authorize(
+    async fn authorize(
         &self,
         schema: &TableSchema,
         mode: LockMode,
     ) -> RelationalResult<Rc<ResolvedTable>> {
-        let table = self.resolve(schema)?;
+        let table = self.resolve(schema).await?;
         if mode == LockMode::Exclusive && is_system_table(schema.table_id) {
             return Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableWrite {
                 name: schema.name.clone(),
@@ -576,24 +610,24 @@ impl<'db> Statement<'db> {
         Ok(table)
     }
 
-    fn authorize_mutation(
+    async fn authorize_mutation(
         &self,
         schema: &TableSchema,
         allows: impl FnOnce(&MutationAccess) -> bool,
     ) -> RelationalResult<Rc<ResolvedTable>> {
-        let table = self.authorize(schema, LockMode::Exclusive)?;
+        let table = self.authorize(schema, LockMode::Exclusive).await?;
         if self.mutation.as_ref().is_some_and(|access| !allows(access)) {
             return Err(write_not_declared(schema));
         }
         Ok(table)
     }
 
-    fn indexes<'t>(&self, table: &'t ResolvedTable) -> RelationalResult<&'t [IndexMeta]> {
+    async fn indexes<'t>(&self, table: &'t ResolvedTable) -> RelationalResult<&'t [IndexMeta]> {
         if let Some(indexes) = table.indexes.get() {
             return Ok(indexes);
         }
         Ok(table.indexes.get_or_init({
-            let indexes = self.catalog.table_indexes(table.table.schema.table_id)?;
+            let indexes = self.catalog.table_indexes(table.table.schema.table_id).await?;
             move || indexes
         }))
     }
@@ -635,26 +669,16 @@ fn table_bound(bound: Option<TableKeyBound>) -> Bound<Vec<u8>> {
     }
 }
 
-fn scan_rows(
-    mut next: impl FnMut() -> RelationalResult<Option<Row>>,
-) -> impl Iterator<Item = RelationalResult<Row>> {
-    let mut done = false;
-    std::iter::from_fn(move || {
-        if done {
-            return None;
-        }
-        match next() {
-            Ok(Some(row)) => Some(Ok(row)),
-            Ok(None) => {
-                done = true;
-                None
-            }
-            Err(error) => {
-                done = true;
-                Some(Err(error))
-            }
+fn scan_rows<'a>(next: impl AsyncFnMut() -> RelationalResult<Option<Row>> + 'a) -> RowStream<'a> {
+    stream::unfold(Some(next), async |state| {
+        let mut next = state?;
+        match next().await {
+            Ok(Some(row)) => Some((Ok(row), Some(next))),
+            Ok(None) => None,
+            Err(error) => Some((Err(error), None)),
         }
     })
+    .boxed_local()
 }
 
 fn schema_mismatch(name: &str) -> RelationalError {

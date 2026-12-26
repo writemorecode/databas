@@ -1,6 +1,10 @@
 //! Lazy left-deep nested loops. Each stage holds only the current left row
 //! and its right cursor; LIMIT can stop without opening the remaining scans.
 
+use futures::{
+    Stream, StreamExt,
+    stream::{self, LocalBoxStream},
+};
 use std::borrow::Cow;
 
 use super::{Result, filter, scan};
@@ -10,20 +14,17 @@ use crate::relational::{
     IndexTupleRange, IndexValueRange, Row, ScanDirection, Statement, TableKeyRange, Value,
 };
 
-type Rows<'a> = Box<dyn Iterator<Item = Result<Vec<Value>>> + 'a>;
+type Rows<'a> = LocalBoxStream<'a, Result<Vec<Value>>>;
 
 pub(super) fn apply<'a>(
     statement: &'a Statement<'_>,
-    base: impl Iterator<Item = Result<Vec<Value>>> + 'a,
+    base: impl Stream<Item = Result<Vec<Value>>> + 'a,
     joins: &'a [Join],
 ) -> Rows<'a> {
-    let mut rows: Rows<'_> = Box::new(base);
+    let mut rows: Rows<'_> = base.boxed_local();
     for join in joins {
-        rows = Box::new(filter(
-            nested_loop(statement, rows, join),
-            join.predicate.as_ref(),
-            Vec::as_slice,
-        ));
+        rows = filter(nested_loop(statement, rows, join), join.predicate.as_ref(), Vec::as_slice)
+            .boxed_local();
     }
     rows
 }
@@ -32,59 +33,64 @@ fn nested_loop<'a>(
     statement: &'a Statement<'_>,
     outer: Rows<'a>,
     join: &'a Join,
-) -> impl Iterator<Item = Result<Vec<Value>>> + 'a {
-    outer.flat_map(move |left| {
-        let joined = left.and_then(|left| {
-            let inner = open_inner(statement, join, &left)?;
-            Ok(inner.map(move |right| {
-                let mut row = right?.values;
-                // Allocate once for the concatenation and move the inner values.
-                let mut joined = Vec::with_capacity(left.len() + row.len());
-                if join.prepend_inner {
-                    joined.append(&mut row);
-                    joined.extend_from_slice(&left);
-                } else {
-                    joined.extend_from_slice(&left);
-                    joined.append(&mut row);
-                }
-                Ok(joined)
-            }))
-        });
-        let (rows, error) = match joined {
-            Ok(rows) => (Some(rows), None),
-            Err(error) => (None, Some(Err(error))),
-        };
-        rows.into_iter().flatten().chain(error)
-    })
+) -> impl Stream<Item = Result<Vec<Value>>> + 'a {
+    outer
+        .then(move |left| async move {
+            let left = match left {
+                Ok(row) => row,
+                Err(error) => return stream::iter([Err(error)]).boxed_local(),
+            };
+            let inner = match open_inner(statement, join, &left).await {
+                Ok(rows) => rows,
+                Err(error) => return stream::iter([Err(error)]).boxed_local(),
+            };
+            inner
+                .map(move |right| {
+                    let mut row = right?.values;
+                    let mut joined = Vec::with_capacity(left.len() + row.len());
+                    if join.prepend_inner {
+                        joined.append(&mut row);
+                        joined.extend_from_slice(&left);
+                    } else {
+                        joined.extend_from_slice(&left);
+                        joined.append(&mut row);
+                    }
+                    Ok(joined)
+                })
+                .boxed_local()
+        })
+        .flatten()
 }
 
-fn open_inner<'stmt, 'db>(
-    statement: &'stmt Statement<'db>,
+async fn open_inner<'stmt>(
+    statement: &'stmt Statement<'_>,
     join: &Join,
     left: &[Value],
-) -> Result<impl Iterator<Item = Result<Row>> + use<'stmt, 'db>> {
+) -> Result<LocalBoxStream<'stmt, Result<Row>>> {
     let direction = ScanDirection::Forward;
     let table = &join.table;
     match &join.access {
         JoinAccess::Primary(probe) => {
             if let Some(Value::Integer(key)) = probe_key(probe, left).as_deref() {
                 let bounds = scan::Bounds::Table(probe.kind.table_range(*key));
-                return scan::open(statement, table, bounds, direction);
+                return scan::open(statement, table, bounds, direction).await;
             }
         }
         JoinAccess::PrimaryTuple(probe) => {
             if let Some(range) = probe_range(probe, left) {
-                return scan::open(statement, table, scan::Bounds::PrimaryTuple(&range), direction);
+                return scan::open(statement, table, scan::Bounds::PrimaryTuple(&range), direction)
+                    .await;
             }
         }
         JoinAccess::Secondary { index, probe } => {
             if let Some(range) = probe_range(probe, left) {
-                return scan::open(statement, table, scan::Bounds::Index(index, &range), direction);
+                return scan::open(statement, table, scan::Bounds::Index(index, &range), direction)
+                    .await;
             }
         }
         JoinAccess::Full => {}
     }
-    scan::open(statement, table, scan::Bounds::Table(TableKeyRange::unbounded()), direction)
+    scan::open(statement, table, scan::Bounds::Table(TableKeyRange::unbounded()), direction).await
 }
 
 fn probe_range(probe: &TupleProbe, left: &[Value]) -> Option<IndexTupleRange> {

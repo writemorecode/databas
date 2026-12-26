@@ -614,7 +614,8 @@ mod tests {
     #[test]
     fn loaded_database_runs_every_profile_through_one_session() {
         let dir = tempfile::tempdir().unwrap();
-        let database = Database::create(dir.path().join("workload.db")).unwrap();
+        let database =
+            futures::executor::block_on(Database::create(dir.path().join("workload.db"))).unwrap();
         let mut session = Session::new(&database);
         let scale = Scale {
             warehouses: 2,
@@ -629,6 +630,6 @@ mod tests {
         for kind in Kind::ALL {
             run(&mut session, &mut rng, scale, 1, 1, kind).unwrap();
         }
-        session.close().unwrap();
+        futures::executor::block_on(session.close()).unwrap();
     }
 }

@@ -35,12 +35,12 @@ pub struct Tree<'scope> {
 }
 
 impl<'scope> Tree<'scope> {
-    pub(crate) fn open(cache: &'scope PageCache, root: TreeId) -> StorageResult<Self> {
+    pub(crate) async fn open(cache: &'scope PageCache, root: TreeId) -> StorageResult<Self> {
         let root = root.into();
         let latch = cache.shared().tree_latch(root)?;
         let cursor = TreeReader::new(cache.clone(), root)?;
-        let _read = latch.read()?;
-        let pin = cache.fetch_page(root)?;
+        let _read = latch.read().await?;
+        let pin = cache.fetch_page(root).await?;
         let page = pin.read()?;
         read_page_kind(page.page(), root)?;
         let incarnation =
@@ -48,9 +48,9 @@ impl<'scope> Tree<'scope> {
         Ok(Self { cache, cursor, incarnation, latch: Arc::clone(&latch) })
     }
 
-    pub fn get(&self, key: &[u8]) -> StorageResult<Option<Record>> {
-        let _read = self.latch.read()?;
-        self.cursor.get(key, Some(self.incarnation.get()))
+    pub async fn get(&self, key: &[u8]) -> StorageResult<Option<Record>> {
+        let _read = self.latch.read().await?;
+        self.cursor.get(key, Some(self.incarnation.get())).await
     }
 
     pub fn scan(&self, bounds: KeyBounds, direction: Direction) -> Scan<'scope> {
@@ -77,8 +77,8 @@ pub struct Scan<'scope> {
 }
 
 impl Scan<'_> {
-    pub fn next_record(&mut self) -> StorageResult<Option<Record>> {
-        let _read = self.tree.latch.read()?;
+    pub async fn next_record(&mut self) -> StorageResult<Option<Record>> {
+        let _read = self.tree.latch.read().await?;
         let epoch = self.tree.epoch();
         let cursor = &self.tree.cursor;
         let position = match &self.state {
@@ -88,26 +88,30 @@ impl Scan<'_> {
                     Direction::Forward => &self.bounds.0,
                     Direction::Reverse => &self.bounds.1,
                 };
-                cursor.seek(
-                    start.as_ref().map(Vec::as_slice),
-                    self.direction,
-                    self.tree.incarnation.get(),
-                )?
+                cursor
+                    .seek(
+                        start.as_ref().map(Vec::as_slice),
+                        self.direction,
+                        self.tree.incarnation.get(),
+                    )
+                    .await?
             }
             ScanState::Positioned { position, epoch: observed, .. } if epoch == *observed => {
-                cursor.step(*position, self.direction)?
+                cursor.step(*position, self.direction).await?
             }
             ScanState::Positioned { last, .. } => {
-                cursor.seek(Bound::Excluded(last), self.direction, self.tree.incarnation.get())?
+                cursor
+                    .seek(Bound::Excluded(last), self.direction, self.tree.incarnation.get())
+                    .await?
             }
         };
         if let Some((position, pin)) = position {
-            let record = cursor.record_at(position, pin)?;
+            let record = cursor.record_at(position, pin).await?;
             let within_end = match (self.direction, &self.bounds.0, &self.bounds.1) {
-                (Direction::Forward, _, Bound::Included(end)) => record.key() <= end,
-                (Direction::Forward, _, Bound::Excluded(end)) => record.key() < end,
-                (Direction::Reverse, Bound::Included(end), _) => record.key() >= end,
-                (Direction::Reverse, Bound::Excluded(end), _) => record.key() > end,
+                (Direction::Forward, _, Bound::Included(end)) => record.key() <= end.as_slice(),
+                (Direction::Forward, _, Bound::Excluded(end)) => record.key() < end.as_slice(),
+                (Direction::Reverse, Bound::Included(end), _) => record.key() >= end.as_slice(),
+                (Direction::Reverse, Bound::Excluded(end), _) => record.key() > end.as_slice(),
                 _ => true,
             };
             if within_end {
