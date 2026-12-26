@@ -20,7 +20,7 @@ pub struct Options {
 }
 
 pub fn run(path: &Path, options: &Options) -> Result<()> {
-    let db = Database::open(path)
+    let db = futures::executor::block_on(Database::open(path))
         .map_err(|error| BenchError::new(format!("open {}: {error}", path.display())))?;
     let scale = scale(&db)?;
     println!("TPC-C-derived in-process stress (unpaced; synchronous Delivery)");
@@ -167,7 +167,7 @@ fn phase(
                             }
                         }
                     }
-                    if let Err(error) = session.close() {
+                    if let Err(error) = futures::executor::block_on(session.close()) {
                         stop.store(true, Ordering::Relaxed);
                         failure = Some(BenchError::new(format!("close worker {id}: {error}")));
                     }

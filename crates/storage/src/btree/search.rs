@@ -26,8 +26,8 @@ impl TreeReader {
         Ok(Self { page_cache, root_page_id, mutation_epoch })
     }
 
-    pub(super) fn root_recovery(&self) -> StorageResult<PageRecovery> {
-        let pin = self.page_cache.fetch_page(self.root_page_id())?;
+    pub(super) async fn root_recovery(&self) -> StorageResult<PageRecovery> {
+        let pin = self.page_cache.fetch_page(self.root_page_id()).await?;
         let guard = pin.read()?;
         let stamp = PageRecovery::read(guard.page());
         stamp.live_incarnation(self.root_page_id())?;
@@ -49,20 +49,24 @@ impl TreeReader {
         advance_mutation_epoch(&self.mutation_epoch);
     }
 
-    pub(super) fn record_at(&self, position: Position, pin: PinGuard) -> StorageResult<Record> {
-        Record::from_pin(&self.page_cache, pin, position.page, position.slot)
+    pub(super) async fn record_at(
+        &self,
+        position: Position,
+        pin: PinGuard,
+    ) -> StorageResult<Record> {
+        Record::from_pin(&self.page_cache, pin, position.page, position.slot).await
     }
 
-    pub(super) fn search_leaf_slot(
+    pub(super) async fn search_leaf_slot(
         &self,
         id: PageId,
         pin: &PinGuard,
         key: &[u8],
     ) -> StorageResult<SearchResult> {
-        self.search_slots(id, pin, PageKind::RawLeaf, key)
+        self.search_slots(id, pin, PageKind::RawLeaf, key).await
     }
 
-    fn search_slots(
+    async fn search_slots(
         &self,
         id: PageId,
         pin: &PinGuard,
@@ -108,7 +112,8 @@ impl TreeReader {
                     first,
                     &key[prefix_len..],
                     len - prefix_len,
-                )?;
+                )
+                .await?;
                 page = pin.read()?;
                 result
             };
@@ -121,13 +126,13 @@ impl TreeReader {
         Ok(SearchResult::InsertAt(low))
     }
 
-    fn child_for_key(
+    async fn child_for_key(
         &self,
         id: PageId,
         pin: &PinGuard,
         key: &[u8],
     ) -> StorageResult<(PageId, ChildSlotRef)> {
-        let found = self.search_slots(id, pin, PageKind::RawInterior, key)?;
+        let found = self.search_slots(id, pin, PageKind::RawInterior, key).await?;
         let page = pin.read()?;
         let interior = page.open::<Interior>()?;
         match found {
@@ -149,7 +154,7 @@ impl TreeReader {
     }
 
     /// Follows the outermost children in the scan direction until reaching a leaf.
-    fn descend_to_edge_leaf(
+    async fn descend_to_edge_leaf(
         &self,
         start_page_id: PageId,
         direction: Direction,
@@ -159,7 +164,7 @@ impl TreeReader {
         let mut expected = Some(incarnation);
 
         loop {
-            let pin = self.page_cache.fetch_page(page_id)?;
+            let pin = self.page_cache.fetch_page(page_id).await?;
             let next = {
                 let page = pin.read()?;
                 Self::check_root(page.page(), page_id, expected.take())?;
@@ -183,7 +188,7 @@ impl TreeReader {
         }
     }
 
-    fn descend_for_key(
+    async fn descend_for_key(
         &self,
         key: &[u8],
         mut expected: Option<Lsn>,
@@ -191,7 +196,7 @@ impl TreeReader {
     ) -> StorageResult<(PageId, PinGuard)> {
         let mut page_id = self.root_page_id();
         loop {
-            let pin = self.page_cache.fetch_page(page_id)?;
+            let pin = self.page_cache.fetch_page(page_id).await?;
             let kind = {
                 let page = pin.read()?;
                 Self::check_root(page.page(), page_id, expected.take())?;
@@ -200,30 +205,30 @@ impl TreeReader {
             if kind == PageKind::RawLeaf {
                 return Ok((page_id, pin));
             }
-            let (child, child_ref) = self.child_for_key(page_id, &pin, key)?;
+            let (child, child_ref) = self.child_for_key(page_id, &pin, key).await?;
             on_interior(PathFrame { page_id, child_ref });
             page_id = child;
         }
     }
 
-    pub(super) fn leaf_page_path_for_key(
+    pub(super) async fn leaf_page_path_for_key(
         &self,
         key: &[u8],
     ) -> StorageResult<(PageId, Vec<PathFrame>)> {
-        let (page_id, _, path) = self.leaf_page_pin_path_for_key(key)?;
+        let (page_id, _, path) = self.leaf_page_pin_path_for_key(key).await?;
         Ok((page_id, path))
     }
 
-    pub(super) fn leaf_page_pin_path_for_key(
+    pub(super) async fn leaf_page_pin_path_for_key(
         &self,
         key: &[u8],
     ) -> StorageResult<(PageId, PinGuard, Vec<PathFrame>)> {
         let mut path = Vec::new();
-        let (page_id, pin) = self.descend_for_key(key, None, |frame| path.push(frame))?;
+        let (page_id, pin) = self.descend_for_key(key, None, |frame| path.push(frame)).await?;
         Ok((page_id, pin, path))
     }
 
-    pub(super) fn seek(
+    pub(super) async fn seek(
         &self,
         bound: Bound<&[u8]>,
         direction: Direction,
@@ -233,13 +238,13 @@ impl TreeReader {
             Bound::Included(key) | Bound::Excluded(key) => key,
             Bound::Unbounded => {
                 let page_id =
-                    self.descend_to_edge_leaf(self.root_page_id(), direction, incarnation)?;
-                return self.leaf_edge(Some(page_id), direction);
+                    self.descend_to_edge_leaf(self.root_page_id(), direction, incarnation).await?;
+                return self.leaf_edge(Some(page_id), direction).await;
             }
         };
         let inclusive = matches!(bound, Bound::Included(_));
-        let (page_id, pin) = self.descend_for_key(key, Some(incarnation), |_| {})?;
-        let found = self.search_leaf_slot(page_id, &pin, key)?;
+        let (page_id, pin) = self.descend_for_key(key, Some(incarnation), |_| {}).await?;
+        let found = self.search_leaf_slot(page_id, &pin, key).await?;
         let (slot, sibling) = {
             let guard = pin.read()?;
             let leaf = guard.open::<Leaf>()?;
@@ -259,16 +264,16 @@ impl TreeReader {
             return Ok(Some((Position { page: page_id, slot }, pin)));
         }
         drop(pin);
-        self.leaf_edge(sibling, direction)
+        self.leaf_edge(sibling, direction).await
     }
 
-    fn leaf_edge(
+    async fn leaf_edge(
         &self,
         mut next: Option<PageId>,
         direction: Direction,
     ) -> StorageResult<Option<(Position, PinGuard)>> {
         while let Some(page_id) = next {
-            let pin = self.page_cache.fetch_page(page_id)?;
+            let pin = self.page_cache.fetch_page(page_id).await?;
             let (slot, sibling) = {
                 let page = pin.read()?;
                 let leaf = page.open::<Leaf>()?;
@@ -290,12 +295,12 @@ impl TreeReader {
         Ok(None)
     }
 
-    pub(super) fn step(
+    pub(super) async fn step(
         &self,
         position: Position,
         direction: Direction,
     ) -> StorageResult<Option<(Position, PinGuard)>> {
-        let pin = self.page_cache.fetch_page(position.page)?;
+        let pin = self.page_cache.fetch_page(position.page).await?;
         let (slot, sibling) = {
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;
@@ -312,15 +317,15 @@ impl TreeReader {
             return Ok(Some((Position { page: position.page, slot }, pin)));
         }
         drop(pin);
-        self.leaf_edge(sibling, direction)
+        self.leaf_edge(sibling, direction).await
     }
 
     /// Searches this tree for an exact byte key.
-    pub fn get(&self, key: &[u8], incarnation: Option<Lsn>) -> StorageResult<Option<Record>> {
-        let (page_id, pin) = self.descend_for_key(key, incarnation, |_| {})?;
-        match self.search_leaf_slot(page_id, &pin, key)? {
+    pub async fn get(&self, key: &[u8], incarnation: Option<Lsn>) -> StorageResult<Option<Record>> {
+        let (page_id, pin) = self.descend_for_key(key, incarnation, |_| {}).await?;
+        match self.search_leaf_slot(page_id, &pin, key).await? {
             SearchResult::Found(slot) => {
-                Record::from_pin(&self.page_cache, pin, page_id, slot).map(Some)
+                Record::from_pin(&self.page_cache, pin, page_id, slot).await.map(Some)
             }
             SearchResult::InsertAt(_) => Ok(None),
         }

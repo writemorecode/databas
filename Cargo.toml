@@ -18,6 +18,8 @@ databas-storage = { path = "crates/storage" }
 rustyline = { version = "15.0.0", default-features = false, features = ["with-file-history"] }
 thiserror = "2.0.18"
 
+futures = "0.3.34"
+
 [dev-dependencies]
 databas-relational = { path = "crates/relational" }
 similar = "2.7.0"

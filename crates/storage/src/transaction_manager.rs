@@ -637,13 +637,13 @@ impl TransactionManager {
         self.unflushed_outcome.filter(|pending| pending.txn_id == txn_id)
     }
 
-    /// Release the allocation changes only after the outcome's WAL flush succeeds.
-    pub(crate) fn finish_outcome(
+    /// Append exactly once. Retain the pending state across I/O errors.
+    pub(crate) fn prepare_outcome(
         &mut self,
         log: &mut LogManager,
         txn_id: TxnId,
         outcome: Outcome,
-    ) -> StorageResult<CompletedTransaction> {
+    ) -> StorageResult<Lsn> {
         let active = self.transaction(txn_id)?;
         match outcome {
             Outcome::Commit => {
@@ -685,7 +685,21 @@ impl TransactionManager {
             self.unflushed_outcome = Some(PendingOutcome { txn_id, outcome, lsn });
             lsn
         };
-        log.flush_through(lsn)?;
+        Ok(lsn)
+    }
+
+    /// The caller still owns WAL ordering. Never publish frees based on
+    /// mere write completion, or an acknowledgement for a different LSN.
+    pub(crate) fn complete_outcome(
+        &mut self,
+        log: &LogManager,
+        txn_id: TxnId,
+    ) -> StorageResult<CompletedTransaction> {
+        let pending = self
+            .pending_outcome(txn_id)
+            .filter(|pending| log.is_durable(pending.lsn))
+            .ok_or_else(|| invariant(InvariantViolation::UncertainTransactionOutcome { txn_id }))?;
+        let lsn = pending.lsn;
         let active = self.transactions.remove(&txn_id).ok_or_else(no_active_transaction)?;
         self.unflushed_outcome = None;
         Ok(CompletedTransaction { lsn, pending_frees: active.pending_frees })

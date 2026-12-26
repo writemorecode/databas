@@ -118,10 +118,10 @@ impl Separator {
             }
     }
 
-    fn key(&self, cache: &PageCache, page: PageId) -> StorageResult<Vec<u8>> {
+    async fn key(&self, cache: &PageCache, page: PageId) -> StorageResult<Vec<u8>> {
         match self {
             Self::Stored { inline, len, overflow } => {
-                payload::materialize_payload(cache, page, inline, *overflow, *len)
+                payload::materialize_payload(cache, page, inline, *overflow, *len).await
             }
             Self::New(key) => Ok(key.clone()),
         }
@@ -144,7 +144,7 @@ impl LeafSplitCell<'_> {
             }
     }
 
-    fn key(&self, cache: &PageCache, page: PageId) -> StorageResult<Vec<u8>> {
+    async fn key(&self, cache: &PageCache, page: PageId) -> StorageResult<Vec<u8>> {
         match self {
             Self::Stored { key_len, inline, overflow, .. } => {
                 let mut key = inline[..inline.len().min(*key_len)].to_vec();
@@ -152,7 +152,7 @@ impl LeafSplitCell<'_> {
                     let first = overflow.ok_or_else(|| {
                         payload::cell_corruption(page, CorruptionKind::CellLengthOutOfBounds)
                     })?;
-                    overflow::append_prefix(cache, first, &mut key, *key_len)?;
+                    overflow::append_prefix(cache, first, &mut key, *key_len).await?;
                 }
                 Ok(key)
             }

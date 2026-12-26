@@ -8,7 +8,7 @@ use crate::plan::{Access, Join, JoinAccess};
 use crate::relational::{Database, TableKeyBound, TableSchema};
 use crate::sql_parser::parser::op::Op;
 
-pub fn bound_join_outer(
+pub async fn bound_join_outer(
     database: &Database,
     table: &TableSchema,
     join: &mut Join,
@@ -39,7 +39,8 @@ pub fn bound_join_outer(
         true
     });
     let Some(bounds) = bounds else { return Ok(Access::Full) };
-    let Some(ScanChoice { access, .. }) = select_access(database, table, Some(bounds), &[])? else {
+    let Some(ScanChoice { access, .. }) = select_access(database, table, Some(bounds), &[]).await?
+    else {
         return Ok(Access::Full);
     };
     // Keep clustered order: a secondary scan could reorder WHERE and

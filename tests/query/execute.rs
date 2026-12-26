@@ -38,9 +38,9 @@ pub fn run(path: &Path, case: &Case<'_>, disk: bool) -> Result<(), String> {
     let database = if disk {
         dir = tempfile::tempdir()
             .map_err(|error| format!("creating temporary directory: {error}"))?;
-        Database::create(dir.path().join("query.db"))
+        futures::executor::block_on(Database::create(dir.path().join("query.db")))
     } else {
-        Database::in_memory()
+        futures::executor::block_on(Database::in_memory())
     }
     .map_err(|error| format!("creating database: {error}"))?;
     run_steps(
@@ -74,7 +74,9 @@ fn run_steps<E: QueryExecutor + Send>(
                 Action::Sql { session: name, sql, params, result } => {
                     let mut session = sessions.remove(name).unwrap_or_else(&connect);
                     let execute = move || {
-                        let output = session.execute(sql, params.as_deref().unwrap_or_default());
+                        let output = futures::executor::block_on(
+                            session.execute(sql, params.as_deref().unwrap_or_default()),
+                        );
                         (session, output)
                     };
                     let (session, output) = if concurrent || matches!(result, SqlResult::Wait) {
@@ -142,7 +144,8 @@ fn run_steps<E: QueryExecutor + Send>(
     });
 
     for (name, session) in sessions {
-        let closed = session.close().map_err(|error| format!("closing session {name}: {error}"));
+        let closed = futures::executor::block_on(session.close())
+            .map_err(|error| format!("closing session {name}: {error}"));
         result = result.and(closed);
     }
     result

@@ -9,8 +9,8 @@ use crate::plan::{Aggregate, Aggregation};
 use crate::relational::{Decimal, Value};
 use crate::sql_parser::parser::expr::AggregateFunctionKind as Kind;
 
-pub(super) fn apply(
-    rows: impl Iterator<Item = Result<Vec<Value>>>,
+pub(super) async fn apply(
+    rows: impl futures::Stream<Item = Result<Vec<Value>>>,
     plan: &Aggregation,
 ) -> Result<Vec<Vec<Value>>> {
     let mut lookup = BTreeMap::new();
@@ -20,7 +20,9 @@ pub(super) fn apply(
         lookup.insert(Key(Vec::new()), 0);
         groups.push((Vec::new(), states(plan)));
     }
-    for row in rows {
+    use futures::StreamExt;
+    futures::pin_mut!(rows);
+    while let Some(row) = rows.next().await {
         let row = row?;
         let key = plan
             .keys
@@ -317,7 +319,11 @@ mod tests {
         };
         let input =
             [decimal("0.1"), decimal("0.10"), decimal("0.20"), decimal("-0.30"), Value::Null];
-        let rows = apply(input.into_iter().map(|value| Ok(vec![value])), &plan).unwrap();
+        let rows = futures::executor::block_on(apply(
+            futures::stream::iter(input.into_iter().map(|value| Ok(vec![value]))),
+            &plan,
+        ))
+        .unwrap();
         assert_eq!(
             rows,
             [vec![
@@ -340,7 +346,11 @@ mod tests {
         };
         let input = [decimal("0.1"), decimal("0.10"), decimal("0.20"), Value::Null, Value::Null];
         assert_eq!(
-            apply(input.into_iter().map(|value| Ok(vec![value])), &plan).unwrap(),
+            futures::executor::block_on(apply(
+                futures::stream::iter(input.into_iter().map(|value| Ok(vec![value]))),
+                &plan
+            ))
+            .unwrap(),
             [
                 vec![decimal("0.1"), Value::Integer(2)],
                 vec![decimal("0.20"), Value::Integer(1)],

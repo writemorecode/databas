@@ -3,8 +3,10 @@
 //! Use [`Storage`] to open files and access trees. Physical transactions provide
 //! rollback and durability. Tree operations latch the complete traversal/edit;
 //! callers must serialize conflicting keys and predicates for isolation and
-//! exclude other users of newly created or destroyed trees through outcome. Open a physical transaction with `Storage::begin` or run a
-//! single atomic operation with `Storage::write`.
+//! exclude other users of newly created or destroyed trees through outcome.
+//! Open a physical transaction with [`Storage::begin`] or run a single atomic
+//! operation with [`Storage::write`]. Drive writes and cleanup to completion:
+//! dropping an in-flight future is not an asynchronous rollback.
 
 mod bitset;
 mod btree;

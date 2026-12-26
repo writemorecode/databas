@@ -2,10 +2,11 @@
 //! transaction registry; no storage work runs under it. Wait-for edges are
 //! derived from these queues only when a request blocks.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 use thiserror::Error;
 
@@ -45,7 +46,7 @@ pub enum LockKind {
 }
 
 /// One FIFO domain per ordered key space. Only overlapping requests compete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Space {
     Primary(TableId),
     Index(TableId, CatalogId),
@@ -174,7 +175,8 @@ pub enum LockError {
 
 #[derive(Default)]
 struct TransactionLocks {
-    held: HashSet<Space>,
+    // Handoff order must not depend on a randomized hash seed.
+    held: BTreeSet<Space>,
     waiting: Option<(Space, std::thread::ThreadId)>,
 }
 
@@ -308,7 +310,7 @@ impl Held {
 struct ResourceLocks {
     holders: HashMap<TxnId, Held>,
     queue: VecDeque<Request>,
-    changed: Option<Arc<Condvar>>,
+    changed: Option<Arc<Notify>>,
 }
 
 impl ResourceLocks {
@@ -354,9 +356,40 @@ struct State {
 #[derive(Default)]
 pub struct LockManager(Mutex<State>);
 
+// Cancellation before handoff must remove the request from both the FIFO
+// and wait graph. After handoff the lock belongs to the transaction.
+struct Queued<'a> {
+    locks: &'a LockManager,
+    id: TxnId,
+    space: Space,
+}
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.locks.state() else {
+            return;
+        };
+        let Ok(tx) = state.transaction_mut(self.id) else {
+            return;
+        };
+        if tx.waiting.take().is_none() {
+            return;
+        }
+        if let Some(table) = state.resources.get_mut(&self.space) {
+            table.queue.retain(|r| r.transaction != self.id);
+        }
+        if state.handoff(self.space).is_err() {
+            drop(state);
+            let _ = self.locks.stop();
+        }
+    }
+}
 impl LockManager {
     fn state(&self) -> Result<MutexGuard<'_, State>, LockError> {
         self.0.lock().map_err(|_poisoned| LockError::Poisoned)
+    }
+
+    pub fn has_waiters(&self) -> Result<bool, LockError> {
+        Ok(self.state()?.transactions.values().any(|txn| txn.waiting.is_some()))
     }
 
     pub fn is_waiting(&self, thread: std::thread::ThreadId) -> Result<bool, LockError> {
@@ -423,66 +456,78 @@ impl LockManager {
         Ok(())
     }
 
-    pub fn request(
+    pub async fn request(
         &self,
         txn_id: TxnId,
         space: Space,
         target: Target,
         mode: LockMode,
     ) -> Result<(), LockError> {
-        let mut state = self.state()?;
-        state.check_running(txn_id)?;
-        let transaction = state.transaction(txn_id)?;
-        debug_assert!(transaction.waiting.is_none());
-        // Reject inverted/equal-exclusive bounds before BTreeMap::range.
-        let (start, end) = target.span();
-        if start >= end {
-            return Ok(());
-        }
-        let (table_id, resource) = space.stats(&target);
-        let table = state.resources.entry(space).or_default();
-        let held = table.holders.get(&txn_id).and_then(|held| held.covering(&target));
-        if held.is_some_and(|held| held >= mode) {
-            return Ok(());
-        }
-        let request = Request { transaction: txn_id, mode, target };
-        if table.blockers(&request).next().is_none() {
-            return state.grant(space, request);
-        }
-
-        table.queue.push_back(request);
-        let changed = Arc::clone(table.changed.get_or_insert_with(Arc::default));
-        state.transaction_mut(txn_id)?.waiting = Some((space, std::thread::current().id()));
-        let cycle = state.closes_cycle(txn_id);
-        if !matches!(cycle, Ok(false)) {
-            let removed = state.resources.get_mut(&space).and_then(|table| table.queue.pop_back());
-            debug_assert_eq!(removed.map(|request| request.transaction), Some(txn_id));
-            state.transaction_mut(txn_id)?.waiting = None;
-            cycle?;
-            if let Some(stats) = &mut state.stats {
-                stats.entry((table_id, resource, mode, held.is_some())).or_default().deadlocks += 1;
-            }
-            return Err(LockError::Deadlock { txn_id });
-        }
-
-        let sample = state.stats.as_ref().map(|_| (state.stats_epoch, Instant::now()));
-        loop {
-            state = changed.wait(state).map_err(|_poisoned| LockError::Poisoned)?;
+        let (changed, table_id, resource, upgrade, sample) = {
+            let mut state = self.state()?;
             state.check_running(txn_id)?;
-            if state.transaction(txn_id)?.waiting.is_none() {
-                if let Some((epoch, start)) = sample
-                    && state.stats_epoch == epoch
-                    && let Some(stats) = &mut state.stats
-                {
-                    let elapsed = start.elapsed();
-                    let totals =
-                        stats.entry((table_id, resource, mode, held.is_some())).or_default();
-                    totals.waits += 1;
-                    totals.total_wait = totals.total_wait.saturating_add(elapsed);
-                    totals.max_wait = totals.max_wait.max(elapsed);
-                }
+            let transaction = state.transaction(txn_id)?;
+            debug_assert!(transaction.waiting.is_none());
+            // Reject inverted/equal-exclusive bounds before BTreeMap::range.
+            let (start, end) = target.span();
+            if start >= end {
                 return Ok(());
             }
+            let (table_id, resource) = space.stats(&target);
+            let table = state.resources.entry(space).or_default();
+            let held = table.holders.get(&txn_id).and_then(|held| held.covering(&target));
+            if held.is_some_and(|held| held >= mode) {
+                return Ok(());
+            }
+            let request = Request { transaction: txn_id, mode, target };
+            if table.blockers(&request).next().is_none() {
+                return state.grant(space, request);
+            }
+
+            table.queue.push_back(request);
+            let changed = Arc::clone(table.changed.get_or_insert_with(Arc::default));
+            state.transaction_mut(txn_id)?.waiting = Some((space, std::thread::current().id()));
+            let cycle = state.closes_cycle(txn_id);
+            if !matches!(cycle, Ok(false)) {
+                let removed =
+                    state.resources.get_mut(&space).and_then(|table| table.queue.pop_back());
+                debug_assert_eq!(removed.map(|request| request.transaction), Some(txn_id));
+                state.transaction_mut(txn_id)?.waiting = None;
+                cycle?;
+                if let Some(stats) = &mut state.stats {
+                    stats
+                        .entry((table_id, resource, mode, held.is_some()))
+                        .or_default()
+                        .deadlocks += 1;
+                }
+                return Err(LockError::Deadlock { txn_id });
+            }
+
+            let sample = state.stats.as_ref().map(|_| (state.stats_epoch, Instant::now()));
+            (changed, table_id, resource, held.is_some(), sample)
+        };
+        let _queued = Queued { locks: self, id: txn_id, space };
+        loop {
+            let granted = {
+                let mut state = self.state()?;
+                state.check_running(txn_id)?;
+                if state.transaction(txn_id)?.waiting.is_none() {
+                    if let Some((epoch, start)) = sample
+                        && state.stats_epoch == epoch
+                        && let Some(stats) = &mut state.stats
+                    {
+                        let elapsed = start.elapsed();
+                        let totals = stats.entry((table_id, resource, mode, upgrade)).or_default();
+                        totals.waits += 1;
+                        totals.total_wait = totals.total_wait.saturating_add(elapsed);
+                        totals.max_wait = totals.max_wait.max(elapsed);
+                    }
+                    return Ok(());
+                }
+                // Register under the same mutex used for handoff.
+                changed.notified()
+            };
+            granted.await;
         }
     }
 
@@ -513,7 +558,7 @@ impl LockManager {
         for table in state.resources.values_mut() {
             table.queue.clear();
             if let Some(changed) = table.changed.take() {
-                changed.notify_all();
+                changed.notify_waiters();
             }
         }
         for txn in state.transactions.values_mut() {
@@ -557,7 +602,7 @@ impl State {
         while let Some(table) = self.resources.get_mut(&space) {
             let Some(next) = table.queue.get(i) else {
                 if let Some(changed) = table.changed.as_ref().filter(|_| granted) {
-                    changed.notify_all();
+                    changed.notify_waiters();
                 }
                 if table.holders.is_empty() && table.queue.is_empty() {
                     self.resources.remove(&space);
@@ -645,42 +690,45 @@ mod tests {
     }
 
     fn create_table(db: &Database, name: &str) -> RelationalResult<TableId> {
-        let table = db.transact(Mode::Ddl, &[], |statement| {
-            statement.create_table(
-                name,
-                TupleSchema {
-                    columns: vec![ColumnSchema {
-                        name: "id".into(),
-                        data_type: DataType::Integer,
-                        nullable: false,
-                        primary_key: true,
-                    }],
-                },
-            )
-        })?;
+        let table = futures::executor::block_on(db.transact(Mode::Ddl, &[], async |statement| {
+            statement
+                .create_table(
+                    name,
+                    TupleSchema {
+                        columns: vec![ColumnSchema {
+                            name: "id".into(),
+                            data_type: DataType::Integer,
+                            nullable: false,
+                            primary_key: true,
+                        }],
+                    },
+                )
+                .await
+        }))?;
         Ok(table.table_id.into())
     }
 
     #[test]
     fn wait_stats_are_opt_in_and_only_include_waits_from_the_current_interval() {
         let dir = tempfile::tempdir().unwrap();
-        let db = &Database::create(dir.path().join("db")).unwrap();
+        let db = &futures::executor::block_on(Database::create(dir.path().join("db"))).unwrap();
         let first = create_table(db, "first").unwrap();
         let second = create_table(db, "second").unwrap();
         let run = |table, mode, restart| {
             thread::scope(|scope| {
-                let mut writer = db.begin(Mode::Ordinary).unwrap();
-                writer
-                    .statement::<_, RelationalError>(
-                        Mode::Ordinary,
-                        &[(table, LockMode::Exclusive)],
-                        |s| s.lock_table(table),
-                    )
-                    .unwrap();
+                let mut writer = futures::executor::block_on(db.begin(Mode::Ordinary)).unwrap();
+                futures::executor::block_on(writer.statement::<_, RelationalError>(
+                    Mode::Ordinary,
+                    &[(table, LockMode::Exclusive)],
+                    async |s| s.lock_table(table).await,
+                ))
+                .unwrap();
                 let worker = scope.spawn(move || {
-                    db.transact::<_, RelationalError>(Mode::Ordinary, &[(table, mode)], |s| {
-                        s.lock_table(table)
-                    })
+                    futures::executor::block_on(db.transact::<_, RelationalError>(
+                        Mode::Ordinary,
+                        &[(table, mode)],
+                        async |s| s.lock_table(table).await,
+                    ))
                 });
                 // Observe enqueueing only to synchronize release, not to assert stats.
                 let until = Instant::now() + Duration::from_secs(5);
@@ -701,7 +749,7 @@ mod tests {
                 if restart {
                     db.start_table_lock_stats().unwrap();
                 }
-                writer.commit().unwrap();
+                futures::executor::block_on(writer.commit()).unwrap();
                 worker.join().unwrap().unwrap();
             });
         };
@@ -740,28 +788,28 @@ mod tests {
     #[test]
     fn upgrade_deadlock_is_counted_separately_from_the_granted_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let db = &Database::create(dir.path().join("db")).unwrap();
+        let db = &futures::executor::block_on(Database::create(dir.path().join("db"))).unwrap();
         let table = create_table(db, "items").unwrap();
         db.start_table_lock_stats().unwrap();
         let ready = Barrier::new(2);
         let upgrade = || -> RelationalResult<()> {
             let prepared = (|| {
-                let mut txn = db.begin(Mode::Ordinary)?;
-                txn.statement::<_, RelationalError>(
+                let mut txn = futures::executor::block_on(db.begin(Mode::Ordinary))?;
+                futures::executor::block_on(txn.statement::<_, RelationalError>(
                     Mode::Ordinary,
                     &[(table, LockMode::Shared)],
-                    |s| s.lock_table(table),
-                )?;
+                    async |s| s.lock_table(table).await,
+                ))?;
                 Ok::<_, RelationalError>(txn)
             })();
             ready.wait();
             let mut txn = prepared?;
-            txn.statement::<_, RelationalError>(
+            futures::executor::block_on(txn.statement::<_, RelationalError>(
                 Mode::Ordinary,
                 &[(table, LockMode::Exclusive)],
-                |s| s.lock_table(table),
-            )?;
-            txn.commit()
+                async |s| s.lock_table(table).await,
+            ))?;
+            futures::executor::block_on(txn.commit())
         };
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
