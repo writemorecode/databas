@@ -121,7 +121,11 @@ impl Transaction {
                 InvariantViolation::ForeignSavepoint { txn_id: self.id },
             )));
         }
-        crate::transaction_manager::rollback_to_savepoint(&self.storage.page_cache, mark.mark).await
+        self.protect(crate::transaction_manager::rollback_to_savepoint(
+            &self.storage.page_cache,
+            mark.mark,
+        ))
+        .await
     }
 
     pub async fn commit(&mut self) -> StorageResult<()> {
@@ -133,7 +137,11 @@ impl Transaction {
     }
 
     pub async fn rollback(&mut self) -> StorageResult<()> {
-        crate::transaction_manager::rollback_transaction(&self.storage.page_cache, self.id).await
+        self.protect(crate::transaction_manager::rollback_transaction(
+            &self.storage.page_cache,
+            self.id,
+        ))
+        .await
     }
 
     /// Finish an outstanding outcome, or roll back unfinished work. A cleanup
@@ -188,12 +196,25 @@ impl Transaction {
         result
     }
 
+    // An interrupted physical edit or inverse may not yet have recorded its
+    // action boundary. Only restart can safely resolve the prefix. Commit is
+    // different: its pending LSN is recorded before the durability wait.
+    async fn protect<T>(&self, work: impl Future<Output = T>) -> T {
+        crate::cancellation::on_cancel(work, || self.abandon()).await
+    }
+
+    fn abandon(&self) {
+        if let Ok(mut transactions) = self.transactions() {
+            transactions.abandon(self.id);
+        }
+    }
+
     async fn mutate<T>(
         &self,
         boundary: TransactionSavepoint,
         work: impl AsyncFnOnce() -> StorageResult<T>,
     ) -> StorageResult<T> {
-        work().await.inspect_err(|_| {
+        self.protect(work()).await.inspect_err(|_| {
             if let Ok(mut transactions) = self.transactions() {
                 let _ = transactions.mark_failed_prefix(boundary);
             }
@@ -205,8 +226,6 @@ impl Drop for Transaction {
     fn drop(&mut self) {
         // Drop cannot perform asynchronous undo. Never silently release a
         // live transaction's logical ownership or report it committed.
-        if let Ok(mut transactions) = self.transactions() {
-            transactions.abandon(self.id);
-        }
+        self.abandon();
     }
 }

@@ -5,26 +5,57 @@ use crate::io::{Completion, Device, Handle, IoEngine, Request, ThreadPoolIoEngin
 use std::{
     io::{self, SeekFrom},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 pub mod memory;
 
 #[derive(Clone, Debug)]
-pub struct FileSystem(pub Arc<dyn IoEngine>);
+pub struct FileSystem {
+    engine: Arc<dyn IoEngine>,
+    interrupted: Arc<AtomicBool>,
+}
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid I/O completion")
 }
 
 impl FileSystem {
+    pub fn new(engine: Arc<dyn IoEngine>) -> Self {
+        Self { engine, interrupted: Arc::default() }
+    }
     pub fn threaded() -> io::Result<Self> {
-        Ok(Self(Arc::new(ThreadPoolIoEngine::new(&Device::Os, 4, 64)?)))
+        Ok(Self::new(Arc::new(ThreadPoolIoEngine::new(&Device::Os, 4, 64)?)))
     }
     pub fn memory() -> Self {
-        Self(Arc::new(memory::MemoryFs::default()))
+        Self::new(Arc::new(memory::MemoryFs::default()))
     }
     async fn request(&self, request: Request) -> io::Result<Completion> {
-        self.0.submit(request).await
+        if self.interrupted.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "I/O interrupted during a file mutation; reopen database",
+            ));
+        }
+        // An admitted write can still take effect after its waiter disappears.
+        // Do not let a retry overtake it or reuse the same staging file.
+        let mutating = matches!(
+            request,
+            Request::WriteAt(..)
+                | Request::Rename(..)
+                | Request::SetLen(..)
+                | Request::Open(_, OpenMode::Truncate | OpenMode::CreateNew | OpenMode::Create)
+        );
+        let result = self.engine.submit(request);
+        if mutating {
+            crate::cancellation::on_cancel(result, || {
+                self.interrupted.store(true, Ordering::Release)
+            })
+            .await
+        } else {
+            result.await
+        }
     }
     async fn execute(&self, request: Request) -> io::Result<()> {
         match self.request(request).await? {
