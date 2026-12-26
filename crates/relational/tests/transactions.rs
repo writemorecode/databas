@@ -331,3 +331,31 @@ fn verify_waiting_reader(stop: bool) -> RelationalResult<()> {
         Ok(())
     })
 }
+
+#[test]
+fn cancelled_statement_cannot_commit_a_partial_callback() -> RelationalResult<()> {
+    use futures::{channel::oneshot, executor::block_on};
+    let fixture = Fixture::new()?;
+    let table = fixture.create_table("items")?;
+    block_on(async {
+        let mut tx = fixture.db.begin(Mode::Ordinary).await?;
+        let write = locks(&table, LockMode::Exclusive);
+        let (inserted, mut ready) = oneshot::channel();
+        {
+            let mut statement =
+                Box::pin(tx.statement::<(), RelationalError>(Mode::Ordinary, &write, async |s| {
+                    s.insert(&table, &row(1, "partial")).await?;
+                    inserted.send(()).unwrap();
+                    std::future::pending().await
+                }));
+            futures::select! {
+                result = futures::FutureExt::fuse(&mut statement) => panic!("statement completed: {result:?}"),
+                signal = ready => signal.unwrap(),
+            }
+        }
+        assert!(tx.commit().await.is_err());
+        tx.rollback().await
+    })?;
+    assert!(fixture.keys(&table)?.is_empty());
+    Ok(())
+}

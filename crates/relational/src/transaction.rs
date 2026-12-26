@@ -138,6 +138,9 @@ impl<'db> ActiveTransaction<'db> {
             Vec::new()
         };
         let savepoint = self.physical.savepoint().await.map_err(RelationalError::from)?;
+        // Dropping the statement future must not make a partial callback
+        // committable. Only successful completion or undo re-enables it.
+        self.state = State::RollbackOnly;
         let (result, lock_failure) = {
             let mutation = mutation.map(|(_, access)| access);
             let mut statement =
@@ -158,6 +161,7 @@ impl<'db> ActiveTransaction<'db> {
                 if self.physical.status().map_err(RelationalError::from)?
                     == TransactionStatus::Active =>
             {
+                self.state = State::Active;
                 Ok(output)
             }
             Ok(result) => {
@@ -176,7 +180,7 @@ impl<'db> ActiveTransaction<'db> {
             .rollback_to(savepoint)
             .await
             .map_err(Into::into)
-            .inspect_err(|_| self.state = State::RollbackOnly)
+            .inspect(|_| self.state = State::Active)
     }
 
     fn require_usable(&self) -> RelationalResult<()> {
@@ -230,14 +234,22 @@ impl<'db> ActiveTransaction<'db> {
             return Ok(());
         }
         let result = self.physical.close().await;
-        let result = self.complete(result);
-        self.state = State::Closed;
-        result
+        self.complete(result)
     }
 
     /// Completes cleanup and reports any storage or lock-release error.
     pub async fn close(mut self) -> RelationalResult<()> {
         self.finish_on_close().await
+    }
+}
+
+impl Drop for ActiveTransaction<'_> {
+    fn drop(&mut self) {
+        if self.is_active() {
+            // The physical owner fails closed on abandonment. Wake any
+            // queued readers rather than hanging or exposing dirty rows.
+            let _ = self.database.locks.stop();
+        }
     }
 }
 

@@ -99,7 +99,7 @@ impl Storage {
         options: StorageOptions,
         mode: OpenMode,
     ) -> StorageResult<Self> {
-        Box::pin(Self::open_in(FileSystem(io), path.as_ref(), options, mode)).await
+        Box::pin(Self::open_in(FileSystem::new(io), path.as_ref(), options, mode)).await
     }
 
     pub(crate) async fn open_in(
@@ -201,16 +201,16 @@ impl Storage {
         work: impl AsyncFnOnce(&Transaction) -> StorageResult<T>,
     ) -> StorageResult<T> {
         let mut transaction = self.begin().await?;
-        match work(&transaction).await {
-            Ok(output) => {
-                transaction.commit().await?;
-                Ok(output)
-            }
-            Err(error) => {
-                transaction.rollback().await?;
-                Err(error)
-            }
+        let result = async {
+            let output = work(&transaction).await?;
+            transaction.commit().await?;
+            Ok(output)
         }
+        .await;
+        if result.is_err() {
+            transaction.close().await?;
+        }
+        result
     }
 
     /// Reports whether a known tree root's page is allocated. A file may have
