@@ -14,7 +14,7 @@ use crate::relational::{Decimal, Timestamp, Value};
 const MAGIC: [u8; 4] = *b"DBAS";
 const VERSION: u16 = 1;
 const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
-const HEADER_LEN: usize = 12;
+pub(crate) const HEADER_LEN: usize = 12;
 
 pub(crate) const STARTUP: u8 = 0x01;
 pub(crate) const READY: u8 = 0x02;
@@ -189,6 +189,12 @@ pub(crate) fn read_frame(reader: &mut impl Read) -> Result<Option<Frame>, Protoc
     }
     reader.read_exact(&mut header[1..])?;
 
+    let mut frame = decode_header(&header)?;
+    reader.read_exact(&mut frame.payload)?;
+    Ok(Some(frame))
+}
+
+pub(crate) fn decode_header(header: &[u8; HEADER_LEN]) -> Result<Frame, ProtocolError> {
     if header[..4] != MAGIC {
         return Err(ProtocolError::InvalidMagic);
     }
@@ -204,9 +210,7 @@ pub(crate) fn read_frame(reader: &mut impl Read) -> Result<Option<Frame>, Protoc
     if length > MAX_PAYLOAD_LEN {
         return Err(ProtocolError::FrameTooLarge { length });
     }
-    let mut payload = vec![0; length];
-    reader.read_exact(&mut payload)?;
-    Ok(Some(Frame { kind: header[6], payload }))
+    Ok(Frame { kind: header[6], payload: vec![0; length] })
 }
 
 pub(crate) fn write_frame(
@@ -214,6 +218,12 @@ pub(crate) fn write_frame(
     kind: u8,
     payload: &[u8],
 ) -> Result<(), ProtocolError> {
+    writer.write_all(&encode_header(kind, payload)?)?;
+    writer.write_all(payload)?;
+    Ok(())
+}
+
+pub(crate) fn encode_header(kind: u8, payload: &[u8]) -> Result<[u8; HEADER_LEN], ProtocolError> {
     if payload.len() > MAX_PAYLOAD_LEN {
         return Err(ProtocolError::FrameTooLarge { length: payload.len() });
     }
@@ -224,9 +234,7 @@ pub(crate) fn write_frame(
     header[4..6].copy_from_slice(&VERSION.to_be_bytes());
     header[6] = kind;
     header[8..12].copy_from_slice(&length.to_be_bytes());
-    writer.write_all(&header)?;
-    writer.write_all(payload)?;
-    Ok(())
+    Ok(header)
 }
 
 pub(crate) fn encode_error(code: ErrorCode, message: &str) -> Vec<u8> {

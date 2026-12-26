@@ -1,7 +1,7 @@
 //! Concurrent Databas TCP server.
 //!
-//! Each accepted connection owns a session on a worker thread. Transactions
-//! coordinate through shared storage and table leases.
+//! Each accepted connection owns a session in a local Tokio task. A bounded
+//! set of runtime threads multiplexes these tasks; storage has its own workers.
 
 use std::{
     io,
@@ -16,6 +16,12 @@ use std::{
 };
 
 use thiserror::Error;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::{JoinSet, LocalSet},
+};
+
+const CONNECTIONS_PER_RUNTIME: usize = 64;
 
 use crate::error::DatabaseError;
 use crate::protocol;
@@ -80,6 +86,8 @@ pub enum ServerError {
     /// A worker stopped while the server was running.
     #[error("database worker {worker_id} stopped unexpectedly")]
     WorkerStopped { worker_id: usize },
+    #[error("database task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
     /// The configured logical database name is invalid.
     #[error("invalid database name: {0}")]
     InvalidDatabaseName(&'static str),
@@ -113,7 +121,7 @@ impl Server {
         Ok(Self { listener, database: Arc::new(database), database_name })
     }
 
-    /// Accepts connections forever and submits each connection as one pool job.
+    /// Accepts connections forever and submits each connection as one Tokio task.
     /// Connections exceeding the bounded pool queue capacity are closed immediately,
     /// keeping the supervisor responsive to failures even under overload.
     ///
@@ -144,12 +152,24 @@ impl Server {
             }
             if let Err(error) = futures::executor::block_on(database.checkpoint()) {
                 checkpoint_shutdown.stop();
-                let _ = failures.send(error);
+                let _ = failures.send(ServerError::Storage(error));
             }
         })?;
-
-        let result = self.accept_connections(&pool, &failure_sender, &failure_receiver, &shutdown);
+        let (sockets, incoming) = async_channel::bounded(worker_count);
+        for _ in 0..worker_count {
+            let worker = RuntimeWorker {
+                database: Arc::clone(&self.database),
+                database_name: self.database_name.clone(),
+                incoming: incoming.clone(),
+                shutdown: Arc::clone(&shutdown),
+                failures: failure_sender.clone(),
+            };
+            pool.try_execute(move || worker.drive())?;
+        }
+        drop(incoming);
+        let result = self.accept_connections(&pool, &sockets, &failure_receiver);
         shutdown.stop();
+        drop(sockets);
         drop(checkpoint_task);
         // Wake table-lock waiters before joining. In-flight storage syscalls
         // cannot be interrupted safely; shutdown waits for them to return.
@@ -169,38 +189,22 @@ impl Server {
     fn accept_connections(
         &self,
         pool: &ThreadPool,
-        failures: &mpsc::Sender<RelationalError>,
-        failure_receiver: &Receiver<RelationalError>,
-        shutdown: &Arc<Cancellation>,
+        sockets: &async_channel::Sender<TcpStream>,
+        failure_receiver: &Receiver<ServerError>,
     ) -> Result<(), ServerError> {
         self.listener.set_nonblocking(true)?;
         loop {
             check_workers(pool, failure_receiver)?;
             match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let database = Arc::clone(&self.database);
-                    let database_name = self.database_name.clone();
-                    let failures = failures.clone();
-                    let shutdown = Arc::clone(shutdown);
-                    let submission = pool.try_execute(move || {
-                        if shutdown.stopped.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if let Err(error) =
-                            serve_connection(stream, &database, &database_name, &shutdown)
-                        {
-                            shutdown.stop();
-                            let _ = failures.send(error);
-                        }
-                    });
-                    match submission {
-                        Ok(()) | Err(ThreadPoolError::QueueFull) => {}
-                        Err(error) => return Err(error.into()),
+                Ok((stream, _)) => match sockets.try_send(stream) {
+                    Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                    Err(async_channel::TrySendError::Closed(_)) => {
+                        return Err(ThreadPoolError::QueueClosed.into());
                     }
-                }
+                },
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     match failure_receiver.recv_timeout(SUPERVISOR_POLL_INTERVAL) {
-                        Ok(error) => return Err(error.into()),
+                        Ok(error) => return Err(error),
                         Err(RecvTimeoutError::Timeout) => check_stopped_worker(pool)?,
                         Err(RecvTimeoutError::Disconnected) => {
                             return Err(ThreadPoolError::QueueClosed.into());
@@ -216,17 +220,75 @@ impl Server {
     #[cfg(test)]
     fn serve_one(&self) -> Result<(), ServerError> {
         let (stream, _) = self.listener.accept()?;
-        serve_connection(stream, &self.database, &self.database_name, &Cancellation::default())?;
-        Ok(())
+        let (send, incoming) = async_channel::bounded(1);
+        send.try_send(stream).map_err(|_closed| ThreadPoolError::QueueClosed)?;
+        drop(send);
+        let (failures, receiver) = mpsc::channel();
+        RuntimeWorker {
+            database: Arc::clone(&self.database),
+            database_name: self.database_name.clone(),
+            incoming,
+            failures,
+            shutdown: Arc::default(),
+        }
+        .drive();
+        receiver.try_recv().map_or(Ok(()), Err)
     }
 }
 
-fn check_workers(
-    pool: &ThreadPool,
-    failures: &Receiver<RelationalError>,
-) -> Result<(), ServerError> {
+/// One local executor per pool worker. Join every admitted task even after
+/// a fatal error: dropping a future cannot perform asynchronous rollback.
+struct RuntimeWorker {
+    database: Arc<Database>,
+    database_name: String,
+    incoming: async_channel::Receiver<TcpStream>,
+    failures: mpsc::Sender<ServerError>,
+    shutdown: Arc<Cancellation>,
+}
+
+impl RuntimeWorker {
+    fn drive(&self) {
+        match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => LocalSet::new().block_on(&runtime, self.run()),
+            Err(error) => self.fail(error.into()),
+        }
+    }
+
+    fn fail(&self, error: ServerError) {
+        self.shutdown.stop();
+        let _ = self.failures.send(error);
+    }
+
+    async fn run(&self) {
+        let mut tasks = JoinSet::new();
+        let mut accepting = true;
+        while accepting || !tasks.is_empty() {
+            tokio::select! {
+                stream = self.incoming.recv(), if accepting && tasks.len()<CONNECTIONS_PER_RUNTIME => {
+                    let Ok(stream)=stream else {accepting=false;continue};
+                    if self.shutdown.stopped.load(Ordering::Acquire) {accepting=false;continue;}
+                    let db=Arc::clone(&self.database);
+                    let name=self.database_name.clone();
+                    let shutdown=Arc::clone(&self.shutdown);
+                    tasks.spawn_local(async move {
+                        serve_connection(stream,&db,&name,&shutdown).await?;
+                        Ok::<_,ServerError>(())
+                    });
+                }
+                Some(result)=tasks.join_next(), if !tasks.is_empty() => {
+                    if let Err(error)=result.map_err(ServerError::Task).and_then(std::convert::identity) {
+                        self.fail(error);
+                        accepting=false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_workers(pool: &ThreadPool, failures: &Receiver<ServerError>) -> Result<(), ServerError> {
     match failures.try_recv() {
-        Ok(error) => return Err(error.into()),
+        Ok(error) => return Err(error),
         Err(TryRecvError::Empty) => {}
         Err(TryRecvError::Disconnected) => return Err(ThreadPoolError::QueueClosed.into()),
     }
@@ -240,8 +302,8 @@ fn check_stopped_worker(pool: &ThreadPool) -> Result<(), ServerError> {
     Ok(())
 }
 
-fn serve_connection(
-    mut stream: TcpStream,
+async fn serve_connection(
+    stream: TcpStream,
     database: &Database,
     database_name: &str,
     shutdown: &Cancellation,
@@ -249,26 +311,57 @@ fn serve_connection(
     let Ok(_registration) = shutdown.register(&stream) else {
         return Ok(());
     };
-    if configure_stream(&stream).is_err() {
+    let Ok(mut stream) = Socket::new(stream) else {
         return Ok(());
-    }
-    match handle_connection(&mut stream, database, database_name, shutdown) {
+    };
+    match handle_connection(&mut stream, database, database_name, shutdown).await {
         Ok(()) | Err(ConnectionError::Protocol(_)) => Ok(()),
         Err(ConnectionError::Storage(error)) => Err(error),
     }
 }
 
-fn configure_stream(stream: &TcpStream) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_nodelay(true)?;
-    if cfg!(debug_assertions) {
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
-    } else {
-        stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
-        stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))?;
+/// Keep one frame codec for the blocking client and the async server.
+/// Only socket operations have deadlines, never admitted database work.
+struct Socket(tokio::net::TcpStream);
+
+impl Socket {
+    fn new(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        stream.set_nodelay(true)?;
+        Ok(Self(tokio::net::TcpStream::from_std(stream)?))
     }
-    Ok(())
+}
+
+async fn socket_wait<T>(
+    timeout: Duration,
+    io: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if cfg!(debug_assertions) {
+        return io.await;
+    }
+    tokio::time::timeout(timeout, io).await.map_err(|_elapsed| io::ErrorKind::TimedOut)?
+}
+impl Socket {
+    async fn read_frame(&mut self) -> Result<Option<protocol::Frame>, protocol::ProtocolError> {
+        let mut header = [0; protocol::HEADER_LEN];
+        if socket_wait(SOCKET_READ_TIMEOUT, self.0.read(&mut header[..1])).await? == 0 {
+            return Ok(None);
+        }
+        socket_wait(SOCKET_READ_TIMEOUT, self.0.read_exact(&mut header[1..])).await?;
+        let mut frame = protocol::decode_header(&header)?;
+        socket_wait(SOCKET_READ_TIMEOUT, self.0.read_exact(&mut frame.payload)).await?;
+        Ok(Some(frame))
+    }
+    async fn write_frame(
+        &mut self,
+        kind: u8,
+        payload: &[u8],
+    ) -> Result<(), protocol::ProtocolError> {
+        let header = protocol::encode_header(kind, payload)?;
+        socket_wait(SOCKET_WRITE_TIMEOUT, self.0.write_all(&header)).await?;
+        socket_wait(SOCKET_WRITE_TIMEOUT, self.0.write_all(payload)).await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -279,34 +372,35 @@ enum ConnectionError {
     Storage(#[from] RelationalError),
 }
 
-fn handle_connection(
-    stream: &mut TcpStream,
+async fn handle_connection(
+    stream: &mut Socket,
     database: &Database,
     database_name: &str,
     shutdown: &Cancellation,
 ) -> Result<(), ConnectionError> {
-    let startup = match protocol::read_frame(stream) {
+    let startup = match stream.read_frame().await {
         Ok(Some(frame)) => frame,
         Ok(None) => return Ok(()),
         Err(error @ protocol::ProtocolError::Io(_)) => return Err(error.into()),
         Err(error) => {
-            send_protocol_error(stream, &error)?;
+            send_protocol_error(stream, &error).await?;
             return Ok(());
         }
     };
     if startup.kind != STARTUP {
-        send_error(stream, ErrorCode::InvalidRequest, "first client message must be STARTUP")?;
+        send_error(stream, ErrorCode::InvalidRequest, "first client message must be STARTUP")
+            .await?;
         return Ok(());
     }
     let requested_name = match std::str::from_utf8(&startup.payload) {
         Ok(name) => name,
         Err(_) => {
-            send_error(stream, ErrorCode::InvalidRequest, "database name is not UTF-8")?;
+            send_error(stream, ErrorCode::InvalidRequest, "database name is not UTF-8").await?;
             return Ok(());
         }
     };
     if protocol::validate_database_name(requested_name).is_err() {
-        send_error(stream, ErrorCode::InvalidRequest, "database name is invalid")?;
+        send_error(stream, ErrorCode::InvalidRequest, "database name is invalid").await?;
         return Ok(());
     }
     if requested_name != database_name {
@@ -314,14 +408,15 @@ fn handle_connection(
             stream,
             ErrorCode::DatabaseNotFound,
             "requested database is not served by this endpoint",
-        )?;
+        )
+        .await?;
         return Ok(());
     }
-    protocol::write_frame(stream, READY, &[])?;
+    stream.write_frame(READY, &[]).await?;
 
     let mut session = Session::new(database);
-    let result = handle_queries(stream, &mut session, shutdown);
-    let cleanup = futures::executor::block_on(session.close());
+    let result = handle_queries(stream, &mut session, shutdown).await;
+    let cleanup = session.close().await;
     // Preserve the original critical failure, but never hide failed cleanup
     // behind an ordinary disconnect, malformed frame, or socket timeout.
     if matches!(result, Err(ConnectionError::Storage(_))) {
@@ -331,8 +426,8 @@ fn handle_connection(
     result
 }
 
-fn handle_queries(
-    stream: &mut TcpStream,
+async fn handle_queries(
+    stream: &mut Socket,
     session: &mut Session<'_>,
     shutdown: &Cancellation,
 ) -> Result<(), ConnectionError> {
@@ -340,12 +435,12 @@ fn handle_queries(
         if shutdown.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let frame = match protocol::read_frame(stream) {
+        let frame = match stream.read_frame().await {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(()),
             Err(error @ protocol::ProtocolError::Io(_)) => return Err(error.into()),
             Err(error) => {
-                send_protocol_error(stream, &error)?;
+                send_protocol_error(stream, &error).await?;
                 return Ok(());
             }
         };
@@ -355,13 +450,12 @@ fn handle_queries(
                     stream,
                     ErrorCode::InvalidRequest,
                     "transaction status payload must be empty",
-                )?;
+                )
+                .await?;
             } else {
-                protocol::write_frame(
-                    stream,
-                    TRANSACTION_STATUS,
-                    &[u8::from(session.has_active_transaction())],
-                )?;
+                stream
+                    .write_frame(TRANSACTION_STATUS, &[u8::from(session.has_active_transaction())])
+                    .await?;
             }
             continue;
         }
@@ -369,19 +463,19 @@ fn handle_queries(
             QUERY => match std::str::from_utf8(&frame.payload) {
                 Ok(sql) => (sql, Vec::new()),
                 Err(_) => {
-                    send_error(stream, ErrorCode::InvalidRequest, "query is not UTF-8")?;
+                    send_error(stream, ErrorCode::InvalidRequest, "query is not UTF-8").await?;
                     continue;
                 }
             },
             PARAMETERIZED_QUERY => match protocol::decode_parameterized_query(&frame.payload) {
                 Ok(request) => request,
                 Err(error) => {
-                    send_error(stream, ErrorCode::InvalidRequest, &error.to_string())?;
+                    send_error(stream, ErrorCode::InvalidRequest, &error.to_string()).await?;
                     continue;
                 }
             },
             _ => {
-                send_error(stream, ErrorCode::InvalidRequest, "expected a query message")?;
+                send_error(stream, ErrorCode::InvalidRequest, "expected a query message").await?;
                 continue;
             }
         };
@@ -390,36 +484,36 @@ fn handle_queries(
         if shutdown.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        match futures::executor::block_on(session.execute_sql_with_params(sql, &params)) {
-            Ok(SessionOutput::Statement(output)) => send_output(stream, output)?,
+        match session.execute_sql_with_params(sql, &params).await {
+            Ok(SessionOutput::Statement(output)) => send_output(stream, output).await?,
             Ok(SessionOutput::CommandOk) => {
-                protocol::write_frame(stream, COMPLETE, &[COMPLETE_COMMAND_OK])?;
+                stream.write_frame(COMPLETE, &[COMPLETE_COMMAND_OK]).await?;
             }
-            Err(error) => send_database_error(stream, error)?,
+            Err(error) => send_database_error(stream, error).await?,
         }
     }
 }
 
-fn send_output(stream: &mut TcpStream, output: QueryOutput) -> Result<(), ConnectionError> {
+async fn send_output(stream: &mut Socket, output: QueryOutput) -> Result<(), ConnectionError> {
     match output {
         QueryOutput::Rows { columns, rows } => {
             let description = protocol::encode_row_description(&columns)?;
-            protocol::write_frame(stream, ROW_DESCRIPTION, &description)?;
+            stream.write_frame(ROW_DESCRIPTION, &description).await?;
             let mut count = 0_u64;
             for row in rows {
                 let row = match row {
                     Ok(row) => row,
                     Err(ExecutorError::Storage(error)) => {
-                        send_storage_error(stream, error)?;
+                        send_storage_error(stream, error).await?;
                         return Ok(());
                     }
                     Err(error) => {
-                        send_error(stream, executor_error_code(&error), &error.to_string())?;
+                        send_error(stream, executor_error_code(&error), &error.to_string()).await?;
                         return Ok(());
                     }
                 };
                 let payload = protocol::encode_row(&row)?;
-                protocol::write_frame(stream, ROW, &payload)?;
+                stream.write_frame(ROW, &payload).await?;
                 count = count
                     .checked_add(1)
                     .ok_or(protocol::ProtocolError::Malformed("query returned too many rows"))?;
@@ -427,32 +521,32 @@ fn send_output(stream: &mut TcpStream, output: QueryOutput) -> Result<(), Connec
             let mut payload = Vec::with_capacity(9);
             payload.push(COMPLETE_ROWS);
             payload.extend_from_slice(&count.to_be_bytes());
-            protocol::write_frame(stream, COMPLETE, &payload)?;
+            stream.write_frame(COMPLETE, &payload).await?;
             Ok(())
         }
         QueryOutput::Explain(plan) => {
             let mut payload = Vec::with_capacity(1 + plan.len());
             payload.push(COMPLETE_EXPLAIN);
             payload.extend_from_slice(plan.as_bytes());
-            protocol::write_frame(stream, COMPLETE, &payload)?;
+            stream.write_frame(COMPLETE, &payload).await?;
             Ok(())
         }
         QueryOutput::RowsAffected(count) => {
             let mut payload = Vec::with_capacity(9);
             payload.push(COMPLETE_ROWS_AFFECTED);
             payload.extend_from_slice(&count.to_be_bytes());
-            protocol::write_frame(stream, COMPLETE, &payload)?;
+            stream.write_frame(COMPLETE, &payload).await?;
             Ok(())
         }
         QueryOutput::SchemaAffected => {
-            protocol::write_frame(stream, COMPLETE, &[COMPLETE_SCHEMA_AFFECTED])?;
+            stream.write_frame(COMPLETE, &[COMPLETE_SCHEMA_AFFECTED]).await?;
             Ok(())
         }
     }
 }
 
-fn send_protocol_error(
-    stream: &mut TcpStream,
+async fn send_protocol_error(
+    stream: &mut Socket,
     error: &protocol::ProtocolError,
 ) -> Result<(), protocol::ProtocolError> {
     let code = if matches!(error, protocol::ProtocolError::UnsupportedVersion(_)) {
@@ -460,45 +554,45 @@ fn send_protocol_error(
     } else {
         ErrorCode::ProtocolError
     };
-    send_error(stream, code, &error.to_string())
+    send_error(stream, code, &error.to_string()).await
 }
 
-fn send_error(
-    stream: &mut TcpStream,
+async fn send_error(
+    stream: &mut Socket,
     code: ErrorCode,
     message: &str,
 ) -> Result<(), protocol::ProtocolError> {
     let payload = protocol::encode_error(code, message);
-    protocol::write_frame(stream, ERROR, &payload)
+    stream.write_frame(ERROR, &payload).await
 }
 
-fn send_database_error(
-    stream: &mut TcpStream,
+async fn send_database_error(
+    stream: &mut Socket,
     error: DatabaseError<'_>,
 ) -> Result<(), ConnectionError> {
     match error {
         DatabaseError::Storage(error)
         | DatabaseError::Planner(PlannerError::Storage(error))
         | DatabaseError::Executor(ExecutorError::Storage(error)) => {
-            send_storage_error(stream, error)
+            send_storage_error(stream, error).await
         }
         DatabaseError::Io(error) => Err(RelationalError::Io(error).into()),
         error => {
             let code = database_error_code(&error);
-            send_error(stream, code, &error.to_string())?;
+            send_error(stream, code, &error.to_string()).await?;
             Ok(())
         }
     }
 }
 
-fn send_storage_error(
-    stream: &mut TcpStream,
+async fn send_storage_error(
+    stream: &mut Socket,
     error: RelationalError,
 ) -> Result<(), ConnectionError> {
     if error.is_fatal() {
         return Err(error.into());
     }
-    send_error(stream, storage_error_code(&error), &error.to_string())?;
+    send_error(stream, storage_error_code(&error), &error.to_string()).await?;
     Ok(())
 }
 
@@ -589,13 +683,11 @@ mod tests {
         excess.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         let supervisor = thread::spawn(move || {
-            let (failures, receiver) = mpsc::channel();
-            let result = server.accept_connections(
-                &pool,
-                &failures,
-                &receiver,
-                &Arc::new(Cancellation::default()),
-            );
+            let (_failures, receiver) = mpsc::channel();
+            let (sockets, _incoming) = async_channel::bounded(1);
+            let filler = TcpListener::bind("127.0.0.1:0").unwrap();
+            sockets.try_send(TcpStream::connect(filler.local_addr().unwrap()).unwrap()).unwrap();
+            let result = server.accept_connections(&pool, &sockets, &receiver);
             done_tx.send(result).unwrap();
             pool.shutdown()
         });
@@ -621,6 +713,52 @@ mod tests {
         cancellation.stop();
         let _registration = cancellation.register(&stream).unwrap();
         assert!(protocol::read_frame(&mut client).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_runtime_multiplexes_idle_connections_and_lock_waiters() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (send, incoming) = async_channel::bounded(4);
+        let (failures, receiver) = mpsc::channel();
+        let worker = RuntimeWorker {
+            database: Arc::new(futures::executor::block_on(Database::in_memory()).unwrap()),
+            database_name: "main".into(),
+            incoming,
+            failures,
+            shutdown: Arc::default(),
+        };
+        let db = Arc::clone(&worker.database);
+        let host = thread::spawn(move || {
+            let runtime = thread::spawn(move || worker.drive());
+            for _ in 0..3 {
+                send.send_blocking(listener.accept().unwrap().0).unwrap();
+            }
+            drop(send);
+            runtime.join().unwrap();
+        });
+        let idle = TcpStream::connect(addr).unwrap();
+        let mut first = Client::connect(addr, "main").unwrap();
+        first.execute("CREATE TABLE t (id INT PRIMARY KEY);").unwrap();
+        first.execute("BEGIN;").unwrap();
+        first.execute("INSERT INTO t (id) VALUES (1);").unwrap();
+        let second = thread::spawn(move || {
+            let mut client = Client::connect(addr, "main").unwrap();
+            client.execute("SELECT id FROM t;").unwrap()
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !db.has_lock_waiters().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        first.execute("COMMIT;").unwrap();
+        assert_eq!(
+            second.join().unwrap(),
+            QueryResult::Rows { columns: vec!["id".into()], rows: vec![vec![Value::Integer(1)]] }
+        );
+        drop((first, idle));
+        host.join().unwrap();
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
