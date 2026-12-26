@@ -8,13 +8,7 @@ use std::{
 
 pub mod memory;
 
-#[derive(Clone, Copy, Debug)]
-pub enum OpenMode {
-    Existing,
-    Create,
-    CreateNew,
-    Truncate,
-}
+pub use crate::io::OpenMode;
 
 #[derive(Clone, Debug)]
 pub enum FileSystem {

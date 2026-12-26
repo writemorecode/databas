@@ -35,6 +35,9 @@ panic = "abort"
 workspace = true
 
 [workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+await_holding_invalid_type = "deny"
 # Don't panic
 expect_used = "deny"
 get_unwrap = "deny"
