@@ -467,7 +467,9 @@ impl LockManager {
             let mut state = self.state()?;
             state.check_running(txn_id)?;
             let transaction = state.transaction(txn_id)?;
-            debug_assert!(transaction.waiting.is_none());
+            if transaction.waiting.is_some() {
+                return Err(LockError::Invariant("overlapping lock requests in one transaction"));
+            }
             // Reject inverted/equal-exclusive bounds before BTreeMap::range.
             let (start, end) = target.span();
             if start >= end {

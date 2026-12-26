@@ -223,7 +223,6 @@ fn cold_page_loads_are_shared_and_failed_reservations_reusable() {
     assert_eq!(reads, 1);
 }
 
-#[cfg(panic = "unwind")]
 #[test]
 fn abandoning_a_driver_with_suspended_writers_does_not_wait_on_its_own_tasks() {
     let mut sim = Simulation::new(89);

@@ -10,6 +10,7 @@
 
 mod bitset;
 mod btree;
+mod cancellation;
 mod database_header;
 mod disk_format;
 mod disk_manager;
