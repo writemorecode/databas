@@ -30,6 +30,7 @@ mod page_operation;
 mod page_patch;
 mod page_recovery;
 mod recovery;
+pub mod simulation;
 
 mod transaction_manager;
 

@@ -28,6 +28,22 @@ pub enum OpenMode {
 #[derive(Clone, Debug)]
 pub struct Handle(Arc<DeviceFile>);
 
+/// Native engines can use the same object and lifetime as the blocking
+/// backend. Keep the handle alive until the kernel completes the request.
+#[cfg(unix)]
+impl Handle {
+    pub fn from_file(file: fs::File) -> Self {
+        Self(Arc::new(DeviceFile::Os(file)))
+    }
+
+    pub fn as_file(&self) -> Option<&fs::File> {
+        match &*self.0 {
+            DeviceFile::Os(file) => Some(file),
+            DeviceFile::Memory(_) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum DeviceFile {
     #[cfg(unix)]
@@ -52,6 +68,20 @@ pub enum Request {
     Sync(Handle),
 }
 
+impl Request {
+    pub(crate) fn tear(&self, prefix: usize) -> io::Result<()> {
+        if let Self::WriteAt(file, offset, bytes) = self
+            && let DeviceFile::Memory(f) = &*file.0
+        {
+            let mut file = guard(f)?;
+            let bytes = &bytes[..prefix.min(bytes.len())];
+            write_at(&mut *file, *offset, bytes)?;
+            file.tear(*offset, bytes)?;
+        }
+        Err(io::Error::other("simulated torn write"))
+    }
+}
+
 #[derive(Debug)]
 pub enum Completion {
     File(Handle),
@@ -64,6 +94,11 @@ pub enum Completion {
 
 pub type IoFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Completion>> + Send + 'a>>;
 
+/// Submission is lazy. Dropping before admission can cancel; dropping after
+/// admission only discards the reply. A write must complete the entire buffer
+/// or report an error. Reads may be short. Metadata operations and barriers
+/// are never inferred from queue order. Do not execute blocking syscalls or
+/// call back into database algorithms when polling the returned future.
 pub trait IoEngine: Debug + Send + Sync {
     fn submit(&self, request: Request) -> IoFuture<'_>;
 }
@@ -121,7 +156,7 @@ impl Device {
                 Self::Os => {
                     let _ = path;
                 }
-                Self::Memory(_) => {}
+                Self::Memory(fs) => fs.sync_parent(&path),
             },
             Lock(file) => match &*file.0 {
                 DeviceFile::Memory(f) => guard(f)?.try_lock()?,
@@ -163,7 +198,7 @@ impl Device {
                 DeviceFile::Os(f) => guard(f)?.set_len(len)?,
             },
             Sync(file) => match &*file.0 {
-                DeviceFile::Memory(_) => {}
+                DeviceFile::Memory(f) => guard(f)?.sync_all()?,
                 #[cfg(unix)]
                 DeviceFile::Os(f) => f.sync_all()?,
                 #[cfg(not(unix))]
