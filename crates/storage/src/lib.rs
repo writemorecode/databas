@@ -15,6 +15,9 @@ mod doublewrite;
 mod engine;
 pub mod error;
 mod filesystem;
+pub mod io;
+#[cfg(test)]
+mod io_tests;
 pub(crate) mod log_manager;
 mod logical_undo;
 mod overflow;
