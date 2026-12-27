@@ -155,9 +155,27 @@ struct Task {
     future: Pin<Box<dyn Future<Output = ()>>>,
 }
 
+/// SplitMix64 with fixed constants, independent of host RNG and library versions.
+/// Use separate streams for scheduling, client scripts and fault selection.
+pub struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    }
+}
+
 pub struct Simulation {
     seed: u64,
-    random: u64,
+    random: Random,
     tasks: Vec<Option<Task>>,
     io: Arc<SimulatedIoEngine>,
     fs: MemoryFs,
@@ -172,7 +190,7 @@ impl Simulation {
     fn with_files(seed: u64, fs: MemoryFs) -> Self {
         Self {
             seed,
-            random: seed,
+            random: Random(seed),
             tasks: Vec::new(),
             io: Arc::default(),
             fs,
@@ -233,14 +251,7 @@ impl Simulation {
             && queue.pending.is_empty()
             && queue.timers.is_empty()
     }
-    /// SplitMix64 with fixed constants, independent of host RNG and library versions.
-    fn choice(&mut self, count: usize) -> usize {
-        self.random = self.random.wrapping_add(0x9e3779b97f4a7c15);
-        let mut x = self.random;
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-        usize::try_from((x ^ (x >> 31)) % count as u64).unwrap_or_default()
-    }
+
     /// Choose an action in stable task/submission order. Device effects are
     /// applied on this step, not when the request was first polled.
     pub fn step(&mut self) -> Result<Option<Event>, SimulationError> {
@@ -274,7 +285,7 @@ impl Simulation {
         if count == 0 {
             return Err(self.stalled());
         }
-        let index = self.choice(count);
+        let index = usize::try_from(self.random.next_u64() % count as u64).unwrap_or_default();
         let event = if let Some(&id) = ready.get(index) {
             let Some(task) = self.tasks[id].as_mut() else {
                 return Err(self.stalled());
