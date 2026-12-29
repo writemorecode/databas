@@ -5,8 +5,10 @@ edition = "2024"
 
 [dependencies]
 databas-storage = { path = "../storage" }
+futures = "0.3.34"
 thiserror = "2.0.18"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.55.0", features = ["sync"] }
 
 [dev-dependencies]
 tempfile = "3.25.0"
