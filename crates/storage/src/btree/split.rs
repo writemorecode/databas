@@ -28,21 +28,21 @@ impl TreeWriter {
             .collect()
     }
 
-    pub(super) fn snapshot_leaf_pair_cells<'a>(
+    pub(super) async fn snapshot_leaf_pair_cells<'a>(
         &self,
         left: PageId,
         left_snapshot: &'a mut [u8; PAGE_SIZE],
         right: PageId,
         right_snapshot: &'a mut [u8; PAGE_SIZE],
     ) -> StorageResult<Vec<LeafSplitCell<'a>>> {
-        *left_snapshot = *self.page_cache.fetch_page(left)?.read()?.page();
-        *right_snapshot = *self.page_cache.fetch_page(right)?.read()?.page();
+        *left_snapshot = *self.page_cache.fetch_page(left).await?.read()?.page();
+        *right_snapshot = *self.page_cache.fetch_page(right).await?.read()?.page();
         let mut cells = Self::read_leaf_cells_from_snapshot(left_snapshot)?;
         cells.extend(Self::read_leaf_cells_from_snapshot(right_snapshot)?);
         Ok(cells)
     }
 
-    pub(super) fn build_leaf_page(
+    pub(super) async fn build_leaf_page(
         &self,
         cells: &[LeafSplitCell<'_>],
         previous: Option<PageId>,
@@ -59,7 +59,7 @@ impl TreeWriter {
                     leaf.insert_payload_at(slot, *key_len, *value_len, *overflow, inline)?;
                 }
                 LeafSplitCell::New { key, value } => {
-                    self.insert_leaf_payload_at(&mut leaf, slot, key, value)?;
+                    self.insert_leaf_payload_at(&mut leaf, slot, key, value).await?;
                 }
             }
         }
@@ -67,7 +67,7 @@ impl TreeWriter {
     }
 
     /// Rebuilds a split leaf pair from ordered materialized cells.
-    fn split_leaf_cells(
+    async fn split_leaf_cells(
         &self,
         leaf_page_id: PageId,
         leaf_pin_guard: &PinGuard,
@@ -85,25 +85,26 @@ impl TreeWriter {
             .ok_or(StorageError::Internal(InternalError::InvariantViolation(
                 InvariantViolation::EmptyLeafSplit,
             )))?
-            .key(&self.page_cache, leaf_page_id)?;
+            .key(&self.page_cache, leaf_page_id)
+            .await?;
         let (right_page_id, right_page_guard) =
-            self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Leaf)?;
+            self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Leaf).await?;
         debug_assert_ne!(leaf_page_id, right_page_id, "split pages must be distinct");
         drop(right_page_guard);
 
         let left_page_image =
-            self.build_leaf_page(left_cells, prev_page_id, Some(right_page_id))?;
+            self.build_leaf_page(left_cells, prev_page_id, Some(right_page_id)).await?;
         let right_page_image =
-            self.build_leaf_page(right_cells, Some(leaf_page_id), next_page_id)?;
+            self.build_leaf_page(right_cells, Some(leaf_page_id), next_page_id).await?;
 
-        let right_pin = self.page_cache.fetch_page(right_page_id)?;
-        right_pin.replace_body(self.txn_id, &right_page_image)?;
+        let right_pin = self.page_cache.fetch_page(right_page_id).await?;
+        right_pin.replace_body(self.txn_id, &right_page_image).await?;
         drop(right_pin);
-        leaf_pin_guard.replace_body(self.txn_id, &left_page_image)?;
+        leaf_pin_guard.replace_body(self.txn_id, &left_page_image).await?;
         self.mark_tree_mutated();
 
         if let Some(next_page_id) = next_page_id {
-            self.set_previous(next_page_id, PageKind::RawLeaf, Some(right_page_id))?;
+            self.set_previous(next_page_id, PageKind::RawLeaf, Some(right_page_id)).await?;
         }
 
         Ok(PendingSplit {
@@ -113,7 +114,7 @@ impl TreeWriter {
         })
     }
 
-    pub(super) fn split_existing_leaf(
+    pub(super) async fn split_existing_leaf(
         &self,
         page_id: PageId,
         pin: &PinGuard,
@@ -121,10 +122,10 @@ impl TreeWriter {
         let snapshot = *pin.read()?.page();
         let leaf = RawLeaf::<Read<'_>>::open(&snapshot)?;
         let cells = Self::read_leaf_cells_from_snapshot(&snapshot)?;
-        self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells)
+        self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells).await
     }
 
-    pub(super) fn split_leaf_with_edit(
+    pub(super) async fn split_leaf_with_edit(
         &self,
         page_id: PageId,
         pin: &PinGuard,
@@ -148,57 +149,62 @@ impl TreeWriter {
                 std::mem::replace(cell, new).overflow()
             }
         };
-        let split =
-            self.split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells)?;
+        let split = self
+            .split_leaf_cells(page_id, pin, leaf.prev_page_id(), leaf.next_page_id(), &cells)
+            .await?;
         super::reclaim::reclaim_chains(
             &self.page_cache,
             self.txn_id,
             overflow.into_iter().collect(),
-        )?;
+        )
+        .await?;
         Ok(split)
     }
 
     /// Installs a new interior root in the existing root page after the old root split.
-    pub(super) fn install_new_root(&self, pending: &PendingSplit) -> StorageResult<()> {
+    pub(super) async fn install_new_root(&self, pending: &PendingSplit) -> StorageResult<()> {
         let root_page_id = self.root_page_id();
         debug_assert_eq!(
             pending.left_page_id, root_page_id,
             "root split must report the old root page as its left page"
         );
 
-        let root_pin = self.page_cache.fetch_page(root_page_id)?;
+        let root_pin = self.page_cache.fetch_page(root_page_id).await?;
         let root_snapshot = {
             let root_guard = root_pin.read()?;
             *root_guard.page()
         };
 
         let left_kind = super::root::read_page_kind(&root_snapshot, root_page_id)?.into();
-        let (left_page_id, left_page_pin) = self.page_cache.new_page(self.txn_id, left_kind)?;
-        left_page_pin.replace_body(self.txn_id, &root_snapshot)?;
-        self.relink_copied_root_left_child(left_page_id, pending.right_page_id)?;
+        let (left_page_id, left_page_pin) =
+            self.page_cache.new_page(self.txn_id, left_kind).await?;
+        left_page_pin.replace_body(self.txn_id, &root_snapshot).await?;
+        self.relink_copied_root_left_child(left_page_id, pending.right_page_id).await?;
 
         let mut image = [0; PAGE_SIZE];
         let mut root_page =
             RawInterior::<Write<'_>>::initialize_with_rightmost(&mut image, pending.right_page_id);
-        self.insert_separator(&mut root_page, left_page_id, &pending.separator)?;
-        root_pin.replace_body(self.txn_id, &image)?;
+        self.insert_separator(&mut root_page, left_page_id, &pending.separator).await?;
+        root_pin.replace_body(self.txn_id, &image).await?;
         Ok(())
     }
 
-    fn relink_copied_root_left_child(
+    async fn relink_copied_root_left_child(
         &self,
         left_page_id: PageId,
         right_page_id: PageId,
     ) -> StorageResult<()> {
-        let left_pin = self.page_cache.fetch_page(left_page_id)?;
+        let left_pin = self.page_cache.fetch_page(left_page_id).await?;
         let kind = read_page_kind(left_pin.read()?.page(), left_page_id)?;
-        self.set_previous(right_page_id, kind, Some(left_page_id))?;
-        left_pin.edit_body(self.txn_id, |bytes| {
-            let header = PageHeader::view_mut(bytes);
-            header.set_prev_page_id(None);
-            header.set_next_page_id(Some(right_page_id));
-            Ok(())
-        })?;
+        self.set_previous(right_page_id, kind, Some(left_page_id)).await?;
+        left_pin
+            .edit_body(self.txn_id, |bytes| {
+                let header = PageHeader::view_mut(bytes);
+                header.set_prev_page_id(None);
+                header.set_next_page_id(Some(right_page_id));
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 }

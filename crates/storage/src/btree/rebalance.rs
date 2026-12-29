@@ -110,9 +110,12 @@ fn separator_chains(children: &[SeparatedChild]) -> impl Iterator<Item = PageId>
 
 impl TreeWriter {
     /// Returns the largest key in a leaf page, or `None` when the page is empty.
-    pub(super) fn read_leaf_max_key(&self, page_id: PageId) -> StorageResult<Option<Vec<u8>>> {
+    pub(super) async fn read_leaf_max_key(
+        &self,
+        page_id: PageId,
+    ) -> StorageResult<Option<Vec<u8>>> {
         let (mut key, len, overflow) = {
-            let pin = self.page_cache.fetch_page(page_id)?;
+            let pin = self.page_cache.fetch_page(page_id).await?;
             let page = pin.read()?;
             let leaf = page.open::<Leaf>()?;
             let Some(slot) = leaf.slot_count().checked_sub(1) else { return Ok(None) };
@@ -127,22 +130,22 @@ impl TreeWriter {
         if key.len() != len {
             let first = overflow
                 .ok_or_else(|| cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds))?;
-            crate::overflow::append_prefix(&self.page_cache, first, &mut key, len)?;
+            crate::overflow::append_prefix(&self.page_cache, first, &mut key, len).await?;
         }
         Ok(Some(key))
     }
 
     /// Collects ordered child entries using separator keys already stored in one interior page.
-    fn read_children(&self, page_id: PageId) -> StorageResult<Children> {
-        self.read_children_with_links(page_id).map(|(children, _, _)| children)
+    async fn read_children(&self, page_id: PageId) -> StorageResult<Children> {
+        self.read_children_with_links(page_id).await.map(|(children, _, _)| children)
     }
 
-    fn read_children_with_links(
+    async fn read_children_with_links(
         &self,
         page_id: PageId,
     ) -> StorageResult<(Children, Option<PageId>, Option<PageId>)> {
         let snapshot = {
-            let pin = self.page_cache.fetch_page(page_id)?;
+            let pin = self.page_cache.fetch_page(page_id).await?;
             let page = pin.read()?;
             *page.page()
         };
@@ -163,7 +166,7 @@ impl TreeWriter {
     }
 
     /// Reinitializes an interior page from ordered `children` and sibling links.
-    fn rewrite_interior_page(
+    async fn rewrite_interior_page(
         &self,
         page_id: PageId,
         children: ChildSpan<'_>,
@@ -179,23 +182,25 @@ impl TreeWriter {
             interior.set_prev_page_id(prev_page_id);
             interior.set_next_page_id(next_page_id);
             for child in children.separated {
-                self.insert_separator(&mut interior, child.page, &child.separator)?;
+                self.insert_separator(&mut interior, child.page, &child.separator).await?;
             }
         }
 
-        self.page_cache.fetch_page(page_id)?.replace_body(self.txn_id, &page_image)
+        self.page_cache.fetch_page(page_id).await?.replace_body(self.txn_id, &page_image).await
     }
 
     /// Splits an existing interior page after refreshed separators no longer fit.
-    fn split_existing_interior_page(
+    async fn split_existing_interior_page(
         &self,
         page_id: PageId,
         children: &Children,
         overflow: &mut OverflowMoves,
     ) -> StorageResult<PendingSplit> {
-        let (prev_page_id, next_page_id) = self.links(page_id, PageKind::RawInterior)?;
-        let (right_page_id, right_page_guard) =
-            self.page_cache.new_page(self.txn_id, crate::page_recovery::PageInitKind::Interior)?;
+        let (prev_page_id, next_page_id) = self.links(page_id, PageKind::RawInterior).await?;
+        let (right_page_id, right_page_guard) = self
+            .page_cache
+            .new_page(self.txn_id, crate::page_recovery::PageInitKind::Interior)
+            .await?;
         drop(right_page_guard);
 
         let split_index = Self::choose_interior_fitting_split(&children.separated)
@@ -204,25 +209,30 @@ impl TreeWriter {
         overflow.keep(left);
         overflow.keep(right);
         overflow.keep_separator(separator);
-        self.rewrite_interior_page(page_id, left, prev_page_id, Some(right_page_id))?;
-        self.rewrite_interior_page(right_page_id, right, Some(page_id), next_page_id)?;
+        self.rewrite_interior_page(page_id, left, prev_page_id, Some(right_page_id)).await?;
+        self.rewrite_interior_page(right_page_id, right, Some(page_id), next_page_id).await?;
 
         if let Some(next_page_id) = next_page_id {
-            self.set_previous(next_page_id, PageKind::RawInterior, Some(right_page_id))?;
+            self.set_previous(next_page_id, PageKind::RawInterior, Some(right_page_id)).await?;
         }
 
         Ok(PendingSplit { separator: separator.clone(), left_page_id: page_id, right_page_id })
     }
 
-    pub(super) fn propagate_split(
+    pub(super) async fn propagate_split(
         &self,
         path: &[PathFrame],
         split: PendingSplit,
     ) -> StorageResult<()> {
-        self.repair_path(split.left_page_id, path, Change::Split { pages: split, maximum: None })
+        Box::pin(self.repair_path(
+            split.left_page_id,
+            path,
+            Change::Split { pages: split, maximum: None },
+        ))
+        .await
     }
 
-    pub(super) fn repair_deleted_leaf(
+    pub(super) async fn repair_deleted_leaf(
         &self,
         leaf: PageId,
         path: &[PathFrame],
@@ -233,15 +243,15 @@ impl TreeWriter {
         let change = if empty {
             Change::Empty
         } else {
-            let maximum = if removed_maximum { self.read_leaf_max_key(leaf)? } else { None };
+            let maximum = if removed_maximum { self.read_leaf_max_key(leaf).await? } else { None };
             Change::Present { maximum, rebalance }
         };
-        self.repair_path(leaf, path, change)
+        Box::pin(self.repair_path(leaf, path, change)).await
     }
 
     /// The saved path still names each parent even after we replace one or two
     /// of its children. The next iteration consumes the change to that parent.
-    fn repair_path(
+    async fn repair_path(
         &self,
         mut child: PageId,
         path: &[PathFrame],
@@ -252,13 +262,13 @@ impl TreeWriter {
             let parent = frame.page_id;
             let rebalance = match &change {
                 Change::Present { maximum, rebalance } => {
-                    let rebalance = *rebalance && self.underoccupied(child, kind)?;
+                    let rebalance = *rebalance && self.underoccupied(child, kind).await?;
                     if !rebalance {
                         if maximum.is_none() {
                             return Ok(());
                         }
                         if frame.child_ref == ChildSlotRef::Rightmost {
-                            let pin = self.page_cache.fetch_page(parent)?;
+                            let pin = self.page_cache.fetch_page(parent).await?;
                             if pin.read()?.open::<Interior>()?.rightmost_child() != child {
                                 return Err(cell_corruption(
                                     parent,
@@ -274,7 +284,7 @@ impl TreeWriter {
                 }
                 _ => false,
             };
-            let (mut children, previous, next) = self.read_children_with_links(parent)?;
+            let (mut children, previous, next) = self.read_children_with_links(parent).await?;
             let child_index = match frame.child_ref {
                 ChildSlotRef::Slot(slot) => usize::from(slot),
                 ChildSlotRef::Rightmost => children.separated.len(),
@@ -310,11 +320,12 @@ impl TreeWriter {
                     true
                 }
                 Change::Empty => {
-                    self.unlink_page(child, kind)?;
+                    self.unlink_page(child, kind).await?;
                     if rightmost {
                         if let Some(entry) = children.separated.pop() {
                             children.rightmost = entry.page;
-                            parent_maximum = Some(entry.separator.key(&self.page_cache, parent)?);
+                            parent_maximum =
+                                Some(entry.separator.key(&self.page_cache, parent).await?);
                         } else {
                             parent_empty = true;
                         }
@@ -334,7 +345,8 @@ impl TreeWriter {
                     }
                     if rebalance
                         && let Some(edit) =
-                            self.balance_pair(&children, child_index, kind, &mut overflow)?
+                            Box::pin(self.balance_pair(&children, child_index, kind, &mut overflow))
+                                .await?
                     {
                         match edit {
                             PairEdit::Merged { left } => {
@@ -358,21 +370,27 @@ impl TreeWriter {
             };
             change = if parent_empty {
                 if parent == self.root_page_id() {
-                    let image = self.build_leaf_page(&[], None, None)?;
-                    self.page_cache.fetch_page(parent)?.replace_body(self.txn_id, &image)?;
+                    let image = self.build_leaf_page(&[], None, None).await?;
+                    self.page_cache
+                        .fetch_page(parent)
+                        .await?
+                        .replace_body(self.txn_id, &image)
+                        .await?;
                     Change::Present { maximum: None, rebalance: false }
                 } else {
                     Change::Empty
                 }
             } else if rewrite && !Self::interior_children_fit(&children.separated) {
                 Change::Split {
-                    pages: self.split_existing_interior_page(parent, &children, &mut overflow)?,
+                    pages: self
+                        .split_existing_interior_page(parent, &children, &mut overflow)
+                        .await?,
                     maximum: parent_maximum,
                 }
             } else {
                 overflow.keep(children.view());
                 if rewrite {
-                    self.rewrite_interior_page(parent, children.view(), previous, next)?;
+                    self.rewrite_interior_page(parent, children.view(), previous, next).await?;
                 }
                 Change::Present { maximum: parent_maximum, rebalance: retired.is_some() }
             };
@@ -381,9 +399,10 @@ impl TreeWriter {
                 &self.page_cache,
                 self.txn_id,
                 overflow.before.difference(&overflow.kept).copied().collect(),
-            )?;
+            )
+            .await?;
             if let Some(retired) = retired {
-                self.page_cache.dealloc_page(self.txn_id, retired)?;
+                self.page_cache.dealloc_page(self.txn_id, retired).await?;
             }
             if matches!(change, Change::Present { maximum: None, rebalance: false }) {
                 return Ok(());
@@ -392,12 +411,12 @@ impl TreeWriter {
             kind = PageKind::RawInterior;
         }
         match change {
-            Change::Split { pages, .. } => self.install_new_root(&pages),
-            _ => self.shrink_root(),
+            Change::Split { pages, .. } => self.install_new_root(&pages).await,
+            _ => self.shrink_root().await,
         }
     }
 
-    fn balance_pair(
+    async fn balance_pair(
         &self,
         parent: &Children,
         child: usize,
@@ -410,17 +429,22 @@ impl TreeWriter {
             PageKind::RawLeaf => {
                 let mut left_snapshots = ([0; PAGE_SIZE], [0; PAGE_SIZE]);
                 let mut right_snapshots = ([0; PAGE_SIZE], [0; PAGE_SIZE]);
-                let load = |index: usize, first, second| -> StorageResult<_> {
+                let load = async |index: usize, first, second| -> StorageResult<_> {
                     let (left, right) = sibling_ids(parent, index)?;
-                    let items = self.snapshot_leaf_pair_cells(left, first, right, second)?;
+                    let items = self.snapshot_leaf_pair_cells(left, first, right, second).await?;
                     Ok(Pair { left: index, items })
                 };
                 let Some((pair, balance)) = choose_pair(
-                    left.map(|i| load(i, &mut left_snapshots.0, &mut left_snapshots.1))
-                        .transpose()?,
-                    right
-                        .map(|i| load(i, &mut right_snapshots.0, &mut right_snapshots.1))
-                        .transpose()?,
+                    if let Some(i) = left {
+                        Some(load(i, &mut left_snapshots.0, &mut left_snapshots.1).await?)
+                    } else {
+                        None
+                    },
+                    if let Some(i) = right {
+                        Some(load(i, &mut right_snapshots.0, &mut right_snapshots.1).await?)
+                    } else {
+                        None
+                    },
                     |cells| Self::choose_leaf_rebalance_split(cells),
                     |cells| Self::leaf_cells_fit(cells),
                     |cells| Self::choose_leaf_fitting_split(cells),
@@ -438,7 +462,8 @@ impl TreeWriter {
                         let separator = left
                             .last()
                             .ok_or_else(|| Self::missing_child_max_key_error(page))?
-                            .key(&self.page_cache, page)?;
+                            .key(&self.page_cache, page)
+                            .await?;
                         (
                             PairPages::Split { left, right },
                             PairEdit::Redistributed {
@@ -453,18 +478,23 @@ impl TreeWriter {
                     pair.left,
                     kind,
                     pages,
-                    |this, page, cells, prev, next| {
-                        let image = this.build_leaf_page(cells, prev, next)?;
-                        this.page_cache.fetch_page(page)?.replace_body(this.txn_id, &image)
+                    async |this, page, cells, prev, next| {
+                        let image = this.build_leaf_page(cells, prev, next).await?;
+                        this.page_cache
+                            .fetch_page(page)
+                            .await?
+                            .replace_body(this.txn_id, &image)
+                            .await
                     },
-                )?;
+                )
+                .await?;
                 Ok(Some(edit))
             }
             PageKind::RawInterior => {
-                let load = |index: usize| -> StorageResult<_> {
+                let load = async |index: usize| -> StorageResult<_> {
                     let (left, right) = sibling_ids(parent, index)?;
-                    let mut left = self.read_children(left)?;
-                    let right = self.read_children(right)?;
+                    let mut left = self.read_children(left).await?;
+                    let right = self.read_children(right).await?;
                     left.separated.push(SeparatedChild {
                         page: left.rightmost,
                         separator: parent.separated[index].separator.clone(),
@@ -474,8 +504,8 @@ impl TreeWriter {
                     Ok(Pair { left: index, items: left })
                 };
                 let Some((pair, balance)) = choose_pair(
-                    left.map(load).transpose()?,
-                    right.map(load).transpose()?,
+                    if let Some(i) = left { Some(load(i).await?) } else { None },
+                    if let Some(i) = right { Some(load(i).await?) } else { None },
                     |children: &Children| {
                         Self::choose_interior_rebalance_split(&children.separated)
                     },
@@ -505,48 +535,49 @@ impl TreeWriter {
                         )
                     }
                 };
-                self.rewrite_pair(parent, pair.left, kind, pages, Self::rewrite_interior_page)?;
+                self.rewrite_pair(parent, pair.left, kind, pages, Self::rewrite_interior_page)
+                    .await?;
                 Ok(Some(edit))
             }
         }
     }
 
-    fn rewrite_pair<T>(
+    async fn rewrite_pair<T>(
         &self,
         parent: &Children,
         index: usize,
         kind: PageKind,
         images: PairPages<T>,
-        write: impl Fn(&Self, PageId, T, Option<PageId>, Option<PageId>) -> StorageResult<()>,
+        write: impl AsyncFn(&Self, PageId, T, Option<PageId>, Option<PageId>) -> StorageResult<()>,
     ) -> StorageResult<()> {
         let (left_id, right_id) = sibling_ids(parent, index)?;
-        let (prev, left_next) = self.links(left_id, kind)?;
-        let (right_prev, next) = self.links(right_id, kind)?;
+        let (prev, left_next) = self.links(left_id, kind).await?;
+        let (right_prev, next) = self.links(right_id, kind).await?;
         if left_next != Some(right_id) || right_prev != Some(left_id) {
             return Err(cell_corruption(left_id, CorruptionKind::InvalidPageGraph));
         }
 
         match images {
             PairPages::Merge(image) => {
-                write(self, left_id, image, prev, next)?;
+                write(self, left_id, image, prev, next).await?;
                 if let Some(next) = next {
-                    self.set_previous(next, kind, Some(left_id))?;
+                    self.set_previous(next, kind, Some(left_id)).await?;
                 }
             }
             PairPages::Split { left, right } => {
-                write(self, left_id, left, prev, Some(right_id))?;
-                write(self, right_id, right, Some(left_id), next)?;
+                write(self, left_id, left, prev, Some(right_id)).await?;
+                write(self, right_id, right, Some(left_id), next).await?;
             }
         }
         Ok(())
     }
 
-    pub(super) fn leaf_page_underoccupied(&self, leaf: PageId) -> StorageResult<bool> {
-        self.underoccupied(leaf, PageKind::RawLeaf)
+    pub(super) async fn leaf_page_underoccupied(&self, leaf: PageId) -> StorageResult<bool> {
+        self.underoccupied(leaf, PageKind::RawLeaf).await
     }
 
-    fn underoccupied(&self, page: PageId, kind: PageKind) -> StorageResult<bool> {
-        let pin = self.page_cache.fetch_page(page)?;
+    async fn underoccupied(&self, page: PageId, kind: PageKind) -> StorageResult<bool> {
+        let pin = self.page_cache.fetch_page(page).await?;
         let guard = pin.read()?;
         Ok(match kind {
             PageKind::RawLeaf => guard.open::<Leaf>()?.is_underoccupied()?,
@@ -554,51 +585,59 @@ impl TreeWriter {
         })
     }
 
-    fn links(&self, id: PageId, kind: PageKind) -> StorageResult<(Option<PageId>, Option<PageId>)> {
-        let pin = self.page_cache.fetch_page(id)?;
+    async fn links(
+        &self,
+        id: PageId,
+        kind: PageKind,
+    ) -> StorageResult<(Option<PageId>, Option<PageId>)> {
+        let pin = self.page_cache.fetch_page(id).await?;
         let guard = pin.read()?;
         expect_page_kind(guard.page(), id, kind, "B+-tree sibling")?;
         let header = PageHeader::view(guard.page());
         Ok((header.prev_page_id(), header.next_page_id()))
     }
 
-    pub(super) fn set_previous(
+    pub(super) async fn set_previous(
         &self,
         page: PageId,
         kind: PageKind,
         previous: Option<PageId>,
     ) -> StorageResult<()> {
-        self.edit_links(page, kind, |header| header.set_prev_page_id(previous))
+        self.edit_links(page, kind, |header| header.set_prev_page_id(previous)).await
     }
 
-    fn edit_links(
+    async fn edit_links(
         &self,
         id: PageId,
         kind: PageKind,
         edit: impl FnOnce(&mut PageHeader),
     ) -> StorageResult<()> {
-        self.page_cache.fetch_page(id)?.edit_body(self.txn_id, |bytes| {
-            expect_page_kind(bytes, id, kind, "B+-tree sibling")?;
-            edit(PageHeader::view_mut(bytes));
-            Ok(())
-        })
+        self.page_cache
+            .fetch_page(id)
+            .await?
+            .edit_body(self.txn_id, |bytes| {
+                expect_page_kind(bytes, id, kind, "B+-tree sibling")?;
+                edit(PageHeader::view_mut(bytes));
+                Ok(())
+            })
+            .await
     }
 
-    fn unlink_page(&self, id: PageId, kind: PageKind) -> StorageResult<()> {
-        let (previous, next) = self.links(id, kind)?;
+    async fn unlink_page(&self, id: PageId, kind: PageKind) -> StorageResult<()> {
+        let (previous, next) = self.links(id, kind).await?;
         if let Some(previous) = previous {
-            self.edit_links(previous, kind, |header| header.set_next_page_id(next))?;
+            self.edit_links(previous, kind, |header| header.set_next_page_id(next)).await?;
         }
         if let Some(next) = next {
-            self.set_previous(next, kind, previous)?;
+            self.set_previous(next, kind, previous).await?;
         }
         Ok(())
     }
 
-    fn shrink_root(&self) -> StorageResult<()> {
+    async fn shrink_root(&self) -> StorageResult<()> {
         let root = self.root_page_id();
         loop {
-            let pin = self.page_cache.fetch_page(root)?;
+            let pin = self.page_cache.fetch_page(root).await?;
             let child = {
                 let page = pin.read()?;
                 if read_page_kind(page.page(), root)? == PageKind::RawLeaf {
@@ -610,12 +649,12 @@ impl TreeWriter {
                 }
                 interior.rightmost_child()
             };
-            let mut image = *self.page_cache.fetch_page(child)?.read()?.page();
+            let mut image = *self.page_cache.fetch_page(child).await?.read()?.page();
             let header = PageHeader::view_mut(&mut image);
             header.set_prev_page_id(None);
             header.set_next_page_id(None);
-            pin.replace_body(self.txn_id, &image)?;
-            self.page_cache.dealloc_page(self.txn_id, child)?;
+            pin.replace_body(self.txn_id, &image).await?;
+            self.page_cache.dealloc_page(self.txn_id, child).await?;
         }
     }
 }

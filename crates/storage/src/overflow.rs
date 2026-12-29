@@ -62,7 +62,7 @@ fn chain_error(page_id: Option<PageId>, kind: CorruptionKind) -> StorageError {
     })
 }
 
-fn walk<T>(
+async fn walk<T>(
     cache: &PageCache,
     first: PageId,
     expected: usize,
@@ -74,7 +74,7 @@ fn walk<T>(
         let id = next.ok_or_else(|| {
             chain_error(None, CorruptionKind::OverflowChainTooShort { expected, actual: consumed })
         })?;
-        let pin = cache.fetch_page(id)?;
+        let pin = cache.fetch_page(id).await?;
         let page = pin.read()?;
         next = next_page_id(id, page.page())?;
         let count = (expected - consumed).min(OVERFLOW_PAYLOAD_SIZE);
@@ -86,25 +86,25 @@ fn walk<T>(
     Ok(Chain::Complete(next))
 }
 
-pub fn append_exact(
+pub async fn append_exact(
     cache: &PageCache,
     first: PageId,
     buffer: &mut Vec<u8>,
     end: usize,
 ) -> StorageResult<()> {
-    append(cache, first, buffer, end, true)
+    append(cache, first, buffer, end, true).await
 }
 
-pub fn append_prefix(
+pub async fn append_prefix(
     cache: &PageCache,
     first: PageId,
     buffer: &mut Vec<u8>,
     end: usize,
 ) -> StorageResult<()> {
-    append(cache, first, buffer, end, false)
+    append(cache, first, buffer, end, false).await
 }
 
-fn append(
+async fn append(
     cache: &PageCache,
     first: PageId,
     buffer: &mut Vec<u8>,
@@ -115,7 +115,8 @@ fn append(
     let result = walk(cache, first, expected, |chunk| {
         buffer.extend_from_slice(chunk);
         ControlFlow::<std::convert::Infallible>::Continue(())
-    })?;
+    })
+    .await?;
     if let Chain::Complete(Some(page)) = result
         && exact
     {
@@ -124,7 +125,7 @@ fn append(
     Ok(())
 }
 
-pub fn compare_tail(
+pub async fn compare_tail(
     cache: &PageCache,
     first: PageId,
     mut probe: &[u8],
@@ -139,7 +140,8 @@ pub fn compare_tail(
         }
         probe = &probe[len..];
         ControlFlow::Continue(())
-    })?;
+    })
+    .await?;
     match result {
         Chain::Stopped(ordering) => Ok(ordering),
         Chain::Complete(_) => Ok(remaining_key_len.cmp(&probe_len)),
@@ -147,16 +149,16 @@ pub fn compare_tail(
 }
 
 /// Writes `payload` into a newly allocated overflow chain.
-pub fn write_chain(
+pub async fn write_chain(
     page_cache: &PageCache,
     txn_id: TxnId,
     payload: &[u8],
 ) -> StorageResult<Option<PageId>> {
-    write_chain_from_slices(page_cache, txn_id, payload, &[])
+    write_chain_from_slices(page_cache, txn_id, payload, &[]).await
 }
 
 /// Writes two consecutive payload slices without concatenating them in memory.
-pub fn write_chain_from_slices(
+pub async fn write_chain_from_slices(
     page_cache: &PageCache,
     txn_id: TxnId,
     mut first: &[u8],
@@ -170,7 +172,7 @@ pub fn write_chain_from_slices(
     let mut previous_page_id = None;
     while !first.is_empty() || !second.is_empty() {
         let (page_id, pin) =
-            page_cache.new_page(txn_id, crate::page_recovery::PageInitKind::Overflow)?;
+            page_cache.new_page(txn_id, crate::page_recovery::PageInitKind::Overflow).await?;
         pin.edit_body(txn_id, |page| {
             let mut write_offset = HEADER_SIZE;
             while write_offset < PAGE_CONTENT_END && (!first.is_empty() || !second.is_empty()) {
@@ -185,19 +187,22 @@ pub fn write_chain_from_slices(
                 }
             }
             Ok(())
-        })?;
+        })
+        .await?;
         drop(pin);
 
         if first_page_id.is_none() {
             first_page_id = Some(page_id);
         }
         if let Some(previous_page_id) = previous_page_id {
-            let previous_pin = page_cache.fetch_page(previous_page_id)?;
-            previous_pin.edit_body(txn_id, |bytes| {
-                next_page_id(previous_page_id, bytes)?;
-                PageHeader::view_mut(bytes).set_next_page_id(Some(page_id));
-                Ok(())
-            })?;
+            let previous_pin = page_cache.fetch_page(previous_page_id).await?;
+            previous_pin
+                .edit_body(txn_id, |bytes| {
+                    next_page_id(previous_page_id, bytes)?;
+                    PageHeader::view_mut(bytes).set_next_page_id(Some(page_id));
+                    Ok(())
+                })
+                .await?;
         }
         previous_page_id = Some(page_id);
     }

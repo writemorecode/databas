@@ -10,7 +10,7 @@ use super::{
     page,
 };
 
-pub(super) fn reclaim_chains(
+pub(super) async fn reclaim_chains(
     cache: &PageCache,
     txn_id: TxnId,
     roots: Vec<PageId>,
@@ -25,10 +25,10 @@ pub(super) fn reclaim_chains(
                     crate::error::CorruptionKind::InvalidPageGraph,
                 ));
             }
-            let pin = cache.fetch_page(id)?;
+            let pin = cache.fetch_page(id).await?;
             next = overflow::next_page_id(id, pin.read()?.page())?;
             drop(pin);
-            cache.dealloc_page(txn_id, id)?;
+            cache.dealloc_page(txn_id, id).await?;
         }
     }
     Ok(())
@@ -39,7 +39,7 @@ enum Owned {
     Overflow { page: PageId, expected: usize, consumed: usize },
 }
 
-fn walk(cache: &PageCache, root: PageId, mut visit: impl FnMut(PageId)) -> StorageResult<()> {
+async fn walk(cache: &PageCache, root: PageId, mut visit: impl FnMut(PageId)) -> StorageResult<()> {
     let mut pending = vec![Owned::Node(root)];
     let mut visited = HashSet::new();
     while let Some(edge) = pending.pop() {
@@ -49,7 +49,7 @@ fn walk(cache: &PageCache, root: PageId, mut visit: impl FnMut(PageId)) -> Stora
         if !visited.insert(id) {
             return Err(cell_corruption(id, CorruptionKind::InvalidPageGraph));
         }
-        let pin = cache.fetch_page(id)?;
+        let pin = cache.fetch_page(id).await?;
         let bytes = pin.read()?;
         match edge {
             Owned::Node(_) => {
@@ -109,18 +109,18 @@ fn walk(cache: &PageCache, root: PageId, mut visit: impl FnMut(PageId)) -> Stora
     Ok(())
 }
 
-pub fn validate_tree_page_formats(cache: &PageCache, root: PageId) -> StorageResult<()> {
-    walk(cache, root, |_| {})
+pub async fn validate_tree_page_formats(cache: &PageCache, root: PageId) -> StorageResult<()> {
+    walk(cache, root, |_| {}).await
 }
 
 /// Enumerate ownership before changing allocation state. Sibling links only
 /// describe navigation.
-pub fn destroy_tree(cache: &PageCache, txn_id: TxnId, root: PageId) -> StorageResult<()> {
+pub async fn destroy_tree(cache: &PageCache, txn_id: TxnId, root: PageId) -> StorageResult<()> {
     let mut pages = Vec::new();
-    walk(cache, root, |id| pages.push(id))?;
+    walk(cache, root, |id| pages.push(id)).await?;
     cache.tree_mutation_epoch(root)?.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     for id in pages.into_iter().rev() {
-        cache.dealloc_page(txn_id, id)?;
+        cache.dealloc_page(txn_id, id).await?;
     }
     Ok(())
 }

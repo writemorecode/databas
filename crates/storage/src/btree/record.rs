@@ -8,7 +8,7 @@ pub struct Record {
 }
 
 impl Record {
-    pub(super) fn from_pin(
+    pub(super) async fn from_pin(
         cache: &PageCache,
         pin: PinGuard,
         page_id: PageId,
@@ -24,7 +24,7 @@ impl Record {
         drop(pin);
         let payload_len = cell.key_len + cell.value_len;
         if let Some(first) = cell.first_overflow_page_id {
-            crate::overflow::append_exact(cache, first, &mut bytes, payload_len)?;
+            crate::overflow::append_exact(cache, first, &mut bytes, payload_len).await?;
         }
         if bytes.len() != payload_len {
             return Err(cell_corruption(page_id, CorruptionKind::CellLengthOutOfBounds));
