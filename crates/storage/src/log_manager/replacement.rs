@@ -1,32 +1,30 @@
 //! Crash-safe WAL replacement after the covered database pages are durable.
 
-use std::{
-    io::{BufWriter, Write},
-    path::Path,
-};
+use std::path::Path;
 
 use super::{
     LogManager, LogManagerError, LogReadMode, LogRecord, Lsn, RecoveryLogRecord,
-    WAL_WRITE_BUFFER_LEN, WalFileHeader, make_wal_writer, read_log, serialize_transaction,
-    write_wal_file_header,
+    WAL_WRITE_BUFFER_LEN, WalFileHeader, read_log, serialize_transaction, write_wal_file_header,
 };
 use crate::error::StorageResult;
 use crate::filesystem::{File, FileSystem, OpenMode};
 
 impl LogManager {
     /// Retain suffix records at their original LSNs without invoking recovery.
-    pub(crate) fn reclaim_prefix(
+    pub(crate) async fn reclaim_prefix(
         &mut self,
         retain_from: Lsn,
         redo_from: Lsn,
     ) -> StorageResult<usize> {
-        self.flush_all()?;
+        self.flush_all().await?;
         let (_, scan) = match read_log(
             &self.fs,
             &self.wal_path,
             self.database_identity,
             LogReadMode::Checkpoint,
-        ) {
+        )
+        .await
+        {
             Ok(scan) => scan,
             Err(error) => {
                 self.poisoned = true;
@@ -48,15 +46,16 @@ impl LogManager {
             redo_from,
         };
         let file =
-            publish_replacement(&self.fs, &self.wal_path, header, suffix, &mut self.poisoned)?;
-        self.wal_writer = make_wal_writer(file);
+            publish_replacement(&self.fs, &self.wal_path, header, suffix, &mut self.poisoned)
+                .await?;
+        self.wal_writer = file;
         self.redo_from = redo_from;
         self.poisoned = false;
         Ok(suffix.len())
     }
 }
 
-fn publish_replacement(
+async fn publish_replacement(
     fs: &FileSystem,
     wal_path: &Path,
     header: WalFileHeader,
@@ -64,10 +63,10 @@ fn publish_replacement(
     live_writer_poisoned: &mut bool,
 ) -> Result<File, LogManagerError> {
     let staged_path = wal_path.with_added_extension("checkpoint");
-    let mut staged = fs.open(&staged_path, OpenMode::Truncate)?;
-    write_wal_file_header(&mut staged, header)?;
+    let mut staged = fs.open(&staged_path, OpenMode::Truncate).await?;
+    write_wal_file_header(&mut staged, header).await?;
     if !suffix.is_empty() {
-        let mut writer = BufWriter::with_capacity(WAL_WRITE_BUFFER_LEN, &mut staged);
+        let mut writer = Vec::with_capacity(WAL_WRITE_BUFFER_LEN);
         for record in suffix {
             serialize_transaction(
                 &mut writer,
@@ -78,14 +77,20 @@ fn publish_replacement(
                     kind: &record.kind,
                 }],
             )?;
+            if writer.len() >= WAL_WRITE_BUFFER_LEN {
+                staged.write_all(&writer).await?;
+                writer.clear();
+            }
         }
-        writer.flush()?;
+        if !writer.is_empty() {
+            staged.write_all(&writer).await?;
+        }
     }
-    staged.sync_all()?;
+    staged.sync_all().await?;
     // Once replacement begins, a handle to the old file must not accept appends
     // even if publication reports an error.
     *live_writer_poisoned = true;
-    fs.rename(&staged_path, wal_path)?;
-    fs.sync_parent(wal_path)?;
+    fs.rename(&staged_path, wal_path).await?;
+    fs.sync_parent(wal_path).await?;
     Ok(staged)
 }

@@ -24,7 +24,7 @@
 #![allow(clippy::redundant_pub_crate)]
 
 use std::{
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    io::SeekFrom,
     path::{Path, PathBuf},
 };
 
@@ -98,22 +98,6 @@ struct WalFileHeaderDisk {
     max_txn_id: U64,
     redo_from: U64,
     database_identity: [u8; 16],
-}
-
-trait DurableWrite: Write {
-    fn sync_all(&mut self) -> std::io::Result<()>;
-}
-
-impl DurableWrite for BufWriter<File> {
-    fn sync_all(&mut self) -> std::io::Result<()> {
-        self.get_ref().sync_all()
-    }
-}
-
-type ActiveWalWriter = BufWriter<File>;
-
-fn make_wal_writer(file: File) -> ActiveWalWriter {
-    BufWriter::with_capacity(WAL_WRITE_BUFFER_LEN, file)
 }
 
 /// Errors raised while opening, writing, or decoding WAL frames.
@@ -300,7 +284,7 @@ struct WalFileHeader {
     redo_from: Lsn,
 }
 
-fn read_wal_file_header(
+async fn read_wal_file_header(
     wal_file: &mut File,
     database_identity: [u8; 16],
 ) -> Result<WalFileHeader, LogManagerError> {
@@ -308,10 +292,10 @@ fn read_wal_file_header(
     wal_file.seek(SeekFrom::Start(0))?;
     // Read the stable prefix first: an older header can be shorter.
     let (prefix, rest) = bytes.split_at_mut(size_of::<WalHeaderPrefix>());
-    wal_file.read_exact(prefix)?;
+    wal_file.read_exact(prefix).await?;
     disk_format::expect_prefix::<WalHeaderPrefix>(prefix)
         .validate(WAL_FILE_HEADER_MAGIC, WAL_FILE_HEADER_VERSION)?;
-    wal_file.read_exact(rest)?;
+    wal_file.read_exact(rest).await?;
 
     let header: &mut WalFileHeaderDisk = disk_format::expect_prefix_mut(&mut bytes);
     let expected = header.checksum.get();
@@ -333,7 +317,10 @@ fn read_wal_file_header(
     })
 }
 
-fn write_wal_file_header(wal_file: &mut File, wal: WalFileHeader) -> Result<(), LogManagerError> {
+async fn write_wal_file_header(
+    wal_file: &mut File,
+    wal: WalFileHeader,
+) -> Result<(), LogManagerError> {
     let mut header = WalFileHeaderDisk {
         prefix: WalHeaderPrefix {
             magic: WAL_FILE_HEADER_MAGIC,
@@ -348,7 +335,7 @@ fn write_wal_file_header(wal_file: &mut File, wal: WalFileHeader) -> Result<(), 
     };
     header.checksum.set(CRC32.checksum(header.as_bytes()));
     wal_file.seek(SeekFrom::Start(0))?;
-    wal_file.write_all(header.as_bytes())?;
+    wal_file.write_all(header.as_bytes()).await?;
     Ok(())
 }
 
@@ -362,7 +349,9 @@ fn write_wal_file_header(wal_file: &mut File, wal: WalFileHeader) -> Result<(), 
 pub struct LogManager {
     fs: FileSystem,
     wal_path: PathBuf,
-    wal_writer: ActiveWalWriter,
+    wal_writer: File,
+    // Encoding during a frame edit must never implicitly flush a BufWriter.
+    pending: Vec<u8>,
     database_identity: [u8; 16],
 
     highest_appended_lsn: Option<Lsn>,
@@ -372,22 +361,28 @@ pub struct LogManager {
 }
 
 impl LogManager {
-    pub(crate) fn flush_all(&mut self) -> Result<(), LogManagerFlushError> {
-        self.flush_through(self.highest_appended_lsn.unwrap_or(ZERO_LSN))
+    pub(crate) fn is_durable(&self, lsn: Lsn) -> bool {
+        self.highest_durable_lsn.is_some_and(|durable| durable >= lsn)
+    }
+
+    pub(crate) async fn flush_all(&mut self) -> Result<(), LogManagerFlushError> {
+        self.flush_through(self.highest_appended_lsn.unwrap_or(ZERO_LSN)).await
     }
 
     /// Validate the WAL and position its writer after the surviving records.
-    pub(crate) fn open_for_recovery(
+    pub(crate) async fn open_for_recovery(
         fs: FileSystem,
         db_file_path: &Path,
         database_identity: [u8; 16],
     ) -> Result<(Self, RecoveryLogScan), LogManagerError> {
         let wal_path = db_file_path.with_added_extension("wal");
-        let (file, scan) = read_log(&fs, &wal_path, database_identity, LogReadMode::Recovery)?;
+        let (file, scan) =
+            read_log(&fs, &wal_path, database_identity, LogReadMode::Recovery).await?;
         let log = Self {
             fs,
             wal_path,
-            wal_writer: make_wal_writer(file),
+            wal_writer: file,
+            pending: Vec::new(),
             database_identity,
             highest_durable_lsn: None,
             redo_from: scan.redo_from,
@@ -409,7 +404,7 @@ impl LogManager {
     /// Appends one WAL record as a single-record transaction frame.
     ///
     /// Returns the LSN assigned to the appended record. The record is appended
-    /// to the operating system file handle but is not forced to durable storage;
+    /// to an in-memory batch but is not forced to durable storage;
     /// use [`Self::flush_through`] for durability.
     pub(crate) fn append_record(
         &mut self,
@@ -422,17 +417,33 @@ impl LogManager {
         }
         let lsn = self.next_lsn()?;
         let record = LogRecord { txn_id, prev_lsn, kind };
-        if let Err(error) = serialize_transaction(&mut self.wal_writer, txn_id, &[record]) {
-            // Serialization validates and sizes the complete transaction before emitting bytes,
-            // so only an I/O error can leave a partial frame in the WAL stream.
-            if matches!(&error, LogManagerError::Io(_)) {
-                self.poisoned = true;
-            }
+        let start = self.pending.len();
+        if let Err(error) = serialize_transaction(&mut self.pending, txn_id, &[record]) {
+            self.pending.truncate(start);
             return Err(error);
         }
-
         self.highest_appended_lsn = Some(lsn);
         Ok(lsn)
+    }
+
+    // Spill at the next journal admission, outside any page latch. This
+    // bounds staging by a batch plus the largest single admission.
+    pub(crate) async fn spill_if_full(&mut self) -> Result<(), LogManagerError> {
+        if !self.poisoned && self.pending.len() >= WAL_WRITE_BUFFER_LEN {
+            self.write_pending().await?;
+        }
+        Ok(())
+    }
+
+    async fn write_pending(&mut self) -> std::io::Result<()> {
+        // Positional retries overwrite the same range, including after a
+        // short write. Never advance the cursor until all bytes are written.
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.wal_writer.write_all(&self.pending).await?;
+        self.pending.clear();
+        Ok(())
     }
 
     /// Forces WAL bytes through `requested_lsn` to durable storage.
@@ -441,7 +452,10 @@ impl LogManager {
     /// for [`ZERO_LSN`] and for LSNs already known durable. On success, the
     /// manager conservatively marks all currently appended records durable
     /// because the underlying file sync covers the whole WAL file.
-    pub(crate) fn flush_through(&mut self, requested_lsn: Lsn) -> Result<(), LogManagerFlushError> {
+    pub(crate) async fn flush_through(
+        &mut self,
+        requested_lsn: Lsn,
+    ) -> Result<(), LogManagerFlushError> {
         if self.poisoned {
             return Err(LogManagerFlushError::Poisoned);
         }
@@ -467,8 +481,9 @@ impl LogManager {
             });
         }
 
-        self.wal_writer.flush()?;
-        self.wal_writer.sync_all()?;
+        self.write_pending().await?;
+
+        self.wal_writer.sync_all().await?;
         self.highest_durable_lsn = Some(highest_appended_lsn);
         Ok(())
     }
@@ -480,15 +495,15 @@ enum LogReadMode {
     Checkpoint,
 }
 
-fn read_log(
+async fn read_log(
     fs: &FileSystem,
     wal_path: &Path,
     database_identity: [u8; 16],
     mode: LogReadMode,
 ) -> Result<(File, RecoveryLogScan), LogManagerError> {
-    let (mut wal_file, wal_header) = match fs.open(wal_path, OpenMode::Existing) {
+    let (mut wal_file, wal_header) = match fs.open(wal_path, OpenMode::Existing).await {
         Ok(mut file) => {
-            let header = read_wal_file_header(&mut file, database_identity)?;
+            let header = read_wal_file_header(&mut file, database_identity).await?;
             (file, header)
         }
         Err(error)
@@ -496,20 +511,20 @@ fn read_log(
         {
             // Initial bootstrap: initialize only a new file. An existing but
             // incomplete header cannot prove identity or supply a high-water LSN.
-            let mut file = fs.open(wal_path, OpenMode::CreateNew)?;
+            let mut file = fs.open(wal_path, OpenMode::CreateNew).await?;
             let header = WalFileHeader {
                 database_identity,
                 last_assigned_lsn: 0,
                 max_txn_id: 0,
                 redo_from: 0,
             };
-            write_wal_file_header(&mut file, header)?;
-            file.sync_all()?;
+            write_wal_file_header(&mut file, header).await?;
+            file.sync_all().await?;
             (file, header)
         }
         Err(error) => return Err(error.into()),
     };
-    let wal_len = wal_file.len()?;
+    let wal_len = wal_file.len().await?;
     wal_file.seek(SeekFrom::Start(WAL_FILE_HEADER_LEN as u64))?;
 
     let mut offset = WAL_FILE_HEADER_LEN as u64;
@@ -525,7 +540,7 @@ fn read_log(
         }
 
         let mut frame_header = [0; HEADER_LEN];
-        wal_file.read_exact(&mut frame_header)?;
+        wal_file.read_exact(&mut frame_header).await?;
         let header_and_len = WalFrameHeader::parse(&frame_header).and_then(|header| {
             let len = header.frame_len()?;
             Ok((header, len))
@@ -566,7 +581,7 @@ fn read_log(
             LogManagerError::FrameAllocationFailed { byte_count: body_len, source }
         })?;
         body.resize(body_len, 0);
-        wal_file.read_exact(&mut body)?;
+        wal_file.read_exact(&mut body).await?;
 
         let kinds = match header.decode_records(&body) {
             Ok(kinds) => kinds,
@@ -603,14 +618,14 @@ fn read_log(
     // A previous replacement may have renamed the WAL but failed directory sync;
     // restart writes depending on that WAL must wait for its name to be durable.
     if mode == LogReadMode::Recovery {
-        fs.sync_parent(wal_path)?;
+        fs.sync_parent(wal_path).await?;
     }
     if truncated_tail {
         if mode == LogReadMode::Checkpoint {
             return Err(LogManagerError::TruncatedFrame { needed: 1, remaining: 0 });
         }
-        wal_file.set_len(offset)?;
-        wal_file.sync_all()?;
+        wal_file.set_len(offset).await?;
+        wal_file.sync_all().await?;
         wal_file.seek(SeekFrom::Start(offset))?;
     }
 

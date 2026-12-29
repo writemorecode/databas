@@ -20,7 +20,7 @@ pub struct Restart {
     pub needs_checkpoint: bool,
 }
 
-pub fn repeat_history(
+pub async fn repeat_history(
     mut log: LogManager,
     RecoveryLogScan { records, max_txn_id, redo_from, .. }: RecoveryLogScan,
     disk: &mut PageFile,
@@ -31,11 +31,11 @@ pub fn repeat_history(
     if needs_checkpoint {
         // The surviving prefix can contain records not yet forced by the last
         // process. Protect the home writes and any newly generated compensation.
-        log.flush_all()?;
+        log.flush_all().await?;
     }
-    let mut allocator = PageAllocator::load(disk)?;
+    let mut allocator = PageAllocator::load(disk).await?;
     if needs_checkpoint {
-        let mut allocations = replay::redo(&records, redo_from, disk, &mut allocator)?;
+        let mut allocations = replay::redo(&records, redo_from, disk, &mut allocator).await?;
         analysis.restore_losers(&mut transactions, |id| allocations.take_pending(id))?;
     } else {
         allocator.validate_bounds(disk.page_count())?;
