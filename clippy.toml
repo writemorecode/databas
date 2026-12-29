@@ -3,3 +3,6 @@ allow-panic-in-tests = true
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true
+await-holding-invalid-types = [
+    { path = "databas_storage::engine::shared::Journal", reason = "release the transaction state latch before suspension" },
+]

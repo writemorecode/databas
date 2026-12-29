@@ -59,18 +59,18 @@ pub struct PageAllocator {
 }
 
 impl PageAllocator {
-    pub(crate) fn load(disk: &mut PageFile) -> StorageResult<Self> {
+    pub(crate) async fn load(disk: &mut PageFile) -> StorageResult<Self> {
         let mut bitmap = AllocationBitmap::new();
         for page_id in AllocationBitmap::metadata_page_ids(disk.page_count()) {
             let mut bytes = [0; PAGE_SIZE];
-            let result = disk.read_page(page_id, &mut bytes);
+            let result = disk.read_page(page_id, &mut bytes).await;
             let trailing_bitmap = page_id != 0 && disk.page_count() == page_id + 1;
             if trailing_bitmap && matches!(result, Err(DiskManagerError::ChecksumMismatch { .. })) {
                 // An interrupted extension can leave an uninitialized trailing
                 // bitmap. Do not replace a valid one or reset its page LSN.
                 bytes = AllocationBitmap::empty_page(page_id);
-                disk.write_page(page_id, &bytes)?;
-                disk.sync()?;
+                disk.write_page(page_id, &bytes).await?;
+                disk.sync().await?;
             } else {
                 result?;
             }
@@ -96,22 +96,22 @@ impl PageAllocator {
     /// Select a free page, extending the file and initializing metadata if needed.
     /// Selection does not reserve it until its WAL append succeeds. The caller
     /// holds the allocation latch throughout selection, logging, and reservation.
-    pub(crate) fn candidate(&mut self, disk: &mut PageFile) -> StorageResult<PageId> {
+    pub(crate) async fn candidate(&mut self, disk: &mut PageFile) -> StorageResult<PageId> {
         let page_id = if let Some(page_id) = self.bitmap.first_free_from(self.next_candidate) {
             if page_id == disk.page_count() {
-                disk.new_page(&[0; PAGE_SIZE])?;
+                disk.new_page(&[0; PAGE_SIZE]).await?;
             }
             page_id
         } else {
-            self.ensure_page(disk, self.bitmap.next_metadata_page_id())?;
-            disk.new_page(&[0; PAGE_SIZE])?
+            self.ensure_page(disk, self.bitmap.next_metadata_page_id()).await?;
+            disk.new_page(&[0; PAGE_SIZE]).await?
         };
         self.next_candidate = page_id;
         Ok(page_id)
     }
 
     /// Recovery may need to recreate an extent lost with an unsynced extension.
-    pub(crate) fn ensure_page(
+    pub(crate) async fn ensure_page(
         &mut self,
         disk: &mut PageFile,
         page_id: PageId,
@@ -122,16 +122,16 @@ impl PageAllocator {
             let metadata_id = self.bitmap.next_metadata_page_id();
             let bytes = AllocationBitmap::empty_page(metadata_id);
             if metadata_id == disk.page_count() {
-                disk.new_page(&bytes)?;
+                disk.new_page(&bytes).await?;
             } else {
-                disk.ensure_page_exists(metadata_id)?;
-                disk.write_page(metadata_id, &bytes)?;
+                disk.ensure_page_exists(metadata_id).await?;
+                disk.write_page(metadata_id, &bytes).await?;
             }
             // Publish valid extent metadata before any data page can be logged.
-            disk.sync()?;
+            disk.sync().await?;
             self.bitmap.push_page(metadata_id, bytes)?;
         }
-        disk.ensure_page_exists(page_id)?;
+        disk.ensure_page_exists(page_id).await?;
         Ok(())
     }
 
@@ -157,14 +157,18 @@ impl PageAllocator {
 
     /// Force the bit transitions before staging any dirty bitmap. Doublewrite
     /// protects the bitmap baseline, so no full-page WAL repair image is needed.
-    pub(crate) fn flush(&mut self, disk: &mut PageFile, log: &mut LogManager) -> StorageResult<()> {
-        log.flush_all()?;
+    pub(crate) async fn flush(
+        &mut self,
+        disk: &mut PageFile,
+        log: &mut LogManager,
+    ) -> StorageResult<()> {
+        log.flush_all().await?;
         if !self.dirty.is_empty() {
             for &page_id in &self.dirty {
-                disk.write_page(page_id, self.bitmap.page(page_id))?;
+                disk.write_page(page_id, self.bitmap.page(page_id)).await?;
             }
             // Keep dirty state on sync failure so an explicit retry writes again.
-            disk.sync()?;
+            disk.sync().await?;
             self.dirty.clear();
         }
         Ok(())

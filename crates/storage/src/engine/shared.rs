@@ -1,7 +1,12 @@
 //! Shared journal, allocator, and protected page file.
 
+use super::lease::{Lease, Owner};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
     Lsn, PageId, TxnId,
@@ -13,20 +18,57 @@ use crate::{
     transaction_manager::{CompletedTransaction, Outcome, TransactionManager},
 };
 
-pub struct Journal {
-    pub transactions: TransactionManager,
-    pub log: LogManager,
+pub type Transactions<'a> = MutexGuard<'a, TransactionManager>;
+
+/// A short atomic append/install section. Never wait for the writer while
+/// holding the transaction latch. Reads don't need writer admission.
+pub struct Journal<'a> {
+    pub transactions: Transactions<'a>,
+    pub log: Lease<'a, LogManager>,
 }
 
 /// Serializes a complete operation, including traversal and overflow I/O. If
 /// an edit or inverse fails partway, only its owner's undo may use the tree
 /// until compensation finishes. Never wait here with a pager or journal guard.
 #[derive(Default)]
-pub struct TreeLatch(RwLock<Option<TxnId>>);
+pub struct TreeLatch {
+    gate: RwLock<Option<TxnId>>,
+    poisoned: AtomicBool,
+}
+
+// Tokio locks do not poison on panic. Preserve the old write latch's
+// fail-closed behavior even if a statement catches an application panic.
+pub struct TreeWrite<'a> {
+    latch: &'a TreeLatch,
+    guard: RwLockWriteGuard<'a, Option<TxnId>>,
+}
+impl std::ops::Deref for TreeWrite<'_> {
+    type Target = Option<TxnId>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+impl std::ops::DerefMut for TreeWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+impl Drop for TreeWrite<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.latch.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
 
 impl TreeLatch {
-    fn poisoned() -> StorageError {
-        StorageError::Internal(InternalError::SynchronizationPoisoned { lock: "tree operation" })
+    fn check(&self) -> StorageResult<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(StorageError::Internal(InternalError::SynchronizationPoisoned {
+                lock: "tree operation",
+            }));
+        }
+        Ok(())
     }
 
     fn unfinished(txn_id: TxnId) -> StorageError {
@@ -35,32 +77,37 @@ impl TreeLatch {
         ))
     }
 
-    pub fn read(&self) -> StorageResult<RwLockReadGuard<'_, Option<TxnId>>> {
-        let guard = self.0.read().map_err(|_poisoned| Self::poisoned())?;
+    pub async fn read(&self) -> StorageResult<RwLockReadGuard<'_, Option<TxnId>>> {
+        let guard = self.gate.read().await;
+        self.check()?;
         if let Some(owner) = *guard {
             return Err(Self::unfinished(owner));
         }
         Ok(guard)
     }
 
-    pub fn write(&self, undo: Option<TxnId>) -> StorageResult<RwLockWriteGuard<'_, Option<TxnId>>> {
-        let guard = self.0.write().map_err(|_poisoned| Self::poisoned())?;
+    pub async fn write(&self, undo: Option<TxnId>) -> StorageResult<TreeWrite<'_>> {
+        let guard = self.gate.write().await;
+        self.check()?;
         if let Some(owner) = *guard
             && Some(owner) != undo
         {
             return Err(Self::unfinished(owner));
         }
-        Ok(guard)
+        Ok(TreeWrite { latch: self, guard })
     }
 }
 
-// Callers acquire the tree latch, pager latches, journal, allocator and disk in order.
+// Operation ownership, in order: tree, cache transition, WAL writer, allocator,
+// page writer. Only these asynchronous leases can span I/O. Physical
+// metadata/frame latches are innermost and never span lease acquisition.
 pub struct Shared {
-    pub checkpoint: Mutex<()>,
+    pub checkpoint: Owner<()>,
     trees: Mutex<HashMap<PageId, Arc<TreeLatch>>>,
-    disk: Mutex<PageFile>,
-    journal: Mutex<Journal>,
-    allocator: Mutex<PageAllocator>,
+    disk: Owner<PageFile>,
+    writer: Owner<LogManager>,
+    transactions: Mutex<TransactionManager>,
+    allocator: Owner<PageAllocator>,
 }
 
 impl Shared {
@@ -71,11 +118,12 @@ impl Shared {
         log: LogManager,
     ) -> Self {
         Self {
-            checkpoint: Mutex::new(()),
+            checkpoint: Owner::new((), "checkpoint"),
             trees: Mutex::default(),
-            disk: Mutex::new(disk),
-            journal: Mutex::new(Journal { log, transactions }),
-            allocator: Mutex::new(allocator),
+            disk: Owner::new(disk, "page file"),
+            writer: Owner::new(log, "WAL writer"),
+            transactions: Mutex::new(transactions),
+            allocator: Owner::new(allocator, "allocator"),
         }
     }
 
@@ -83,40 +131,54 @@ impl Shared {
         Ok(Arc::clone(lock(&self.trees, "tree registry")?.entry(root).or_default()))
     }
 
-    pub fn disk(&self) -> StorageResult<MutexGuard<'_, PageFile>> {
-        lock(&self.disk, "page file")
+    pub async fn disk(&self) -> StorageResult<Lease<'_, PageFile>> {
+        self.disk.acquire().await
     }
 
-    fn allocator(&self) -> StorageResult<MutexGuard<'_, PageAllocator>> {
-        lock(&self.allocator, "page allocator")
+    async fn allocator(&self) -> StorageResult<Lease<'_, PageAllocator>> {
+        self.allocator.acquire().await
     }
 
-    pub fn journal(&self) -> StorageResult<MutexGuard<'_, Journal>> {
-        lock(&self.journal, "storage journal")
+    pub fn transactions(&self) -> StorageResult<Transactions<'_>> {
+        lock(&self.transactions, "transaction state")
     }
 
-    pub fn validate_allocation_bounds(&self) -> StorageResult<()> {
-        let allocator = self.allocator()?;
-        let disk = self.disk()?;
+    pub async fn writer(&self) -> StorageResult<Lease<'_, LogManager>> {
+        let mut writer = self.writer.acquire().await?;
+        writer.spill_if_full().await?;
+        Ok(writer)
+    }
+
+    pub async fn journal(&self) -> StorageResult<Journal<'_>> {
+        let log = self.writer().await?;
+        Ok(Journal { transactions: self.transactions()?, log })
+    }
+
+    pub async fn validate_allocation_bounds(&self) -> StorageResult<()> {
+        let allocator = self.allocator().await?;
+        let disk = self.disk().await?;
         allocator.validate_bounds(disk.page_count())
     }
 
-    pub fn new_page(&self, txn_id: TxnId, kind: PageInitKind) -> StorageResult<(PageId, Lsn)> {
-        let mut journal = self.journal()?;
-        let Journal { transactions, log } = &mut *journal;
-        transactions.validate_transaction_write(txn_id)?;
-        let mut allocator = self.allocator()?;
-        let mut disk = self.disk()?;
-        let page_id = allocator.candidate(&mut disk)?;
-        let lsn = transactions.record_page_init(log, txn_id, page_id, kind)?;
+    pub async fn new_page(
+        &self,
+        txn_id: TxnId,
+        kind: PageInitKind,
+    ) -> StorageResult<(PageId, Lsn)> {
+        let mut writer = self.writer().await?;
+        self.transactions()?.validate_transaction_write(txn_id)?;
+        let mut allocator = self.allocator().await?;
+        let mut disk = self.disk().await?;
+        let page_id = allocator.candidate(&mut disk).await?;
+        let lsn = self.transactions()?.record_page_init(&mut writer, txn_id, page_id, kind)?;
         allocator.set_allocation(page_id, Allocation::Reserved, lsn);
         Ok((page_id, lsn))
     }
 
-    pub fn dealloc_page(&self, txn_id: TxnId, page_id: PageId) -> StorageResult<()> {
-        let mut journal = self.journal()?;
-        let Journal { transactions, log } = &mut *journal;
-        let allocator = self.allocator()?;
+    pub async fn dealloc_page(&self, txn_id: TxnId, page_id: PageId) -> StorageResult<()> {
+        let mut log = self.writer().await?;
+        let allocator = self.allocator().await?;
+        let mut transactions = self.transactions()?;
         if PageAllocator::is_metadata(page_id)
             || !allocator.is_allocated(page_id)
             || transactions.page_pending_dealloc(page_id)
@@ -125,34 +187,38 @@ impl Shared {
                 InvariantViolation::InvalidPageDeallocation { page_id },
             )));
         }
-        transactions.record_page_dealloc(log, txn_id, page_id)
+        transactions.record_page_dealloc(&mut log, txn_id, page_id)
     }
 
-    pub fn page_is_live(&self, page_id: PageId) -> StorageResult<bool> {
-        let journal = self.journal()?;
-        journal.transactions.require_open()?;
-        let allocator = self.allocator()?;
+    pub async fn page_is_live(&self, page_id: PageId) -> StorageResult<bool> {
+        let allocator = self.allocator().await?;
+        let transactions = self.transactions()?;
+        transactions.require_open()?;
         Ok(!PageAllocator::is_metadata(page_id)
             && allocator.is_allocated(page_id)
-            && !journal.transactions.page_pending_dealloc(page_id))
+            && !transactions.page_pending_dealloc(page_id))
     }
 
     // Lock order: pager, journal, allocator, disk. Never enter the pager
     // while holding the journal, allocator, or disk guard.
-    pub fn flush_allocations(&self) -> StorageResult<()> {
-        let Journal { transactions, log } = &mut *self.journal()?;
-        transactions.validate_can_append()?;
-        let mut allocator = self.allocator()?;
-        let mut disk = self.disk()?;
-        allocator.flush(&mut disk, log)
+    pub async fn flush_allocations(&self) -> StorageResult<()> {
+        let mut log = self.writer().await?;
+        self.transactions()?.validate_can_append()?;
+        let mut allocator = self.allocator().await?;
+        let mut disk = self.disk().await?;
+        allocator.flush(&mut disk, &mut log).await
     }
 
-    pub fn finish(&self, txn_id: TxnId, outcome: Outcome) -> StorageResult<()> {
-        let mut journal = self.journal()?;
-        let Journal { transactions, log } = &mut *journal;
-        let mut allocator = self.allocator()?;
+    pub async fn finish(&self, txn_id: TxnId, outcome: Outcome) -> StorageResult<()> {
+        // Keep only append ordering across the durability barrier. Readers
+        // can still inspect live pages and other transactions. Later
+        // appenders cannot overtake the allocation changes of this outcome.
+        let mut log = self.writer().await?;
+        let lsn = self.transactions()?.prepare_outcome(&mut log, txn_id, outcome)?;
+        log.flush_through(lsn).await?;
+        let mut allocator = self.allocator().await?;
         let CompletedTransaction { lsn, pending_frees } =
-            transactions.finish_outcome(log, txn_id, outcome)?;
+            self.transactions()?.complete_outcome(&log, txn_id)?;
         for id in pending_frees {
             allocator.set_allocation(id, Allocation::Free, lsn);
         }
