@@ -14,11 +14,7 @@
 //! each immutable snapshot (including its incarnation and page LSN) with an
 //! address-bound checksum before staging.
 
-use std::{
-    io::{Read, Seek, SeekFrom, Write},
-    mem::offset_of,
-    path::Path,
-};
+use std::{io::SeekFrom, mem::offset_of, path::Path};
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
@@ -97,13 +93,17 @@ pub struct Doublewrite {
 }
 
 impl Doublewrite {
-    pub(crate) fn create(fs: &FileSystem, path: &Path, database: &File) -> std::io::Result<Self> {
-        let header = header(database.identity()?);
+    pub(crate) async fn create(
+        fs: &FileSystem,
+        path: &Path,
+        database: &File,
+    ) -> std::io::Result<Self> {
+        let header = header(database.identity().await?);
         let sidecar = path.with_added_extension("doublewrite");
-        let mut file = fs.open(&sidecar, OpenMode::CreateNew)?;
-        file.write_all(header.as_bytes())?;
-        file.sync_all()?;
-        fs.sync_parent(&sidecar)?;
+        let mut file = fs.open(&sidecar, OpenMode::CreateNew).await?;
+        file.write_all(header.as_bytes()).await?;
+        file.sync_all().await?;
+        fs.sync_parent(&sidecar).await?;
         Ok(Self { file, batch: Batch::Open(0) })
     }
 
@@ -120,35 +120,35 @@ impl Doublewrite {
         }
     }
 
-    pub(crate) fn write_page(
+    pub(crate) async fn write_page(
         &mut self,
         home: &mut File,
         page_id: PageId,
         page: &[u8; PAGE_SIZE],
     ) -> std::io::Result<()> {
         if self.occupied()? == MAX_SLOTS {
-            self.sync(home)?;
+            self.sync(home).await?;
         }
         let slot = self.occupied()?;
         self.batch = Batch::Failed;
-        self.stage(slot, page_id, page)?;
-        write_home(home, page_id, page)?;
+        self.stage(slot, page_id, page).await?;
+        write_home(home, page_id, page).await?;
         self.batch = Batch::Open(slot + 1);
         Ok(())
     }
 
-    pub(crate) fn sync(&mut self, home: &File) -> std::io::Result<()> {
+    pub(crate) async fn sync(&mut self, home: &File) -> std::io::Result<()> {
         if self.occupied()? == 0 {
-            return home.sync_all();
+            return home.sync_all().await;
         }
         self.batch = Batch::Failed;
-        home.sync_all()?;
-        retire(&self.file)?;
+        home.sync_all().await?;
+        retire(&self.file).await?;
         self.batch = Batch::Open(0);
         Ok(())
     }
 
-    fn stage(
+    async fn stage(
         &mut self,
         slot: usize,
         page_id: PageId,
@@ -165,31 +165,31 @@ impl Doublewrite {
         };
         staged.checksum.set(staged.checksum());
         self.file.seek(SeekFrom::Start((HEADER_LEN + slot * SLOT_LEN) as u64))?;
-        self.file.write_all(staged.as_bytes())?;
-        self.file.sync_all()?;
+        self.file.write_all(staged.as_bytes()).await?;
+        self.file.sync_all().await?;
         Ok(())
     }
 }
 
 impl StagedDoublewrite {
-    pub(crate) fn open(
+    pub(crate) async fn open(
         fs: &FileSystem,
         path: &Path,
         database: &File,
     ) -> std::io::Result<Option<Self>> {
         let sidecar = path.with_added_extension("doublewrite");
-        let mut file = match fs.open(&sidecar, OpenMode::Existing) {
+        let mut file = match fs.open(&sidecar, OpenMode::Existing).await {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if database.len()? == 0 {
+        if database.len().await? == 0 {
             // Do not resurrect a truncated database at a reused pathname/inode.
             return Err(invalid("empty database with existing doublewrite bootstrap"));
         }
         let mut actual = [0; HEADER_LEN];
-        file.read_exact(&mut actual)?;
-        if actual != header(database.identity()?).as_bytes() {
+        file.read_exact(&mut actual).await?;
+        if actual != header(database.identity().await?).as_bytes() {
             return Err(invalid("incompatible or foreign doublewrite header"));
         }
         Ok(Some(Self(file)))
@@ -197,8 +197,8 @@ impl StagedDoublewrite {
 
     /// Validate a contiguous prefix before repairing anything. Later retained
     /// sectors after an incomplete slot are not evidence of durable staging.
-    pub(crate) fn pending(&mut self) -> std::io::Result<PendingPages> {
-        let len = self.0.len()?;
+    pub(crate) async fn pending(&mut self) -> std::io::Result<PendingPages> {
+        let len = self.0.len().await?;
         // Bound scanning/allocation independently of an untrusted crash-tail
         // length. No home write can be authorized by a slot beyond MAX_SLOTS.
         let complete_slots =
@@ -207,7 +207,7 @@ impl StagedDoublewrite {
         self.0.seek(SeekFrom::Start(HEADER_LEN as u64))?;
         let mut staged = DoublewriteSlot::new_zeroed();
         for _ in 0..complete_slots {
-            self.0.read_exact(staged.as_mut_bytes())?;
+            self.0.read_exact(staged.as_mut_bytes()).await?;
             if staged.checksum() != staged.checksum.get() {
                 break;
             }
@@ -222,25 +222,25 @@ impl StagedDoublewrite {
     }
 
     /// Publish repaired home images before releasing their staged copies.
-    pub(crate) fn install(self, home: &File) -> std::io::Result<Doublewrite> {
-        home.sync_all()?;
-        retire(&self.0)?;
+    pub(crate) async fn install(self, home: &File) -> std::io::Result<Doublewrite> {
+        home.sync_all().await?;
+        retire(&self.0).await?;
         Ok(Doublewrite { file: self.0, batch: Batch::Open(0) })
     }
 }
 
-fn retire(file: &File) -> std::io::Result<()> {
-    file.set_len(HEADER_LEN as u64)?;
-    file.sync_all()
+async fn retire(file: &File) -> std::io::Result<()> {
+    file.set_len(HEADER_LEN as u64).await?;
+    file.sync_all().await
 }
 
-pub fn write_home(
+pub async fn write_home(
     file: &mut File,
     page_id: PageId,
     bytes: &[u8; PAGE_SIZE],
 ) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(page_id * PAGE_SIZE as u64))?;
-    file.write_all(bytes)
+    file.write_all(bytes).await
 }
 
 fn header(identity: [u8; 16]) -> DoublewriteHeader {

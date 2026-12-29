@@ -1,153 +1,119 @@
-//! Filesystem operations shared by database pages, WAL, and recovery.
-
+//! Cursor adapters for WAL codecs, page files and recovery. Cursors are
+//! private to an adapter; workers only ever receive absolute offsets.
+pub use crate::io::OpenMode;
+use crate::io::{Completion, Device, Handle, IoEngine, Request, ThreadPoolIoEngine};
 use std::{
-    fs, io,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, SeekFrom},
     path::Path,
+    sync::Arc,
 };
-
 pub mod memory;
 
-pub use crate::io::OpenMode;
-
 #[derive(Clone, Debug)]
-pub enum FileSystem {
-    Os,
-    Memory(memory::MemoryFs),
+pub struct FileSystem(pub Arc<dyn IoEngine>);
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid I/O completion")
 }
 
 impl FileSystem {
-    pub fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
-        match self {
-            Self::Os => fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(matches!(mode, OpenMode::Create | OpenMode::Truncate))
-                .create_new(matches!(mode, OpenMode::CreateNew))
-                .truncate(matches!(mode, OpenMode::Truncate))
-                .open(path)
-                .map(File::Os),
-            Self::Memory(fs) => fs.open(path, mode).map(File::Memory),
+    pub fn threaded() -> io::Result<Self> {
+        Ok(Self(Arc::new(ThreadPoolIoEngine::new(&Device::Os, 4, 64)?)))
+    }
+    pub fn memory() -> Self {
+        Self(Arc::new(memory::MemoryFs::default()))
+    }
+    async fn request(&self, request: Request) -> io::Result<Completion> {
+        self.0.submit(request).await
+    }
+    async fn execute(&self, request: Request) -> io::Result<()> {
+        match self.request(request).await? {
+            Completion::Done => Ok(()),
+            _ => Err(invalid()),
         }
     }
-
-    pub fn exists(&self, path: &Path) -> io::Result<bool> {
-        match self {
-            Self::Os => path.try_exists(),
-            Self::Memory(fs) => Ok(fs.exists(path)),
+    pub async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<File> {
+        match self.request(Request::Open(path.to_owned(), mode)).await? {
+            Completion::File(handle) => Ok(File { fs: self.clone(), handle, pos: 0 }),
+            _ => Err(invalid()),
         }
     }
-
-    pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        match self {
-            Self::Os => fs::rename(from, to),
-            Self::Memory(fs) => fs.rename(from, to),
+    pub async fn exists(&self, path: &Path) -> io::Result<bool> {
+        match self.request(Request::Exists(path.to_owned())).await? {
+            Completion::Exists(b) => Ok(b),
+            _ => Err(invalid()),
         }
     }
-
-    pub fn sync_parent(&self, path: &Path) -> io::Result<()> {
-        match self {
-            #[cfg(unix)]
-            Self::Os => fs::File::open(parent(path))?.sync_all(),
-            #[cfg(not(unix))]
-            Self::Os => Ok(()),
-            Self::Memory(_) => Ok(()),
-        }
+    pub async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.execute(Request::Rename(from.to_owned(), to.to_owned())).await
+    }
+    pub async fn sync_parent(&self, path: &Path) -> io::Result<()> {
+        self.execute(Request::SyncParent(path.to_owned())).await
     }
 }
 
-#[cfg(unix)]
-fn parent(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+#[derive(Debug, Clone)]
+pub struct File {
+    fs: FileSystem,
+    handle: Handle,
+    pos: u64,
 }
-
-#[derive(Debug)]
-pub enum File {
-    Os(fs::File),
-    Memory(memory::MemoryFile),
+impl File {
+    pub async fn len(&self) -> io::Result<u64> {
+        match self.fs.request(Request::Len(self.handle.clone())).await? {
+            Completion::Len(len) => Ok(len),
+            _ => Err(invalid()),
+        }
+    }
+    pub async fn identity(&self) -> io::Result<[u8; 16]> {
+        match self.fs.request(Request::Identity(self.handle.clone())).await? {
+            Completion::Identity(id) => Ok(id),
+            _ => Err(invalid()),
+        }
+    }
+    pub async fn try_lock(&self) -> io::Result<()> {
+        self.fs.execute(Request::Lock(self.handle.clone())).await
+    }
+    pub async fn set_len(&self, len: u64) -> io::Result<()> {
+        self.fs.execute(Request::SetLen(self.handle.clone(), len)).await
+    }
+    pub async fn sync_all(&self) -> io::Result<()> {
+        self.fs.execute(Request::Sync(self.handle.clone())).await
+    }
 }
 
 impl File {
-    pub fn len(&self) -> io::Result<u64> {
-        match self {
-            Self::Os(file) => Ok(file.metadata()?.len()),
-            Self::Memory(file) => file.len(),
+    pub async fn read_exact(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let data = match self
+                .fs
+                .request(Request::ReadAt(self.handle.clone(), self.pos, bytes.len()))
+                .await
+            {
+                Ok(Completion::Bytes(data)) if data.is_empty() => {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                Ok(Completion::Bytes(data)) => data,
+                Ok(_) => return Err(invalid()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let (out, tail) = bytes.split_at_mut_checked(data.len()).ok_or_else(invalid)?;
+            out.copy_from_slice(&data);
+            self.pos = self.pos.checked_add(data.len() as u64).ok_or_else(invalid)?;
+            bytes = tail;
         }
+        Ok(())
     }
-
-    /// Bind repair files to a filesystem object, not just its pathname.
-    pub fn identity(&self) -> io::Result<[u8; 16]> {
-        match self {
-            #[cfg(unix)]
-            Self::Os(file) => {
-                use std::os::unix::fs::MetadataExt;
-                let metadata = file.metadata()?;
-                let mut identity = [0; 16];
-                identity[..8].copy_from_slice(&metadata.dev().to_le_bytes());
-                identity[8..].copy_from_slice(&metadata.ino().to_le_bytes());
-                Ok(identity)
-            }
-            #[cfg(not(unix))]
-            Self::Os(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "doublewrite requires stable filesystem identity",
-            )),
-            Self::Memory(file) => Ok(file.identity()),
-        }
+    pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let end = self.pos.checked_add(bytes.len() as u64).ok_or_else(invalid)?;
+        self.fs.execute(Request::WriteAt(self.handle.clone(), self.pos, bytes.to_owned())).await?;
+        self.pos = end;
+        Ok(())
     }
-
-    pub fn try_lock(&mut self) -> io::Result<()> {
-        match self {
-            Self::Os(file) => file.try_lock().map_err(io::Error::from),
-            Self::Memory(file) => file.try_lock(),
-        }
-    }
-
-    pub fn set_len(&self, len: u64) -> io::Result<()> {
-        match self {
-            Self::Os(file) => file.set_len(len),
-            Self::Memory(file) => file.set_len(len),
-        }
-    }
-
-    pub fn sync_all(&self) -> io::Result<()> {
-        match self {
-            Self::Os(file) => file.sync_all(),
-            Self::Memory(_) => Ok(()),
-        }
-    }
-}
-
-impl Read for File {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Os(file) => file.read(bytes),
-            Self::Memory(file) => file.read(bytes),
-        }
-    }
-}
-
-impl Write for File {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Os(file) => file.write(bytes),
-            Self::Memory(file) => file.write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Os(file) => file.flush(),
-            Self::Memory(file) => file.flush(),
-        }
-    }
-}
-
-impl Seek for File {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        match self {
-            Self::Os(file) => file.seek(pos),
-            Self::Memory(file) => file.seek(pos),
-        }
+    pub fn seek(&mut self, pos: SeekFrom) -> io::Result<()> {
+        let SeekFrom::Start(offset) = pos else { return Err(io::ErrorKind::InvalidInput.into()) };
+        self.pos = offset;
+        Ok(())
     }
 }

@@ -1,29 +1,29 @@
-use crate::io::*;
+use crate::{filesystem::FileSystem, io::*};
+use std::{io::SeekFrom, path::Path, sync::Arc};
 
 #[tokio::test]
-async fn positional_requests_survive_replacement() {
-    let engine = ThreadPoolIoEngine::new(&Device::Memory(MemoryFs::default()), 2, 1).unwrap();
-    let open = async |name: &str| {
-        let Completion::File(file) =
-            engine.submit(Request::Open(name.into(), OpenMode::CreateNew)).await.unwrap()
-        else {
-            panic!("expected file")
-        };
-        file
-    };
-    let first = open("wal").await;
-    let second = open("replacement").await;
-    engine.submit(Request::WriteAt(first.clone(), 0, b"old".to_vec())).await.unwrap();
-    engine.submit(Request::WriteAt(second.clone(), 0, b"new".to_vec())).await.unwrap();
-    engine.submit(Request::Rename("replacement".into(), "wal".into())).await.unwrap();
-    for (file, expected) in [(first, b"old"), (second, b"new")] {
-        let Completion::Bytes(bytes) = engine.submit(Request::ReadAt(file, 0, 3)).await.unwrap()
-        else {
-            panic!("expected bytes")
-        };
-        assert_eq!(bytes, expected);
-    }
-    engine.shutdown().unwrap();
+async fn independent_cursors_and_replacement_on_dedicated_workers() {
+    let fs = FileSystem(Arc::new(
+        ThreadPoolIoEngine::new(&Device::Memory(MemoryFs::default()), 2, 1).unwrap(),
+    ));
+    let name = Path::new("wal");
+    let other = Path::new("replacement");
+    let mut first = fs.open(name, OpenMode::CreateNew).await.unwrap();
+    let mut reader = first.clone();
+    first.write_all(b"old").await.unwrap();
+    let mut second = fs.open(other, OpenMode::CreateNew).await.unwrap();
+    second.write_all(b"new").await.unwrap();
+    fs.rename(other, name).await.unwrap();
+    let mut buf = [0; 3];
+    reader.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"old");
+    second.seek(SeekFrom::Start(0)).unwrap();
+    second.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"new");
+    assert_ne!(
+        reader.identity().await.unwrap(),
+        fs.open(name, OpenMode::Existing).await.unwrap().identity().await.unwrap()
+    );
 }
 
 #[test]
