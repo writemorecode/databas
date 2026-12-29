@@ -18,7 +18,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // Opening performs WAL recovery. Do this before binding so clients cannot
     // connect to a database that is not ready yet.
-    let database = Database::open_or_create(&cli.database_file)?;
+    let database = futures::executor::block_on(Database::open_or_create(&cli.database_file))?;
     let listener = TcpListener::bind(&cli.address)?;
     let local_address = listener.local_addr()?;
     let server = Server::new(listener, database, cli.database_name)?;

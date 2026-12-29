@@ -21,7 +21,8 @@ fn error_at(error: &DatabaseError<'_>, sql: &str) -> BenchError {
 }
 
 fn issue(session: &mut Session<'_>, sql: &str, params: &[Value]) -> Result<SessionOutput> {
-    session.execute_sql_with_params(sql, params).map_err(|error| error_at(&error, sql))
+    futures::executor::block_on(session.execute_sql_with_params(sql, params))
+        .map_err(|error| error_at(&error, sql))
 }
 
 pub fn execute(session: &mut Session<'_>, sql: &str, params: &[Value]) -> Result<()> {

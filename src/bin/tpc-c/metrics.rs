@@ -174,9 +174,10 @@ pub fn print_lock_stats(db: &Database, stats: &[TableLockStats]) -> Result<()> {
         "new_order",
         "order_line",
     ] {
-        let schema = db.table_schema_by_name(name).map_err(|error| {
-            BenchError::new(format!("resolve table {name} for lock stats: {error}"))
-        })?;
+        let schema =
+            futures::executor::block_on(db.table_schema_by_name(name)).map_err(|error| {
+                BenchError::new(format!("resolve table {name} for lock stats: {error}"))
+            })?;
         names.insert(schema.table_id.into(), schema.name);
     }
     println!(
