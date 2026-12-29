@@ -23,13 +23,13 @@ mod aggregate;
 
 const MAX_JOINS: usize = 10;
 
-pub fn compile(
+pub async fn compile(
     database: &Database,
     statement: &Statement<'_>,
     params: &[Value],
 ) -> Result<Plan, PlannerError> {
     match statement {
-        Statement::Select(query) => select(database, query, params).map(Plan::Select),
+        Statement::Select(query) => select(database, query, params).await.map(Plan::Select),
         Statement::Explain(inner) => {
             if !matches!(
                 **inner,
@@ -37,7 +37,9 @@ pub fn compile(
             ) {
                 return Err(PlannerError::UnsupportedStatement { statement: inner.to_string() });
             }
-            Ok(Plan::Explain(crate::explain::describe(&compile(database, inner, params)?)))
+            Ok(Plan::Explain(crate::explain::describe(
+                &Box::pin(compile(database, inner, params)).await?,
+            )))
         }
         Statement::CreateTable(query) => Ok(Plan::Schema(SchemaChange::CreateTable {
             name: query.table_name.to_owned(),
@@ -82,7 +84,7 @@ pub fn compile(
             },
         })),
         Statement::CreateIndex(query) => {
-            let table = lookup_table(database, query.table_name)?;
+            let table = lookup_table(database, query.table_name).await?;
             let columns = distinct_columns(&table, &query.columns.0, |column| {
                 PlannerError::DuplicateIndexColumn { column }
             })?
@@ -104,7 +106,7 @@ pub fn compile(
             Ok(Plan::Schema(SchemaChange::DropIndex((*name).to_owned())))
         }
         Statement::Insert(query) => {
-            let table = lookup_table(database, query.table)?;
+            let table = lookup_table(database, query.table).await?;
             let columns = distinct_columns(&table, &query.columns.0, |column| {
                 PlannerError::DuplicateInsertColumn { column }
             })?;
@@ -131,7 +133,7 @@ pub fn compile(
             Ok(Plan::Insert { table, columns, rows })
         }
         Statement::Update(query) => {
-            let table = lookup_table(database, query.table)?;
+            let table = lookup_table(database, query.table).await?;
             let scope = [Relation::base(&table, &table.name)];
             let mut seen = HashSet::new();
             let assignments = query
@@ -159,20 +161,20 @@ pub fn compile(
                 })
                 .collect::<Result<_, _>>()?;
             let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
-            let input = mutation_input(database, &table, predicate)?;
+            let input = mutation_input(database, &table, predicate).await?;
             Ok(Plan::Mutate { table, input, mutation: Mutation::Update(assignments) })
         }
         Statement::Delete(query) => {
-            let table = lookup_table(database, query.table)?;
+            let table = lookup_table(database, query.table).await?;
             let scope = [Relation::base(&table, &table.name)];
             let predicate = bind_filter(query.where_clause.as_ref(), &scope, params)?;
-            let input = mutation_input(database, &table, predicate)?;
+            let input = mutation_input(database, &table, predicate).await?;
             Ok(Plan::Mutate { table, input, mutation: Mutation::Delete })
         }
     }
 }
 
-fn select(
+async fn select(
     database: &Database,
     query: &SelectQuery<'_>,
     params: &[Value],
@@ -182,13 +184,14 @@ fn select(
         return Err(PlannerError::TooManyJoins { joins, max: MAX_JOINS });
     }
 
-    let base =
-        query.table.as_ref().map(|reference| lookup_table(database, reference.name)).transpose()?;
-    let joined = query
-        .joins
-        .iter()
-        .map(|join| lookup_table(database, join.table.name))
-        .collect::<Result<Vec<_>, _>>()?;
+    let base = match &query.table {
+        Some(reference) => Some(lookup_table(database, reference.name).await?),
+        None => None,
+    };
+    let mut joined = Vec::with_capacity(joins);
+    for join in &query.joins {
+        joined.push(lookup_table(database, join.table.name).await?);
+    }
     let mut scope = Vec::with_capacity(joined.len() + usize::from(base.is_some()));
     if let Some((table, reference)) = base.as_ref().zip(query.table.as_ref()) {
         scope.push(Relation::base(table, reference.qualifier()));
@@ -237,22 +240,21 @@ fn select(
     let (source, predicate, ordered) = if empty {
         (Source::Empty, None, false)
     } else if let Some(mut table) = base {
-        let mut joins = joined
-            .into_iter()
-            .zip(query.joins.iter().zip(conditions))
-            .map(|(table, (join, (start, predicate)))| {
-                let access = join_access(database, &table, start, predicate.as_ref())?;
-                Ok(Join {
-                    table,
-                    qualifier: join.table.qualifier().to_owned(),
-                    prepend_inner: false,
-                    access,
-                    predicate,
-                })
-            })
-            .collect::<Result<Vec<_>, PlannerError>>()?;
+        let mut joins = Vec::with_capacity(joined.len());
+        for (table, (join, (start, predicate))) in
+            joined.into_iter().zip(query.joins.iter().zip(conditions))
+        {
+            let access = join_access(database, &table, start, predicate.as_ref()).await?;
+            joins.push(Join {
+                table,
+                qualifier: join.table.qualifier().to_owned(),
+                prepend_inner: false,
+                access,
+                predicate,
+            });
+        }
         let mut outer_access = match joins.as_mut_slice() {
-            [join] => bound_join_outer(database, &table, join, predicate.as_ref())?,
+            [join] => bound_join_outer(database, &table, join, predicate.as_ref()).await?,
             _ => Access::Full,
         };
         if let Some(first) = joins.first_mut() {
@@ -261,7 +263,7 @@ fn select(
             if matches!(first.access, JoinAccess::Full)
                 && let Some(reference) = &query.table
             {
-                let access = join_access(database, &table, 0, first.predicate.as_ref())?;
+                let access = join_access(database, &table, 0, first.predicate.as_ref()).await?;
                 if !matches!(access, JoinAccess::Full) {
                     std::mem::swap(&mut table, &mut first.table);
                     first.qualifier = reference.qualifier().to_owned();
@@ -274,7 +276,7 @@ fn select(
             (Source::From { table, access: outer_access, joins }, predicate, false)
         } else {
             let order = if grouped { &[][..] } else { sort.as_slice() };
-            match select_access(database, &table, predicate, order)? {
+            match select_access(database, &table, predicate, order).await? {
                 Some(ScanChoice { access, predicate, ordered }) => {
                     (Source::From { table, access, joins }, predicate, ordered)
                 }
@@ -557,8 +559,8 @@ fn column_not_found(column: &str) -> PlannerError {
     PlannerError::ColumnNotFound { column: column.to_owned() }
 }
 
-fn lookup_table(database: &Database, name: &str) -> Result<TableSchema, PlannerError> {
-    database.table_schema_by_name(name).map_err(|error| match error {
+async fn lookup_table(database: &Database, name: &str) -> Result<TableSchema, PlannerError> {
+    database.table_schema_by_name(name).await.map_err(|error| match error {
         RelationalError::InvalidArgument(InvalidArgumentError::TableNotFound { name }) => {
             PlannerError::TableNotFound { name }
         }

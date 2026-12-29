@@ -24,7 +24,7 @@ pub struct ScanChoice {
     pub ordered: bool,
 }
 
-pub fn select_access(
+pub async fn select_access(
     database: &Database,
     table: &TableSchema,
     predicate: Option<Expr>,
@@ -77,7 +77,7 @@ pub fn select_access(
         primary => primary.map(|scan| (scan, None)),
     };
     if !guards.is_empty() || (!scan_order.is_empty() && primary_order.is_none() && best.is_none()) {
-        for index in database.index_schemas_for_table(table)? {
+        for index in database.index_schemas_for_table(table).await? {
             let Some(scan) = tuple_scan(index_ordinals(&index), &guards, scan_order, None) else {
                 continue;
             };
@@ -174,12 +174,13 @@ fn index_direction(
         .then(|| first.direction.clone())
 }
 
-pub fn mutation_input(
+pub async fn mutation_input(
     database: &Database,
     table: &TableSchema,
     predicate: Option<Expr>,
 ) -> Result<Option<MutationInput>, PlannerError> {
-    Ok(select_access(database, table, predicate, &[])?
+    Ok(select_access(database, table, predicate, &[])
+        .await?
         .map(|ScanChoice { access, predicate, .. }| MutationInput { access, predicate }))
 }
 

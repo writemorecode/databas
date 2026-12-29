@@ -6,6 +6,7 @@ use crate::relational::{
     IndexSchema, IndexTupleRange, Row, ScanDirection, Statement, TableKeyRange, TableSchema,
 };
 use crate::sql_parser::parser::stmt::select::Ordering;
+use futures::{StreamExt, stream::LocalBoxStream};
 
 #[derive(Clone, Copy)]
 pub(super) enum Bounds<'a> {
@@ -14,11 +15,11 @@ pub(super) enum Bounds<'a> {
     Index(&'a IndexSchema, &'a IndexTupleRange),
 }
 
-pub(super) fn open_access<'stmt, 'db>(
-    statement: &'stmt Statement<'db>,
+pub(super) async fn open_access<'stmt>(
+    statement: &'stmt Statement<'_>,
     table: &TableSchema,
     access: &Access,
-) -> Result<impl Iterator<Item = Result<Row>> + use<'stmt, 'db>> {
+) -> Result<LocalBoxStream<'stmt, Result<Row>>> {
     let (bounds, direction) = match access {
         Access::Full => (Bounds::Table(TableKeyRange::unbounded()), &Ordering::Ascending),
         Access::Primary { range, direction } => (Bounds::Table(*range), direction),
@@ -31,35 +32,21 @@ pub(super) fn open_access<'stmt, 'db>(
         Ordering::Ascending => ScanDirection::Forward,
         Ordering::Descending => ScanDirection::Reverse,
     };
-    open(statement, table, bounds, direction)
+    open(statement, table, bounds, direction).await
 }
 
-pub(super) fn open<'stmt, 'db>(
-    statement: &'stmt Statement<'db>,
+pub(super) async fn open<'stmt>(
+    statement: &'stmt Statement<'_>,
     table: &TableSchema,
     bounds: Bounds<'_>,
     direction: ScanDirection,
-) -> Result<impl Iterator<Item = Result<Row>> + use<'stmt, 'db>> {
-    enum Cursor<T, P, I> {
-        Table(T),
-        PrimaryTuple(P),
-        Index(I),
-    }
-    let mut cursor = match bounds {
-        Bounds::Table(range) => Cursor::Table(statement.table_scan(table, range, direction)?),
-        Bounds::PrimaryTuple(range) => {
-            Cursor::PrimaryTuple(statement.table_tuple_scan(table, range, direction)?)
-        }
+) -> Result<LocalBoxStream<'stmt, Result<Row>>> {
+    let cursor = match bounds {
+        Bounds::Table(range) => statement.table_scan(table, range, direction).await?,
+        Bounds::PrimaryTuple(range) => statement.table_tuple_scan(table, range, direction).await?,
         Bounds::Index(index, range) => {
-            Cursor::Index(statement.index_tuple_scan(table, index, range, direction)?)
+            statement.index_tuple_scan(table, index, range, direction).await?
         }
     };
-    Ok(std::iter::from_fn(move || {
-        match &mut cursor {
-            Cursor::Table(rows) => rows.next(),
-            Cursor::PrimaryTuple(rows) => rows.next(),
-            Cursor::Index(rows) => rows.next(),
-        }
-        .map(|row| row.map_err(Into::into))
-    }))
+    Ok(cursor.map(|row| row.map_err(Into::into)).boxed_local())
 }
