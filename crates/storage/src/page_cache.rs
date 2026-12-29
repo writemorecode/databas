@@ -1,7 +1,11 @@
-//! Shared page cache. A pin keeps a frame resident while read guards borrow its
-//! bytes. Edits append to WAL before installing bytes under the frame latch.
+//! Shared page cache. Pins keep frames resident; reads snapshot the bytes.
+//! Edits append to WAL before installing bytes under the frame latch.
 
-use std::{collections::HashMap, sync::TryLockError};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::TryLockError,
+};
+use tokio::sync::{Notify, RwLock as TransitionGate};
 
 use crate::Lsn;
 use std::sync::{
@@ -81,6 +85,7 @@ impl FrameData {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Resident {
     page: PageId,
     pins: u32,
@@ -91,6 +96,9 @@ struct CacheMeta {
     page_table: HashMap<PageId, FrameId>,
     slots: Vec<Option<Resident>>,
     hand: FrameId,
+    // Both names point at the same event during dirty replacement.
+    flights: HashMap<PageId, Arc<Notify>>,
+    reserved: HashSet<FrameId>,
     tree_mutation_epochs: HashMap<PageId, Arc<AtomicU64>>,
 }
 
@@ -103,6 +111,9 @@ impl CacheMeta {
         for _ in 0..self.slots.len().saturating_mul(2) {
             let frame = self.hand;
             self.hand = (self.hand + 1) % self.slots.len();
+            if self.reserved.contains(&frame) {
+                continue;
+            }
             match self.resident(frame) {
                 Some(resident) if resident.pins != 0 => {}
                 Some(resident) if resident.referenced => resident.referenced = false,
@@ -115,6 +126,9 @@ impl CacheMeta {
 
 struct PageCacheInner {
     shared: Arc<Shared>,
+    // Loads are concurrent. Allocation/reuse and checkpoint inspection take
+    // exclusive admission, so they never see an incomplete replacement.
+    transitions: TransitionGate<()>,
     meta: Mutex<CacheMeta>,
     frames: Vec<RwLock<FrameData>>,
     rollback_epoch: AtomicU64,
@@ -123,6 +137,29 @@ struct PageCacheInner {
 impl PageCacheInner {
     fn lock_meta(&self) -> StorageResult<MutexGuard<'_, CacheMeta>> {
         lock(&self.meta, "page cache metadata")
+    }
+}
+
+/// Removing the reservation is also the error path. Failed reads leave the
+/// original mapping installed. Register waiters before releasing metadata.
+struct Reservation<'a> {
+    cache: &'a PageCacheInner,
+    frame: FrameId,
+    incoming: PageId,
+    outgoing: Option<PageId>,
+    done: Arc<Notify>,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut meta) = self.cache.lock_meta() {
+            meta.reserved.remove(&self.frame);
+            meta.flights.remove(&self.incoming);
+            if let Some(old) = self.outgoing {
+                meta.flights.remove(&old);
+            }
+        }
+        self.done.notify_waiters();
     }
 }
 
@@ -165,7 +202,10 @@ impl PageCache {
         Ok(Self {
             inner: Arc::new(PageCacheInner {
                 shared,
+                transitions: TransitionGate::new(()),
                 meta: Mutex::new(CacheMeta {
+                    flights: HashMap::new(),
+                    reserved: HashSet::new(),
                     page_table: HashMap::new(),
                     slots,
                     hand: 0,
@@ -206,75 +246,125 @@ impl PageCache {
     ///
     /// Cache hits update replacement state and increment pin count.
     /// Cache misses use CLOCK replacement and may evict a dirty page.
-    pub(crate) fn fetch_page(&self, page_id: PageId) -> StorageResult<PinGuard> {
-        self.fetch_page_impl(page_id, false)
+    pub(crate) async fn fetch_page(&self, page_id: PageId) -> StorageResult<PinGuard> {
+        self.fetch_page_impl(page_id, false).await
     }
 
-    fn fetch_page_impl(&self, page_id: PageId, restoring: bool) -> StorageResult<PinGuard> {
-        let mut meta = self.inner.lock_meta()?;
-        if !restoring && !self.inner.shared.page_is_live(page_id)? {
+    async fn fetch_page_impl(&self, page_id: PageId, restoring: bool) -> StorageResult<PinGuard> {
+        let _admission = self.inner.transitions.read().await;
+        if !restoring && !self.inner.shared.page_is_live(page_id).await? {
             return Err(StorageError::InvalidArgument(InvalidArgumentError::InvalidPageId {
                 page_id,
             }));
         }
-        if let Some(frame_id) = Self::resident_frame_id(&meta, page_id)? {
-            let invalid = corrupt_mapping(&meta, page_id, frame_id);
-            let resident = meta.resident(frame_id).ok_or(invalid)?;
-            resident.pins = resident
-                .pins
-                .checked_add(1)
-                .ok_or(invariant(InvariantViolation::PagePinCountOverflow { page_id }))?;
-            resident.referenced = true;
-            return Ok(PinGuard::new(Arc::clone(&self.inner), frame_id, page_id));
-        }
 
-        let frame_id = meta
-            .select_victim()
-            .ok_or(StorageError::LimitExceeded(LimitExceededError::CacheCapacityExhausted))?;
-        self.replace_frame(&mut meta, frame_id, page_id, None)?;
-        Ok(PinGuard::new(Arc::clone(&self.inner), frame_id, page_id))
+        enum Fetch<'a> {
+            Wait(tokio::sync::futures::OwnedNotified),
+            Load(Reservation<'a>),
+        }
+        loop {
+            let action = {
+                let mut meta = self.inner.lock_meta()?;
+                if let Some(event) = meta.flights.get(&page_id) {
+                    Fetch::Wait(Arc::clone(event).notified_owned())
+                } else if let Some(frame) = Self::resident_frame_id(&meta, page_id)? {
+                    let invalid = corrupt_mapping(&meta, page_id, frame);
+                    let resident = meta.resident(frame).ok_or(invalid)?;
+                    resident.pins = resident
+                        .pins
+                        .checked_add(1)
+                        .ok_or(invariant(InvariantViolation::PagePinCountOverflow { page_id }))?;
+                    resident.referenced = true;
+                    return Ok(PinGuard::new(Arc::clone(&self.inner), frame, page_id));
+                } else if let Some(frame) = meta.select_victim() {
+                    let outgoing = meta.slots[frame].as_ref().map(|r| r.page);
+                    let done = Arc::new(Notify::new());
+                    meta.reserved.insert(frame);
+                    meta.flights.insert(page_id, Arc::clone(&done));
+                    if let Some(old) = outgoing {
+                        meta.flights.insert(old, Arc::clone(&done));
+                    }
+                    Fetch::Load(Reservation {
+                        cache: &self.inner,
+                        frame,
+                        incoming: page_id,
+                        outgoing,
+                        done,
+                    })
+                } else {
+                    // Temporary reservations are not pins. Wait for one to
+                    // finish instead of reporting spurious cache exhaustion.
+                    let event = meta
+                        .flights
+                        .iter()
+                        .min_by_key(|(id, _)| **id)
+                        .ok_or(StorageError::LimitExceeded(
+                            LimitExceededError::CacheCapacityExhausted,
+                        ))?
+                        .1;
+                    Fetch::Wait(Arc::clone(event).notified_owned())
+                }
+            };
+            match action {
+                Fetch::Wait(wait) => wait.await,
+                Fetch::Load(reservation) => {
+                    // Keep the page-sized replacement buffers out of every cache-hit future.
+                    Box::pin(self.replace_frame(reservation.frame, page_id, None)).await?;
+                    return Ok(PinGuard::new(Arc::clone(&self.inner), reservation.frame, page_id));
+                }
+            }
+        }
     }
 
     /// Allocates a new on-disk page and returns it pinned in the cache.
     ///
     /// A victim frame is selected before allocation so a full pinned cache
     /// returns `NoEvictableFrame` without growing the file.
-    pub(crate) fn new_page(
+    pub(crate) async fn new_page(
         &self,
         txn_id: TxnId,
         kind: PageInitKind,
     ) -> StorageResult<(PageId, PinGuard)> {
-        let mut meta = self.inner.lock_meta()?;
-        let frame_id = meta
+        let _admission = self.inner.transitions.write().await;
+        let frame_id = self
+            .inner
+            .lock_meta()?
             .select_victim()
             .ok_or(StorageError::LimitExceeded(LimitExceededError::CacheCapacityExhausted))?;
-        let (page_id, init_lsn) = self.inner.shared.new_page(txn_id, kind)?;
-        // A recycled page can still be cached. Reuse its frame rather than
-        // creating a second mapping that could later overwrite its new owner.
-        let frame_id = Self::resident_frame_id(&meta, page_id)?.unwrap_or(frame_id);
-        if meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0) {
-            return Err(invariant(InvariantViolation::PinnedPageDuringFlush { page_id }));
-        }
-        self.replace_frame(&mut meta, frame_id, page_id, Some((kind, init_lsn)))?;
+        let (page_id, init_lsn) = Box::pin(self.inner.shared.new_page(txn_id, kind)).await?;
+        let frame_id = {
+            let meta = self.inner.lock_meta()?;
+            // A recycled page can still be cached. Reuse its frame rather than
+            // creating a second mapping that could later overwrite its new owner.
+            let frame_id = Self::resident_frame_id(&meta, page_id)?.unwrap_or(frame_id);
+            if meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0) {
+                return Err(invariant(InvariantViolation::PinnedPageDuringFlush { page_id }));
+            }
+            frame_id
+        };
+        Box::pin(self.replace_frame(frame_id, page_id, Some((kind, init_lsn)))).await?;
         Ok((page_id, PinGuard::new(Arc::clone(&self.inner), frame_id, page_id)))
     }
 
-    pub(crate) fn dealloc_page(&self, txn_id: TxnId, page_id: PageId) -> StorageResult<()> {
-        let meta = self.inner.lock_meta()?;
-        if let Some(frame_id) = Self::resident_frame_id(&meta, page_id)?
-            && meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0)
+    pub(crate) async fn dealloc_page(&self, txn_id: TxnId, page_id: PageId) -> StorageResult<()> {
+        let _admission = self.inner.transitions.write().await;
         {
-            return Err(invariant(InvariantViolation::PinnedPageDuringFlush { page_id }));
+            let meta = self.inner.lock_meta()?;
+            if let Some(frame_id) = Self::resident_frame_id(&meta, page_id)?
+                && meta.slots[frame_id].as_ref().is_some_and(|resident| resident.pins != 0)
+            {
+                return Err(invariant(InvariantViolation::PinnedPageDuringFlush { page_id }));
+            }
         }
-        self.inner.shared.dealloc_page(txn_id, page_id)
+        self.inner.shared.dealloc_page(txn_id, page_id).await
     }
 
-    pub(crate) fn flush_all(&self) -> StorageResult<()> {
-        let meta = self.inner.lock_meta()?;
-        for (frame, resident) in meta.slots.iter().enumerate() {
-            let Some(resident) = resident else { continue };
+    pub(crate) async fn flush_all(&self) -> StorageResult<()> {
+        let _admission = self.inner.transitions.write().await;
+        for frame in 0..self.inner.frames.len() {
+            let Some(resident) = self.inner.lock_meta()?.slots[frame] else { continue };
             if resident.pins == 0 {
-                self.flush_frame(frame, resident.page)?;
+                self.flush_frame(frame, resident.page).await?;
             } else if self.pinned_dependency(frame)?.is_some() {
                 return Err(invariant(InvariantViolation::PinnedPageDuringFlush {
                     page_id: resident.page,
@@ -287,13 +377,13 @@ impl PageCache {
     /// Keep the first WAL dependency of each pinned dirty frame. A latched
     /// writer can be between inspection and installation, so retain the current
     /// history conservatively if the frame cannot be inspected.
-    pub(crate) fn flush_checkpoint(&self) -> StorageResult<Option<Lsn>> {
+    pub(crate) async fn flush_checkpoint(&self) -> StorageResult<Option<Lsn>> {
         let mut oldest = None;
         for frame in 0..self.inner.frames.len() {
-            let meta = self.inner.lock_meta()?;
-            let Some(resident) = &meta.slots[frame] else { continue };
+            let _admission = self.inner.transitions.write().await;
+            let Some(resident) = self.inner.lock_meta()?.slots[frame] else { continue };
             if resident.pins == 0 {
-                self.flush_frame(frame, resident.page)?;
+                self.flush_frame(frame, resident.page).await?;
             } else if let Some(lsn) = self.pinned_dependency(frame)? {
                 oldest = Some(oldest.map_or(lsn, |previous: Lsn| previous.min(lsn)));
             }
@@ -320,29 +410,30 @@ impl PageCache {
         Ok(Some(frame))
     }
 
-    fn replace_frame(
+    async fn replace_frame(
         &self,
-        meta: &mut CacheMeta,
         frame: FrameId,
         page_id: PageId,
         init: Option<(PageInitKind, Lsn)>,
     ) -> StorageResult<()> {
-        let old_page = meta.slots[frame].as_ref().map(|slot| {
+        let old_page = self.inner.lock_meta()?.slots[frame].as_ref().map(|slot| {
             debug_assert_eq!(slot.pins, 0);
             slot.page
         });
         if let Some(old_page) = old_page {
-            self.flush_frame(frame, old_page)?;
+            self.flush_frame(frame, old_page).await?;
         }
 
         let (bytes, state) = if let Some((kind, lsn)) = init {
             (kind.image(lsn), DirtyState::Dirty { first_lsn: lsn })
         } else {
             let mut bytes = [0; PAGE_SIZE];
-            self.inner.shared.disk()?.read_page(page_id, &mut bytes)?;
+            let read = self.inner.shared.disk().await?.prepare_read(page_id)?;
+            read.execute(&mut bytes).await?;
             (bytes, DirtyState::Clean)
         };
 
+        let mut meta = self.inner.lock_meta()?;
         *try_write_page_data(&self.inner.frames[frame], page_id)? = FrameData { bytes, state };
         if let Some(old_page) = old_page {
             meta.page_table.remove(&old_page);
@@ -352,19 +443,25 @@ impl PageCache {
         Ok(())
     }
 
-    fn flush_frame(&self, frame: FrameId, page_id: PageId) -> StorageResult<()> {
-        let mut data = try_write_page_data(&self.inner.frames[frame], page_id)?;
-        if let DirtyState::Dirty { .. } = data.state {
-            let shared = &self.inner.shared;
-            shared.journal()?.log.flush_through(PageRecovery::read(&data.bytes).lsn)?;
-            shared.disk()?.write_page(page_id, &data.bytes)?;
-            data.state = DirtyState::Clean;
-        }
+    async fn flush_frame(&self, frame: FrameId, page_id: PageId) -> StorageResult<()> {
+        // Reservation or exclusive admission prevents repinning while the
+        // snapshot is outstanding. Do not retain a frame latch over either I/O.
+        let bytes = {
+            let data = try_read_page_data(&self.inner.frames[frame], page_id)?;
+            if matches!(data.state, DirtyState::Clean) {
+                return Ok(());
+            }
+            data.bytes
+        };
+        let shared = &self.inner.shared;
+        shared.writer().await?.flush_through(PageRecovery::read(&bytes).lsn).await?;
+        shared.disk().await?.write_page(page_id, &bytes).await?;
+        try_write_page_data(&self.inner.frames[frame], page_id)?.state = DirtyState::Clean;
         Ok(())
     }
 
-    pub(crate) fn restore_rollback_page(&self, restore: &PageRestore) -> StorageResult<()> {
-        let pin = self.fetch_page_impl(restore.page_id, true)?;
+    pub(crate) async fn restore_rollback_page(&self, restore: &PageRestore) -> StorageResult<()> {
+        let pin = self.fetch_page_impl(restore.page_id, true).await?;
         let mut data = try_write_page_data(&self.inner.frames[pin.frame_id], restore.page_id)?;
         let current = PageRecovery::read(&data.bytes);
         current.require_incarnation(restore.page_id, restore.incarnation)?;
@@ -403,34 +500,40 @@ impl PinGuard {
         Self { page_cache, frame_id, page_id }
     }
 
-    /// Returns the page ID associated with this pin.
-    /// Borrows the pinned page immutably.
-    ///
-    /// Multiple read guards may coexist for the same page, but immutable access
-    /// fails while a write guard is active.
-    pub(crate) fn read(&self) -> StorageResult<PageReadGuard<'_>> {
+    /// Snapshot under the physical latch. The caller never owns a latch.
+    pub(crate) fn read(&self) -> StorageResult<PageReadGuard> {
         let frame = &self.page_cache.frames[self.frame_id];
         let page = try_read_page_data(frame, self.page_id)?;
-        Ok(PageReadGuard { page })
+        Ok(PageReadGuard { bytes: Box::new(page.bytes) })
     }
 
-    pub(crate) fn apply_leaf(&self, txn_id: TxnId, operation: LeafOperation) -> StorageResult<()> {
+    pub(crate) async fn apply_leaf(
+        &self,
+        txn_id: TxnId,
+        operation: LeafOperation,
+    ) -> StorageResult<()> {
         self.edit(txn_id, |after| {
             operation.apply(after)?;
             Ok(Some(operation))
         })
+        .await
     }
 
-    pub(crate) fn replace_body(&self, txn_id: TxnId, image: &[u8; PAGE_SIZE]) -> StorageResult<()> {
+    pub(crate) async fn replace_body(
+        &self,
+        txn_id: TxnId,
+        image: &[u8; PAGE_SIZE],
+    ) -> StorageResult<()> {
         self.edit_body(txn_id, |after| {
             after[..PAGE_CONTENT_END].copy_from_slice(&image[..PAGE_CONTENT_END]);
             Ok(())
         })
+        .await
     }
 
     /// Edit scratch bytes while the destination is latched. The closure must
     /// operate only on those bytes.
-    pub(crate) fn edit_body(
+    pub(crate) async fn edit_body(
         &self,
         txn_id: TxnId,
         edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> StorageResult<()>,
@@ -439,15 +542,17 @@ impl PinGuard {
             edit(after)?;
             Ok(None)
         })
+        .await
     }
 
-    fn edit(
+    async fn edit(
         &self,
         txn_id: TxnId,
         edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> StorageResult<Option<LeafOperation>>,
     ) -> StorageResult<()> {
         let shared = &self.page_cache.shared;
-        shared.journal()?.transactions.validate_transaction_write(txn_id)?;
+        let Journal { transactions, log } = &mut shared.journal().await?;
+        transactions.validate_transaction_write(txn_id)?;
         let frame = &self.page_cache.frames[self.frame_id];
         let mut page = try_write_page_data(frame, self.page_id)?;
         let before = page.bytes;
@@ -457,7 +562,6 @@ impl PinGuard {
             return Ok(());
         }
         after[PAGE_CONTENT_END..].copy_from_slice(&before[PAGE_CONTENT_END..]);
-        let Journal { transactions, log } = &mut *shared.journal()?;
         let lsn = transactions.record_page_update(
             log,
             txn_id,
@@ -488,20 +592,15 @@ impl Drop for PinGuard {
     }
 }
 
-/// Immutable page-byte borrow for a pinned frame.
-///
-/// `PageReadGuard` owns the active immutable borrow of the page bytes. It does
-/// not affect eviction on its own; the associated [`PinGuard`] must remain alive
-/// for the page to stay resident. Use this guard for raw byte inspection or to
-/// construct typed read-only page views.
-pub struct PageReadGuard<'a> {
-    page: RwLockReadGuard<'a, FrameData>,
+/// An owned snapshot. Borrowing a decoded page across an overflow read
+/// cannot accidentally retain the frame's physical latch.
+pub struct PageReadGuard {
+    bytes: Box<[u8; PAGE_SIZE]>,
 }
 
-impl PageReadGuard<'_> {
-    /// Returns the pinned page bytes.
+impl PageReadGuard {
     pub(crate) fn page(&self) -> &[u8; PAGE_SIZE] {
-        &self.page.bytes
+        &self.bytes
     }
 
     /// Opens a typed immutable view over the page bytes.
