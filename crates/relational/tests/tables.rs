@@ -7,6 +7,7 @@ use databas_relational::{
     ScanDirection::{Forward, Reverse},
     StatementTransactionMode as Mode, TableKey, TableKeyBound, TableKeyRange, TupleSchema, Value,
 };
+use futures::{StreamExt, TryStreamExt};
 
 mod support;
 use support::{Fixture, column, integer_id, locks, row, schema, text};
@@ -21,9 +22,9 @@ fn rows_keep_their_types_and_contents_after_reopen() -> RelationalResult<()> {
         column("temperature", Type::Float, false, false),
         column("revision", Type::UnsignedInteger, false, false),
     ];
-    let table = fixture.db.transact(Mode::Ddl, &[], |s| {
-        s.create_table("items", TupleSchema { columns: columns.clone() })
-    })?;
+    let table = futures::executor::block_on(fixture.db.transact(Mode::Ddl, &[], async |s| {
+        s.create_table("items", TupleSchema { columns: columns.clone() }).await
+    }))?;
     let first = [
         Value::Integer(-17),
         text(&"é\0🌱".repeat(2000)),
@@ -38,19 +39,28 @@ fn rows_keep_their_types_and_contents_after_reopen() -> RelationalResult<()> {
         Value::Float(0.0),
         Value::UnsignedInteger(0),
     ];
-    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-        s.insert(&table, &second)?;
-        s.insert(&table, &first)
-    })?;
+    futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Exclusive),
+        async |s| {
+            s.insert(&table, &second).await?;
+            s.insert(&table, &first).await
+        },
+    ))?;
     let fixture = fixture.reopen()?;
-    let (current, rows) =
-        fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
-            let current = s.table_schema_by_name("items")?;
+    let (current, rows) = futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Shared),
+        async |s| {
+            let current = s.table_schema_by_name("items").await?;
             let rows = s
-                .table_scan(&current, Default::default(), Forward)?
-                .collect::<RelationalResult<Vec<_>>>()?;
+                .table_scan(&current, Default::default(), Forward)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
             Ok::<_, RelationalError>((current, rows))
-        })?;
+        },
+    ))?;
     assert_eq!(current.row.columns, columns);
     assert_eq!(rows[0].values, first);
     assert_eq!(rows[1].values, second);
@@ -68,57 +78,80 @@ fn decimal_timestamp_and_char_rows_and_index_keys_survive_reopen() -> Relational
         column("code", Type::Char(3), false, false),
         column("placed_at", Type::Timestamp, false, false),
     ];
-    let table = db.transact(Mode::Ddl, &[], |s| {
-        s.create_table("sales", TupleSchema { columns: columns.clone() })
-    })?;
+    let table = futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+        s.create_table("sales", TupleSchema { columns: columns.clone() }).await
+    }))?;
     let amount = |value: &str| Value::Decimal(value.parse().unwrap());
     let at = |value: &str| Value::Timestamp(value.parse().unwrap());
-    db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-        s.insert(
-            &table,
-            &[Value::Integer(1), amount("2.005"), text("é"), at("2100-12-31 23:59:59")],
-        )?;
-        s.insert(
-            &table,
-            &[Value::Integer(2), amount("-9999999999.99"), text("áb"), text("1900-01-01 00:00:00")],
-        )
-    })?;
-    let indexes = db.transact(Mode::Ddl, &[], |s| {
-        ["money", "code", "placed_at"]
-            .into_iter()
-            .map(|name| s.create_index(name, "sales", &[name]))
-            .collect::<RelationalResult<Vec<_>>>()
-    })?;
-    let fixture = fixture.reopen()?;
-    assert_eq!(fixture.db.table_schema_by_name("sales")?.row.columns, columns);
-    assert_eq!(fixture.db.index_schemas_for_table(&table)?, indexes);
-    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
-        for index in &indexes {
-            let rows = s
-                .index_scan(&table, index, &IndexValueRange::default(), Forward)?
-                .collect::<RelationalResult<Vec<_>>>()?;
-            assert_eq!(rows.iter().map(integer_id).collect::<Vec<_>>(), [2, 1]);
-            assert_eq!(
-                rows[1].values,
-                [
-                    Value::Integer(1),
-                    amount("2.01"),
-                    Value::Char("é  ".to_owned()),
-                    at("2100-12-31 23:59:59")
-                ]
-            );
-            assert!(matches!(rows[1].values[1], Value::Decimal(value) if value.scale() == 2));
+    futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Exclusive),
+        async |s| {
+            s.insert(
+                &table,
+                &[Value::Integer(1), amount("2.005"), text("é"), at("2100-12-31 23:59:59")],
+            )
+            .await?;
+            s.insert(
+                &table,
+                &[
+                    Value::Integer(2),
+                    amount("-9999999999.99"),
+                    text("áb"),
+                    text("1900-01-01 00:00:00"),
+                ],
+            )
+            .await
+        },
+    ))?;
+    let indexes = futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+        let mut indexes = Vec::new();
+        for name in ["money", "code", "placed_at"] {
+            indexes.push(s.create_index(name, "sales", &[name]).await?);
         }
-        let exact_bound = amount("2.005");
-        let range =
-            IndexValueRange { lower: Some(IndexBound::Exclusive(exact_bound)), upper: None };
-        let keys = s
-            .index_scan(&table, &indexes[0], &range, Forward)?
-            .map(|row| row.map(|row| integer_id(&row)))
-            .collect::<RelationalResult<Vec<_>>>()?;
-        assert_eq!(keys, [1]);
-        Ok(())
-    })
+        Ok::<_, RelationalError>(indexes)
+    }))?;
+    let fixture = fixture.reopen()?;
+    assert_eq!(
+        futures::executor::block_on(fixture.db.table_schema_by_name("sales"))?.row.columns,
+        columns
+    );
+    assert_eq!(futures::executor::block_on(fixture.db.index_schemas_for_table(&table))?, indexes);
+    futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Shared),
+        async |s| {
+            for index in &indexes {
+                let rows = s
+                    .index_scan(&table, index, &IndexValueRange::default(), Forward)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                assert_eq!(rows.iter().map(integer_id).collect::<Vec<_>>(), [2, 1]);
+                assert_eq!(
+                    rows[1].values,
+                    [
+                        Value::Integer(1),
+                        amount("2.01"),
+                        Value::Char("é  ".to_owned()),
+                        at("2100-12-31 23:59:59")
+                    ]
+                );
+                assert!(matches!(rows[1].values[1], Value::Decimal(value) if value.scale() == 2));
+            }
+            let exact_bound = amount("2.005");
+            let range =
+                IndexValueRange { lower: Some(IndexBound::Exclusive(exact_bound)), upper: None };
+            let keys = s
+                .index_scan(&table, &indexes[0], &range, Forward)
+                .await?
+                .map(|row| row.map(|row| integer_id(&row)))
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(keys, [1]);
+            Ok(())
+        },
+    ))
 }
 
 #[test]
@@ -127,17 +160,17 @@ fn invalid_schemas_and_rows_do_not_change_existing_data() -> RelationalResult<()
     let db = &fixture.db;
     let columns = vec![column("id", Type::Integer, true, true)];
     assert!(matches!(
-        db.transact(Mode::Ddl, &[], |s| s.create_table("items", TupleSchema { columns })),
+        futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+            s.create_table("items", TupleSchema { columns }).await
+        })),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidPrimaryKey { .. }))
     ));
     for data_type in [Type::Char(0), Type::Decimal { precision: 2, scale: 3 }] {
         let columns = vec![column("id", data_type, false, false)];
         assert!(matches!(
-            db.transact(Mode::Ddl, &[], |s| s.create_table_with_primary_key(
-                "items",
-                TupleSchema { columns },
-                &["id"],
-            )),
+            futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+                s.create_table_with_primary_key("items", TupleSchema { columns }, &["id"]).await
+            })),
             Err(RelationalError::InvalidArgument(InvalidArgumentError::InvalidColumnType { .. }))
         ));
     }
@@ -147,26 +180,39 @@ fn invalid_schemas_and_rows_do_not_change_existing_data() -> RelationalResult<()
         Err(RelationalError::Constraint(ConstraintError::DuplicateTableName { .. }))
     ));
     let write = locks(&table, LockMode::Exclusive);
-    db.transact(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "original")))?;
+    futures::executor::block_on(
+        db.transact(Mode::Ordinary, &write, async |s| s.insert(&table, &row(1, "original")).await),
+    )?;
     assert!(matches!(
-        db.transact(Mode::Ordinary, &write, |s| s.insert(&table, &[Value::Null, text("bad")])),
+        futures::executor::block_on(db.transact(Mode::Ordinary, &write, async |s| {
+            s.insert(&table, &[Value::Null, text("bad")]).await
+        })),
         Err(RelationalError::Constraint(ConstraintError::NullValue { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ordinary, &write, |s| s
-            .insert(&table, &[Value::Integer(2), Value::Boolean(false)])),
+        futures::executor::block_on(db.transact(Mode::Ordinary, &write, async |s| {
+            s.insert(&table, &[Value::Integer(2), Value::Boolean(false)]).await
+        })),
         Err(RelationalError::Constraint(ConstraintError::ColumnTypeMismatch { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ordinary, &write, |s| s.insert(&table, &[Value::Integer(2)])),
+        futures::executor::block_on(db.transact(Mode::Ordinary, &write, async |s| {
+            s.insert(&table, &[Value::Integer(2)]).await
+        })),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::TableRowValueCount { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ordinary, &write, |s| s.update(&table, 1, &row(2, "bad"))),
+        futures::executor::block_on(
+            db.transact(Mode::Ordinary, &write, async |s| s
+                .update(&table, 1, &row(2, "bad"))
+                .await)
+        ),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::PrimaryKeyUpdate { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ordinary, &write, |s| s.delete(&table, 2)),
+        futures::executor::block_on(
+            db.transact(Mode::Ordinary, &write, async |s| s.delete(&table, 2).await)
+        ),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::KeyNotFound))
     ));
     assert_eq!(fixture.keys(&table)?, [1]);
@@ -179,47 +225,64 @@ fn index_backfill_and_mutations_keep_duplicate_values_addressable_by_primary_key
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
     let write = locks(&table, LockMode::Exclusive);
-    fixture.db.transact(Mode::Ordinary, &write, |s| {
+    futures::executor::block_on(fixture.db.transact(Mode::Ordinary, &write, async |s| {
         for (id, label) in [(3, "a\0"), (-7, "a"), (4, "ab"), (1, "a")] {
-            s.insert(&table, &row(id, label))?;
+            s.insert(&table, &row(id, label)).await?;
         }
         Ok::<_, RelationalError>(())
-    })?;
+    }))?;
     let index =
-        fixture.db.transact(Mode::Ddl, &[], |s| s.create_index("labels", "items", &["label"]))?;
+        futures::executor::block_on(fixture.db.transact(Mode::Ddl, &[], async |s| {
+            s.create_index("labels", "items", &["label"]).await
+        }))?;
     assert!(!index.unique);
     assert_eq!(index.columns[0].column.name, "label");
     let db = &fixture.db;
     assert!(matches!(
-        db.transact(Mode::Ddl, &[], |s| s.create_index("labels", "items", &["id"])),
+        futures::executor::block_on(
+            db.transact(Mode::Ddl, &[], async |s| s.create_index("labels", "items", &["id"]).await)
+        ),
         Err(RelationalError::Constraint(ConstraintError::DuplicateIndexName { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ddl, &[], |s| s.create_index("invalid", "items", &["missing"])),
+        futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+            s.create_index("invalid", "items", &["missing"]).await
+        })),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::ColumnNotFound { .. }))
     ));
-    assert_eq!(db.index_schemas_for_table(&table)?, std::slice::from_ref(&index));
-    fixture.db.transact(Mode::Ordinary, &write, |s| {
+    assert_eq!(
+        futures::executor::block_on(db.index_schemas_for_table(&table))?,
+        std::slice::from_ref(&index)
+    );
+    futures::executor::block_on(fixture.db.transact(Mode::Ordinary, &write, async |s| {
         let keys = s
-            .index_scan(&table, &index, &IndexValueRange::default(), Forward)?
+            .index_scan(&table, &index, &IndexValueRange::default(), Forward)
+            .await?
             .map(|row| row.map(|r| integer_id(&r)))
-            .collect::<RelationalResult<Vec<_>>>()?;
+            .try_collect::<Vec<_>>()
+            .await?;
         assert_eq!(keys, [-7, 1, 3, 4]);
-        s.update(&table, -7, &row(-7, "ab"))?;
-        s.update(&table, -7, &row(-7, "ab"))?;
-        s.delete(&table, 1)?;
-        s.insert(&table, &row(-9, "ab"))
-    })?;
+        s.update(&table, -7, &row(-7, "ab")).await?;
+        s.update(&table, -7, &row(-7, "ab")).await?;
+        s.delete(&table, 1).await?;
+        s.insert(&table, &row(-9, "ab")).await
+    }))?;
     let fixture = fixture.reopen()?;
     let range = IndexValueRange {
         lower: Some(IndexBound::Inclusive(text("ab"))),
         upper: Some(IndexBound::Inclusive(text("ab"))),
     };
-    let rows = fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
-        s.index_scan(&table, &index, &range, Reverse)?
-            .map(|r| r.map(|r| r.values))
-            .collect::<RelationalResult<Vec<_>>>()
-    })?;
+    let rows = futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Shared),
+        async |s| {
+            s.index_scan(&table, &index, &range, Reverse)
+                .await?
+                .map(|r| r.map(|r| r.values))
+                .try_collect::<Vec<_>>()
+                .await
+        },
+    ))?;
     assert_eq!(rows, [row(4, "ab"), row(-7, "ab"), row(-9, "ab")]);
     assert_eq!(fixture.keys(&table)?, [-9, -7, 3, 4]);
     Ok(())
@@ -231,76 +294,97 @@ fn ranges_apply_both_bounds_in_either_direction_and_include_extreme_duplicate_ke
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
     let db = &fixture.db;
-    let (index, composite) = db.transact(Mode::Ddl, &[], |s| {
+    let (index, composite) = futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
         Ok::<_, RelationalError>((
-            s.create_index("labels", "items", &["label"])?,
-            s.create_index("label_id", "items", &["label", "id"])?,
+            s.create_index("labels", "items", &["label"]).await?,
+            s.create_index("label_id", "items", &["label", "id"]).await?,
         ))
-    })?;
+    }))?;
     let long = "m".repeat(300);
-    db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-        s.insert(&table, &row(0, "a"))?;
-        s.insert(&table, &row(65, "z"))?;
-        for key in std::iter::once(TableKey::MIN).chain(1..=64).chain([TableKey::MAX]) {
-            s.insert(&table, &row(key, &long))?;
-        }
-        Ok::<_, RelationalError>(())
-    })?;
-    db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
-        let range = TableKeyRange {
-            lower: Some(TableKeyBound::Exclusive(3)),
-            upper: Some(TableKeyBound::Inclusive(6)),
-        };
-        let index_range = IndexValueRange {
-            lower: Some(IndexBound::Exclusive(text("a"))),
-            upper: Some(IndexBound::Inclusive(text(&long))),
-        };
-        let exclude_middle =
-            IndexValueRange { lower: None, upper: Some(IndexBound::Exclusive(text(&long))) };
-        let mut expected =
-            [TableKey::MIN].into_iter().chain(1..=64).chain([TableKey::MAX]).collect::<Vec<_>>();
-        for (direction, table_keys) in [(Forward, [4, 5, 6]), (Reverse, [6, 5, 4])] {
+    futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Exclusive),
+        async |s| {
+            s.insert(&table, &row(0, "a")).await?;
+            s.insert(&table, &row(65, "z")).await?;
+            for key in std::iter::once(TableKey::MIN).chain(1..=64).chain([TableKey::MAX]) {
+                s.insert(&table, &row(key, &long)).await?;
+            }
+            Ok::<_, RelationalError>(())
+        },
+    ))?;
+    futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Shared),
+        async |s| {
+            let range = TableKeyRange {
+                lower: Some(TableKeyBound::Exclusive(3)),
+                upper: Some(TableKeyBound::Inclusive(6)),
+            };
+            let index_range = IndexValueRange {
+                lower: Some(IndexBound::Exclusive(text("a"))),
+                upper: Some(IndexBound::Inclusive(text(&long))),
+            };
+            let exclude_middle =
+                IndexValueRange { lower: None, upper: Some(IndexBound::Exclusive(text(&long))) };
+            let mut expected = [TableKey::MIN]
+                .into_iter()
+                .chain(1..=64)
+                .chain([TableKey::MAX])
+                .collect::<Vec<_>>();
+            for (direction, table_keys) in [(Forward, [4, 5, 6]), (Reverse, [6, 5, 4])] {
+                let keys = s
+                    .table_scan(&table, range, direction)
+                    .await?
+                    .map(|r| r.map(|r| integer_id(&r)))
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                assert_eq!(keys, table_keys);
+                let keys = s
+                    .index_scan(&table, &index, &index_range, direction)
+                    .await?
+                    .map(|r| r.map(|r| integer_id(&r)))
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                assert_eq!(keys, expected);
+                expected.reverse();
+                let keys = s
+                    .index_scan(&table, &index, &exclude_middle, direction)
+                    .await?
+                    .map(|r| r.map(|r| integer_id(&r)))
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                assert_eq!(keys, [0]);
+            }
+            let composite_range = IndexTupleRange {
+                equality: vec![text(&long)],
+                next: IndexValueRange {
+                    lower: Some(IndexBound::Exclusive(Value::Integer(3))),
+                    upper: Some(IndexBound::Inclusive(Value::Integer(6))),
+                },
+            };
             let keys = s
-                .table_scan(&table, range, direction)?
+                .index_tuple_scan(&table, &composite, &composite_range, Reverse)
+                .await?
                 .map(|r| r.map(|r| integer_id(&r)))
-                .collect::<RelationalResult<Vec<_>>>()?;
-            assert_eq!(keys, table_keys);
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(keys, [6, 5, 4]);
+            let mut expected = vec![0];
+            expected.extend([TableKey::MIN].into_iter().chain(1..=64).chain([TableKey::MAX, 65]));
             let keys = s
-                .index_scan(&table, &index, &index_range, direction)?
+                .index_scan(&table, &composite, &IndexValueRange::default(), Forward)
+                .await?
                 .map(|r| r.map(|r| integer_id(&r)))
-                .collect::<RelationalResult<Vec<_>>>()?;
+                .try_collect::<Vec<_>>()
+                .await?;
             assert_eq!(keys, expected);
-            expected.reverse();
-            let keys = s
-                .index_scan(&table, &index, &exclude_middle, direction)?
-                .map(|r| r.map(|r| integer_id(&r)))
-                .collect::<RelationalResult<Vec<_>>>()?;
-            assert_eq!(keys, [0]);
-        }
-        let composite_range = IndexTupleRange {
-            equality: vec![text(&long)],
-            next: IndexValueRange {
-                lower: Some(IndexBound::Exclusive(Value::Integer(3))),
-                upper: Some(IndexBound::Inclusive(Value::Integer(6))),
-            },
-        };
-        let keys = s
-            .index_tuple_scan(&table, &composite, &composite_range, Reverse)?
-            .map(|r| r.map(|r| integer_id(&r)))
-            .collect::<RelationalResult<Vec<_>>>()?;
-        assert_eq!(keys, [6, 5, 4]);
-        let mut expected = vec![0];
-        expected.extend([TableKey::MIN].into_iter().chain(1..=64).chain([TableKey::MAX, 65]));
-        let keys = s
-            .index_scan(&table, &composite, &IndexValueRange::default(), Forward)?
-            .map(|r| r.map(|r| integer_id(&r)))
-            .collect::<RelationalResult<Vec<_>>>()?;
-        assert_eq!(keys, expected);
-        let impossible =
-            TableKeyRange { lower: Some(TableKeyBound::Exclusive(TableKey::MAX)), upper: None };
-        assert!(s.table_scan(&table, impossible, Forward)?.next().is_none());
-        Ok(())
-    })
+            let impossible =
+                TableKeyRange { lower: Some(TableKeyBound::Exclusive(TableKey::MAX)), upper: None };
+            assert!(s.table_scan(&table, impossible, Forward).await?.next().await.is_none());
+            Ok(())
+        },
+    ))
 }
 
 #[test]
@@ -309,23 +393,27 @@ fn a_primary_key_scan_can_delete_its_current_row_without_skipping_survivors() ->
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
     for direction in [Forward, Reverse] {
-        fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-            for key in 1..=50 {
-                s.insert(&table, &row(key, &"row".repeat(160)))?;
-            }
-            let scan = s.table_scan(&table, Default::default(), direction)?;
-            let mut deleted = Vec::new();
-            for row in scan {
-                let row = row?;
-                s.delete_row(&table, &row.locator)?;
-                deleted.push(integer_id(&row));
-            }
-            if direction == Reverse {
-                deleted.reverse();
-            }
-            assert_eq!(deleted, (1..=50).collect::<Vec<_>>());
-            Ok::<_, RelationalError>(())
-        })?;
+        futures::executor::block_on(fixture.db.transact(
+            Mode::Ordinary,
+            &locks(&table, LockMode::Exclusive),
+            async |s| {
+                for key in 1..=50 {
+                    s.insert(&table, &row(key, &"row".repeat(160))).await?;
+                }
+                let mut scan = s.table_scan(&table, Default::default(), direction).await?;
+                let mut deleted = Vec::new();
+                while let Some(row) = scan.next().await {
+                    let row = row?;
+                    s.delete_row(&table, &row.locator).await?;
+                    deleted.push(integer_id(&row));
+                }
+                if direction == Reverse {
+                    deleted.reverse();
+                }
+                assert_eq!(deleted, (1..=50).collect::<Vec<_>>());
+                Ok::<_, RelationalError>(())
+            },
+        ))?;
         assert!(fixture.keys(&table)?.is_empty());
     }
     Ok(())
@@ -336,25 +424,35 @@ fn a_primary_key_scan_survives_growing_its_rows() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
     let payload = "grow".repeat(240);
-    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-        for key in 1..=40 {
-            s.insert(&table, &row(key, "initial"))?;
-        }
-        let scan = s.table_scan(&table, Default::default(), Forward)?;
-        for current in scan {
-            let current = current?;
-            assert_eq!(current.values[1], text("initial"));
-            s.update_row(&table, &current.locator, &row(integer_id(&current), &payload))?;
-        }
-        Ok::<_, RelationalError>(())
-    })?;
+    futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Exclusive),
+        async |s| {
+            for key in 1..=40 {
+                s.insert(&table, &row(key, "initial")).await?;
+            }
+            let mut scan = s.table_scan(&table, Default::default(), Forward).await?;
+            while let Some(current) = scan.next().await {
+                let current = current?;
+                assert_eq!(current.values[1], text("initial"));
+                s.update_row(&table, &current.locator, &row(integer_id(&current), &payload))
+                    .await?;
+            }
+            Ok::<_, RelationalError>(())
+        },
+    ))?;
     assert_eq!(fixture.keys(&table)?, (1..=40).collect::<Vec<_>>());
-    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
-        for current in s.table_scan(&table, Default::default(), Forward)? {
-            assert_eq!(current?.values[1], text(&payload));
-        }
-        Ok(())
-    })
+    futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Shared),
+        async |s| {
+            let mut scan = s.table_scan(&table, Default::default(), Forward).await?;
+            while let Some(current) = scan.next().await {
+                assert_eq!(current?.values[1], text(&payload));
+            }
+            Ok(())
+        },
+    ))
 }
 
 #[test]
@@ -362,20 +460,29 @@ fn system_catalogs_are_readable_but_cannot_be_changed_by_user_operations() -> Re
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
     let db = &fixture.db;
-    let sys_tables = db.table_schema_by_name("sys_tables")?;
-    let sys_columns = db.table_schema_by_name("sys_columns")?;
-    let sys_indexes = db.table_schema_by_name("sys_indexes")?;
-    let index = db.transact(Mode::Ddl, &[], |s| s.create_index("labels", "items", &["label"]))?;
-    db.transact(Mode::Ddl, &[], |s| {
+    let sys_tables = futures::executor::block_on(db.table_schema_by_name("sys_tables"))?;
+    let sys_columns = futures::executor::block_on(db.table_schema_by_name("sys_columns"))?;
+    let sys_indexes = futures::executor::block_on(db.table_schema_by_name("sys_indexes"))?;
+    let index =
+        futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+            s.create_index("labels", "items", &["label"]).await
+        }))?;
+    futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
         let tables = s
-            .table_scan(&sys_tables, Default::default(), Forward)?
-            .collect::<RelationalResult<Vec<_>>>()?;
+            .table_scan(&sys_tables, Default::default(), Forward)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
         let indexes = s
-            .table_scan(&sys_indexes, Default::default(), Forward)?
-            .collect::<RelationalResult<Vec<_>>>()?;
+            .table_scan(&sys_indexes, Default::default(), Forward)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
         let columns = s
-            .table_scan(&sys_columns, Default::default(), Forward)?
-            .collect::<RelationalResult<Vec<_>>>()?;
+            .table_scan(&sys_columns, Default::default(), Forward)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
         assert!(
             tables.iter().any(|r| integer_id(r) == table.table_id && r.values[1] == text("items"))
         );
@@ -389,23 +496,35 @@ fn system_catalogs_are_readable_but_cannot_be_changed_by_user_operations() -> Re
             && r.values[8] == Value::Integer(table.table_id)
             && r.values[9] == Value::UnsignedInteger(1)));
         Ok::<_, RelationalError>(())
-    })?;
-    for error in [
-        db.transact(Mode::Ddl, &[], |s| s.insert(&sys_tables, &[])),
-        db.transact(Mode::Ddl, &[], |s| s.update(&sys_indexes, index.index_id, &[])),
-        db.transact(Mode::Ddl, &[], |s| s.delete(&sys_columns, 1)),
-    ] {
+    }))?;
+    for error in
+        [
+            futures::executor::block_on(
+                db.transact(Mode::Ddl, &[], async |s| s.insert(&sys_tables, &[]).await),
+            ),
+            futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+                s.update(&sys_indexes, index.index_id, &[]).await
+            })),
+            futures::executor::block_on(
+                db.transact(Mode::Ddl, &[], async |s| s.delete(&sys_columns, 1).await),
+            ),
+        ]
+    {
         assert!(matches!(
             error,
             Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableWrite { .. }))
         ));
     }
     assert!(matches!(
-        db.transact(Mode::Ddl, &[], |s| s.drop_table("sys_indexes")),
+        futures::executor::block_on(
+            db.transact(Mode::Ddl, &[], async |s| s.drop_table("sys_indexes").await)
+        ),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableDrop { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ddl, &[], |s| s.create_index("bad", "sys_tables", &["name"])),
+        futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+            s.create_index("bad", "sys_tables", &["name"]).await
+        })),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::SystemTableIndex { .. }))
     ));
     Ok(())
@@ -416,39 +535,49 @@ fn dropping_and_recreating_schema_objects_does_not_reuse_their_data() -> Relatio
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
     let db = &fixture.db;
-    db.transact(Mode::Ddl, &[], |s| {
-        s.create_index("labels", "items", &["label"])?;
-        s.create_index("ids", "items", &["id"])?;
-        s.insert(&table, &row(3, "old"))
-    })?;
-    let mut tx = db.begin(Mode::Ddl)?;
-    tx.statement(Mode::Ddl, &[], |s| s.drop_table("items"))?;
-    tx.rollback()?;
+    futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+        s.create_index("labels", "items", &["label"]).await?;
+        s.create_index("ids", "items", &["id"]).await?;
+        s.insert(&table, &row(3, "old")).await
+    }))?;
+    let mut tx = futures::executor::block_on(db.begin(Mode::Ddl))?;
+    futures::executor::block_on(
+        tx.statement(Mode::Ddl, &[], async |s| s.drop_table("items").await),
+    )?;
+    futures::executor::block_on(tx.rollback())?;
     assert_eq!(fixture.keys(&table)?, [3]);
-    assert_eq!(db.index_schemas_for_table(&table)?.len(), 2);
-    db.transact(Mode::Ddl, &[], |s| s.drop_index("ids"))?;
+    assert_eq!(futures::executor::block_on(db.index_schemas_for_table(&table))?.len(), 2);
+    futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| s.drop_index("ids").await))?;
     assert_eq!(
-        db.index_schemas_for_table(&table)?.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        futures::executor::block_on(db.index_schemas_for_table(&table))?
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
         ["labels"]
     );
-    let replacement = db.transact(Mode::Ddl, &[], |s| {
-        s.drop_table("items")?;
-        let table = s.create_table("items", schema())?;
-        assert!(s.index_schemas_for_table(&table)?.is_empty());
-        s.create_index("labels", "items", &["label"])?;
-        s.insert(&table, &row(3, "new"))?;
+    let replacement = futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
+        s.drop_table("items").await?;
+        let table = s.create_table("items", schema()).await?;
+        assert!(s.index_schemas_for_table(&table).await?.is_empty());
+        s.create_index("labels", "items", &["label"]).await?;
+        s.insert(&table, &row(3, "new")).await?;
         Ok::<_, RelationalError>(table)
-    })?;
+    }))?;
     drop(tx);
     let fixture = fixture.reopen()?;
-    let indexes = fixture.db.index_schemas_for_table(&replacement)?;
+    let indexes = futures::executor::block_on(fixture.db.index_schemas_for_table(&replacement))?;
     assert_eq!(indexes.len(), 1);
-    let rows =
-        fixture.db.transact(Mode::Ordinary, &locks(&replacement, LockMode::Shared), |s| {
-            s.index_scan(&replacement, &indexes[0], &IndexValueRange::default(), Forward)?
+    let rows = futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&replacement, LockMode::Shared),
+        async |s| {
+            s.index_scan(&replacement, &indexes[0], &IndexValueRange::default(), Forward)
+                .await?
                 .map(|r| r.map(|r| r.values))
-                .collect::<RelationalResult<Vec<_>>>()
-        })?;
+                .try_collect::<Vec<_>>()
+                .await
+        },
+    ))?;
     assert_eq!(rows, [row(3, "new")]);
     Ok(())
 }

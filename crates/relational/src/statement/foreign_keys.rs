@@ -32,13 +32,13 @@ impl MutationAccess {
 }
 
 impl Statement<'_> {
-    pub(super) fn check_foreign_keys(
+    pub(super) async fn check_foreign_keys(
         &self,
         table: &ResolvedTable,
         row_key: &[u8],
         change: RowChange<'_>,
     ) -> RelationalResult<()> {
-        let keys = self.foreign_keys()?;
+        let keys = self.foreign_keys().await?;
         let id = table.table.schema.table_id;
         let replacement = match change {
             RowChange::Insert(values) | RowChange::Update(values) => Some(values),
@@ -50,9 +50,9 @@ impl Statement<'_> {
         let old = if matches!(change, RowChange::Insert(_)) {
             None
         } else {
-            Some(self.read_row(table, row_key)?)
+            Some(self.read_row(table, row_key).await?)
         };
-        self.lock_references(table, row_key, old.as_ref(), replacement, keys)?;
+        self.lock_references(table, row_key, old.as_ref(), replacement, keys).await?;
         if let Some(values) = replacement {
             // MATCH SIMPLE: any NULL component makes this child row exempt.
             for key in keys.iter().filter(|key| self.checks_child(key, id)) {
@@ -60,9 +60,9 @@ impl Statement<'_> {
                 if needle.contains(&&Value::Null) {
                     continue;
                 }
-                let parent = self.related_table(key.parent)?;
+                let parent = self.related_table(key.parent).await?;
                 let proposed = (key.parent == id).then_some((row_key, values));
-                if !self.parent_exists(&parent, key, &needle, proposed)? {
+                if !self.parent_exists(&parent, key, &needle, proposed).await? {
                     return Err(RelationalError::Constraint(
                         ConstraintError::ForeignKeyMissingParent {
                             child: table.table.schema.name.clone(),
@@ -73,7 +73,7 @@ impl Statement<'_> {
             }
         }
         if let Some(old) = &old {
-            self.check_parent_change(table, row_key, old, replacement, keys)?;
+            self.check_parent_change(table, row_key, old, replacement, keys).await?;
         }
         Ok(())
     }
@@ -84,7 +84,7 @@ impl Statement<'_> {
     // index when a suffix changes. Hold S in that case too, so a parent probe
     // cannot mistake an in-flight removal for absence. Unrelated parent
     // updates need no reference lock.
-    fn lock_references(
+    async fn lock_references(
         &self,
         table: &ResolvedTable,
         row_key: &[u8],
@@ -116,11 +116,11 @@ impl Statement<'_> {
                 if before == after && (mode == LockMode::Exclusive || before.is_none()) {
                     continue;
                 }
-                let parent = self.related_table(key.parent)?;
+                let parent = self.related_table(key.parent).await?;
                 let index = if key.matches_primary_key(&parent.table.schema) {
                     None
                 } else {
-                    Some(self.unique_parent_index(&parent, key)?.schema.index_id)
+                    Some(self.unique_parent_index(&parent, key).await?.schema.index_id)
                 };
                 let space = Space::Reference(key.parent.into(), index);
                 let mut values = [before, after];
@@ -129,14 +129,14 @@ impl Statement<'_> {
                     values[1] = None;
                 }
                 for value in values.into_iter().flatten() {
-                    self.lock(space, Target::Key(value), mode)?;
+                    self.lock(space, Target::Key(value), mode).await?;
                 }
             }
         }
         Ok(())
     }
 
-    fn check_parent_change(
+    async fn check_parent_change(
         &self,
         parent: &ResolvedTable,
         row_key: &[u8],
@@ -160,7 +160,7 @@ impl Statement<'_> {
         }
         for key in inbound {
             if !key.matches_primary_key(&table.schema) {
-                self.unique_parent_index(parent, key)?;
+                self.unique_parent_index(parent, key).await?;
             }
             let needle = tuple(table, row_key, &old.values, &key.parent_columns)?;
             // No child can reference a parent tuple with a NULL component.
@@ -172,14 +172,14 @@ impl Statement<'_> {
             {
                 continue;
             }
-            let child = self.related_table(key.child)?;
+            let child = self.related_table(key.child).await?;
             // Ignore the old version of this row only if it is being deleted
             // or its replacement was checked as a child. Otherwise its child
             // tuple is unchanged and can still reference the old parent key.
             let exclude = (key.child == id
                 && (replacement.is_none() || self.checks_child(key, id)))
             .then_some(row_key);
-            if self.child_exists(&child, &key.child_columns, &needle, exclude)? {
+            if self.child_exists(&child, &key.child_columns, &needle, exclude).await? {
                 return Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced {
                     child: child.table.schema.name.clone(),
                     parent: table.schema.name.clone(),
@@ -193,36 +193,37 @@ impl Statement<'_> {
         key.child == id && self.mutation.as_ref().is_none_or(|access| access.checks_child(key))
     }
 
-    fn foreign_keys(&self) -> RelationalResult<&[ForeignKey]> {
+    async fn foreign_keys(&self) -> RelationalResult<&[ForeignKey]> {
         if let Some(keys) = self.foreign_keys.get() {
             return Ok(keys);
         }
         // Ordinary statements load their relationships at lock admission. A
         // DDL statement owns the catalog gate and can also see its own DDL.
         debug_assert!(self.ddl);
-        let keys = self.catalog.foreign_keys()?;
+        let keys = self.catalog.foreign_keys().await?;
         Ok(self.foreign_keys.get_or_init(|| keys))
     }
 
-    fn related_table(&self, id: CatalogId) -> RelationalResult<Rc<ResolvedTable>> {
+    async fn related_table(&self, id: CatalogId) -> RelationalResult<Rc<ResolvedTable>> {
         if let Some(table) = self.tables.borrow().get(&id.into()) {
             return Ok(Rc::clone(table));
         }
-        Ok(self.remember(self.catalog.table_by_id(id)?))
+        Ok(self.remember(self.catalog.table_by_id(id).await?))
     }
 
-    fn unique_parent_index<'t>(
+    async fn unique_parent_index<'t>(
         &self,
         parent: &'t ResolvedTable,
         key: &ForeignKey,
     ) -> RelationalResult<&'t crate::catalog::IndexMeta> {
-        self.indexes(parent)?
+        self.indexes(parent)
+            .await?
             .iter()
             .find(|index| key.matches_unique_index(index))
             .ok_or_else(ForeignKey::missing_parent_key)
     }
 
-    fn parent_exists(
+    async fn parent_exists(
         &self,
         parent: &ResolvedTable,
         key: &ForeignKey,
@@ -231,7 +232,8 @@ impl Statement<'_> {
     ) -> RelationalResult<bool> {
         let table = &parent.table;
         let primary = key.matches_primary_key(&table.schema);
-        let unique = if primary { None } else { Some(self.unique_parent_index(parent, key)?) };
+        let unique =
+            if primary { None } else { Some(self.unique_parent_index(parent, key).await?) };
         if let Some((row_key, values)) = proposed
             && tuple_matches(table, row_key, values, &key.parent_columns, needle)?
         {
@@ -244,17 +246,17 @@ impl Statement<'_> {
         if let Some(index) = unique {
             // A non-NULL unique tuple has no locator suffix.
             let encoded = encode_index(needle.len(), fields.map(Ok))?;
-            let Some(entry) = self.catalog.read_tree(index.root)?.get(&encoded)? else {
+            let Some(entry) = self.catalog.read_tree(index.root).await?.get(&encoded).await? else {
                 return Ok(false);
             };
             return Ok(exclude != Some(index_row_key(&table.schema, &entry)?));
         }
         let encoded = encode_declared_key(fields)?;
         Ok(exclude != Some(encoded.as_slice())
-            && self.catalog.read_tree(table.root)?.get(&encoded)?.is_some())
+            && self.catalog.read_tree(table.root).await?.get(&encoded).await?.is_some())
     }
 
-    fn child_exists(
+    async fn child_exists(
         &self,
         child: &ResolvedTable,
         columns: &[usize],
@@ -264,26 +266,29 @@ impl Statement<'_> {
         let table = &child.table;
         let primary = &table.schema.primary_key;
         if let Some(values) = prefix_values(primary.iter().copied(), columns, needle) {
-            let tree = self.catalog.read_tree(table.root)?;
+            let tree = self.catalog.read_tree(table.root).await?;
             if values.len() == primary.len() {
                 let encoded = encode_declared_key(values.into_iter().map(ValueRef::from))?;
-                return Ok(exclude != Some(encoded.as_slice()) && tree.get(&encoded)?.is_some());
+                return Ok(
+                    exclude != Some(encoded.as_slice()) && tree.get(&encoded).await?.is_some()
+                );
             }
             let mut scan =
                 tree.scan(tuple_prefix_bounds(primary.len(), &values)?, Direction::Forward);
-            while let Some(record) = scan.next_record()? {
+            while let Some(record) = scan.next_record().await? {
                 if exclude != Some(record.key()) {
                     return Ok(true);
                 }
             }
             return Ok(false);
         }
-        for index in self.indexes(child)? {
+        for index in self.indexes(child).await? {
             let ordinals = index.schema.columns.iter().map(|column| column.source_column_ordinal);
             if let Some(values) = prefix_values(ordinals, columns, needle) {
                 let bounds = tuple_prefix_bounds(index.schema.columns.len(), &values)?;
-                let mut scan = self.catalog.read_tree(index.root)?.scan(bounds, Direction::Forward);
-                while let Some(entry) = scan.next_record()? {
+                let mut scan =
+                    self.catalog.read_tree(index.root).await?.scan(bounds, Direction::Forward);
+                while let Some(entry) = scan.next_record().await? {
                     if exclude != Some(index_row_key(&table.schema, &entry)?) {
                         return Ok(true);
                     }
@@ -293,8 +298,8 @@ impl Statement<'_> {
         }
         // No index covers the child tuple as a leading prefix.
         let bounds = row_bounds(&table.schema, Bound::Unbounded, Bound::Unbounded);
-        let mut scan = self.catalog.read_tree(table.root)?.scan(bounds, Direction::Forward);
-        while let Some(record) = scan.next_record()? {
+        let mut scan = self.catalog.read_tree(table.root).await?.scan(bounds, Direction::Forward);
+        while let Some(record) = scan.next_record().await? {
             let key = record.key();
             if exclude == Some(key) {
                 continue;

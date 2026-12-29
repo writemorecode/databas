@@ -25,44 +25,50 @@ pub enum StatementTransactionMode {
 
 impl Database {
     /// Creates a database. Fails if the file already exists.
-    pub fn create(path: impl AsRef<Path>) -> RelationalResult<Self> {
-        Self::from_storage(Storage::create(path)?)
+    pub async fn create(path: impl AsRef<Path>) -> RelationalResult<Self> {
+        Self::from_storage(Storage::create(path).await?).await
     }
 
     /// Creates an isolated, volatile database with no files on disk.
-    pub fn in_memory() -> RelationalResult<Self> {
-        Self::from_storage(Storage::in_memory()?)
+    pub async fn in_memory() -> RelationalResult<Self> {
+        Self::from_storage(Storage::in_memory().await?).await
     }
 
     /// Recovers and opens an existing database.
-    pub fn open(path: impl AsRef<Path>) -> RelationalResult<Self> {
-        Self::from_storage(Storage::open(path)?)
+    pub async fn open(path: impl AsRef<Path>) -> RelationalResult<Self> {
+        Self::from_storage(Storage::open(path).await?).await
     }
 
     /// Opens an existing database or creates one at a new path.
-    pub fn open_or_create(path: impl AsRef<Path>) -> RelationalResult<Self> {
-        Self::from_storage(Storage::open_or_create(path)?)
+    pub async fn open_or_create(path: impl AsRef<Path>) -> RelationalResult<Self> {
+        Self::from_storage(Storage::open_or_create(path).await?).await
     }
 
-    fn from_storage(storage: Storage) -> RelationalResult<Self> {
-        Catalog::initialize(&storage)?;
+    /// Initialize the catalog over a configured storage device.
+    pub async fn from_storage(storage: Storage) -> RelationalResult<Self> {
+        Catalog::initialize(&storage).await?;
         Ok(Self { storage, locks: LockManager::default(), row_ids: RowIds::default() })
     }
 
     /// Flushes dirty pages. An active page pin can prevent a consistent flush.
-    pub fn flush(&self) -> RelationalResult<()> {
-        Ok(self.storage.flush()?)
+    pub async fn flush(&self) -> RelationalResult<()> {
+        Ok(self.storage.flush().await?)
     }
 
     /// Flushes pages and reclaims a safe WAL prefix while transactions continue.
     /// Busy pages are deferred, and active transactions retain undo history.
-    pub fn checkpoint(&self) -> RelationalResult<CheckpointOutcome> {
-        Ok(self.storage.checkpoint()?)
+    pub async fn checkpoint(&self) -> RelationalResult<CheckpointOutcome> {
+        Ok(self.storage.checkpoint().await?)
     }
 
     /// Permanently disables new lock requests and wakes pending waits.
     pub fn stop(&self) -> RelationalResult<()> {
         Ok(self.locks.stop()?)
+    }
+
+    /// Snapshot across all transactions, including tasks sharing a thread.
+    pub fn has_lock_waiters(&self) -> RelationalResult<bool> {
+        Ok(self.locks.has_waiters()?)
     }
 
     /// Snapshot of whether this thread is queued for a logical lock on this database.
@@ -86,17 +92,18 @@ impl Database {
 
     /// Reads catalog metadata for planning without acquiring a table lock.
     /// Use the statement's lookup methods for a catalog stable under DDL.
-    pub fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
-        Ok(Catalog::new(&self.storage).table(name)?.schema)
+    pub async fn table_schema_by_name(&self, name: &str) -> RelationalResult<TableSchema> {
+        Ok(Catalog::new(&self.storage).table(name).await?.schema)
     }
 
     /// Returns secondary indexes for a table ID in catalog order.
-    pub fn index_schemas_for_table(
+    pub async fn index_schemas_for_table(
         &self,
         table: &TableSchema,
     ) -> RelationalResult<Vec<IndexSchema>> {
         Ok(Catalog::new(&self.storage)
-            .table_indexes(table.table_id)?
+            .table_indexes(table.table_id)
+            .await?
             .into_iter()
             .map(|index| index.schema)
             .collect())
@@ -104,12 +111,15 @@ impl Database {
 
     /// Begins a transaction whose locks survive until commit or full rollback.
     /// DDL admission fails while any other transaction is active.
-    pub fn begin(&self, mode: StatementTransactionMode) -> RelationalResult<ActiveTransaction<'_>> {
-        let mut transaction = self.storage.begin()?;
+    pub async fn begin(
+        &self,
+        mode: StatementTransactionMode,
+    ) -> RelationalResult<ActiveTransaction<'_>> {
+        let mut transaction = self.storage.begin().await?;
         if let Err(error) =
             self.locks.begin(transaction.id(), mode == StatementTransactionMode::Ddl)
         {
-            transaction.rollback()?;
+            transaction.rollback().await?;
             return Err(error.into());
         }
         Ok(ActiveTransaction::new(self, transaction))
@@ -117,19 +127,21 @@ impl Database {
 
     /// Executes and commits a single statement. Errors roll back the transaction;
     /// a cleanup failure is returned in preference to the original error.
-    pub fn transact<T, E: From<RelationalError>>(
+    pub async fn transact<T, E: From<RelationalError>>(
         &self,
         mode: StatementTransactionMode,
         tables: &[(TableId, LockMode)],
-        work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
+        work: impl AsyncFnOnce(&mut Statement<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut transaction = self.begin(mode)?;
-        let result = transaction.statement(mode, tables, work).and_then(|output| {
-            transaction.commit()?;
+        let mut transaction = self.begin(mode).await?;
+        let result = async {
+            let output = transaction.statement(mode, tables, work).await?;
+            transaction.commit().await?;
             Ok(output)
-        });
+        }
+        .await;
         if result.is_err() {
-            transaction.close()?;
+            transaction.close().await?;
         }
         result
     }

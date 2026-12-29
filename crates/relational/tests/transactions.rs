@@ -6,6 +6,7 @@ use databas_relational::{
     RelationalError, RelationalResult, ScanDirection::Forward, StatementTransactionMode as Mode,
     TableSchema,
 };
+use futures::{StreamExt, TryStreamExt};
 
 mod support;
 use support::{Fixture, locks, row, schema};
@@ -16,39 +17,49 @@ fn failed_statement_restores_rows_and_all_indexes_without_undoing_prior_work()
     let fixture = Fixture::new()?;
     let db = &fixture.db;
     let table = fixture.create_table("items")?;
-    let (by_label, by_id) = db.transact(Mode::Ddl, &[], |s| {
+    let (by_label, by_id) = futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
         Ok::<_, RelationalError>((
-            s.create_index("labels", "items", &["label"])?,
-            s.create_index("ids", "items", &["id"])?,
+            s.create_index("labels", "items", &["label"]).await?,
+            s.create_index("ids", "items", &["id"]).await?,
         ))
-    })?;
-    let mut tx = db.begin(Mode::Ordinary)?;
+    }))?;
+    let mut tx = futures::executor::block_on(db.begin(Mode::Ordinary))?;
     let write = locks(&table, LockMode::Exclusive);
-    tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "original")))?;
-    let failed = tx.statement(Mode::Ordinary, &write, |s| {
-        s.update(&table, 1, &row(1, "updated"))?;
-        s.insert(&table, &row(2, "new"))?;
-        s.delete(&table, 1)?;
-        s.insert(&table, &row(2, "duplicate"))
-    });
+    futures::executor::block_on(
+        tx.statement(Mode::Ordinary, &write, async |s| s.insert(&table, &row(1, "original")).await),
+    )?;
+    let failed = futures::executor::block_on(tx.statement(Mode::Ordinary, &write, async |s| {
+        s.update(&table, 1, &row(1, "updated")).await?;
+        s.insert(&table, &row(2, "new")).await?;
+        s.delete(&table, 1).await?;
+        s.insert(&table, &row(2, "duplicate")).await
+    }));
     assert!(matches!(failed, Err(RelationalError::Constraint(ConstraintError::DuplicateKey))));
-    tx.commit()?;
+    futures::executor::block_on(tx.commit())?;
 
-    db.transact(Mode::Ordinary, &locks(&table, LockMode::Shared), |s| {
-        for index in [&by_label, &by_id] {
+    futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Shared),
+        async |s| {
+            for index in [&by_label, &by_id] {
+                let rows = s
+                    .index_scan(&table, index, &IndexValueRange::default(), Forward)
+                    .await?
+                    .map(|r| r.map(|r| r.values))
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                assert_eq!(rows, [row(1, "original")]);
+            }
             let rows = s
-                .index_scan(&table, index, &IndexValueRange::default(), Forward)?
+                .table_scan(&table, Default::default(), Forward)
+                .await?
                 .map(|r| r.map(|r| r.values))
-                .collect::<RelationalResult<Vec<_>>>()?;
+                .try_collect::<Vec<_>>()
+                .await?;
             assert_eq!(rows, [row(1, "original")]);
-        }
-        let rows = s
-            .table_scan(&table, Default::default(), Forward)?
-            .map(|r| r.map(|r| r.values))
-            .collect::<RelationalResult<Vec<_>>>()?;
-        assert_eq!(rows, [row(1, "original")]);
-        Ok(())
-    })
+            Ok(())
+        },
+    ))
 }
 
 #[test]
@@ -59,19 +70,27 @@ fn an_unwinding_statement_leaves_the_transaction_usable() -> RelationalResult<()
 
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
-    let mut tx = fixture.db.begin(Mode::Ordinary)?;
+    let mut tx = futures::executor::block_on(fixture.db.begin(Mode::Ordinary))?;
     let write = locks(&table, LockMode::Exclusive);
-    tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(1, "before")))?;
+    futures::executor::block_on(
+        tx.statement(Mode::Ordinary, &write, async |s| s.insert(&table, &row(1, "before")).await),
+    )?;
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        tx.statement::<(), RelationalError>(Mode::Ordinary, &write, |s| {
-            s.delete(&table, 1)?;
-            panic!("application failure");
-        })
+        futures::executor::block_on(tx.statement::<(), RelationalError>(
+            Mode::Ordinary,
+            &write,
+            async |s| {
+                s.delete(&table, 1).await?;
+                panic!("application failure");
+            },
+        ))
     }))
     .unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"application failure"));
-    tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(2, "after")))?;
-    tx.commit()?;
+    futures::executor::block_on(
+        tx.statement(Mode::Ordinary, &write, async |s| s.insert(&table, &row(2, "after")).await),
+    )?;
+    futures::executor::block_on(tx.commit())?;
     assert_eq!(fixture.keys(&table)?, [1, 2]);
     Ok(())
 }
@@ -81,24 +100,26 @@ fn dropping_an_unfinished_transaction_restores_ddl_and_rows_even_across_checkpoi
 -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let table = fixture.create_table("items")?;
-    fixture.db.transact(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-        s.insert(&table, &row(1, "committed"))
-    })?;
+    futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Exclusive),
+        async |s| s.insert(&table, &row(1, "committed")).await,
+    ))?;
     {
-        let mut tx = fixture.db.begin(Mode::Ddl)?;
-        tx.statement(Mode::Ddl, &[], |s| {
-            s.create_index("labels", "items", &["label"])?;
-            s.insert(&table, &row(2, "uncommitted"))?;
-            s.create_table("scratch", schema())?;
+        let mut tx = futures::executor::block_on(fixture.db.begin(Mode::Ddl))?;
+        futures::executor::block_on(tx.statement(Mode::Ddl, &[], async |s| {
+            s.create_index("labels", "items", &["label"]).await?;
+            s.insert(&table, &row(2, "uncommitted")).await?;
+            s.create_table("scratch", schema()).await?;
             Ok::<_, RelationalError>(())
-        })?;
-        fixture.db.checkpoint()?;
+        }))?;
+        futures::executor::block_on(fixture.db.checkpoint())?;
     }
     let fixture = fixture.reopen()?;
     assert_eq!(fixture.keys(&table)?, [1]);
-    assert!(fixture.db.index_schemas_for_table(&table)?.is_empty());
+    assert!(futures::executor::block_on(fixture.db.index_schemas_for_table(&table))?.is_empty());
     assert!(matches!(
-        fixture.db.table_schema_by_name("scratch"),
+        futures::executor::block_on(fixture.db.table_schema_by_name("scratch")),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::TableNotFound { .. }))
     ));
     Ok(())
@@ -109,23 +130,27 @@ fn exclusive_catalog_access_can_be_retried_after_other_transactions_leave() -> R
 {
     let fixture = Fixture::new()?;
     let db = &fixture.db;
-    let mut first = db.begin(Mode::Ordinary)?;
-    let mut other = db.begin(Mode::Ordinary)?;
-    assert!(matches!(db.begin(Mode::Ddl), Err(RelationalError::Lock(LockError::DdlBusy { .. }))));
-    let create = |s: &mut databas_relational::Statement<'_>| s.create_table("items", schema());
+    let mut first = futures::executor::block_on(db.begin(Mode::Ordinary))?;
+    let mut other = futures::executor::block_on(db.begin(Mode::Ordinary))?;
     assert!(matches!(
-        first.statement(Mode::Ddl, &[], create),
+        futures::executor::block_on(db.begin(Mode::Ddl)),
+        Err(RelationalError::Lock(LockError::DdlBusy { .. }))
+    ));
+    let create =
+        async |s: &mut databas_relational::Statement<'_>| s.create_table("items", schema()).await;
+    assert!(matches!(
+        futures::executor::block_on(first.statement(Mode::Ddl, &[], create)),
         Err(RelationalError::Lock(LockError::DdlBusy { .. }))
     ));
     assert!(first.is_active());
-    other.rollback()?;
-    let table = first.statement(Mode::Ddl, &[], create)?;
+    futures::executor::block_on(other.rollback())?;
+    let table = futures::executor::block_on(first.statement(Mode::Ddl, &[], create))?;
     assert!(matches!(
-        db.begin(Mode::Ordinary),
+        futures::executor::block_on(db.begin(Mode::Ordinary)),
         Err(RelationalError::Lock(LockError::DdlBusy { .. }))
     ));
-    first.commit()?;
-    assert_eq!(db.table_schema_by_name("items")?, table);
+    futures::executor::block_on(first.commit())?;
+    assert_eq!(futures::executor::block_on(db.table_schema_by_name("items"))?, table);
     assert!(fixture.keys(&table)?.is_empty());
     Ok(())
 }
@@ -138,20 +163,27 @@ fn ordinary_work_requires_declared_access_and_checks_catalog_identity() -> Relat
     let mut forged = first.clone();
     forged.name = second.name.clone();
     let db = &fixture.db;
-    let failure = db.transact(Mode::Ordinary, &locks(&first, LockMode::Exclusive), |s| {
-        s.insert(&forged, &row(1, "wrong table"))
-    });
+    let failure = futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&first, LockMode::Exclusive),
+        async |s| s.insert(&forged, &row(1, "wrong table")).await,
+    ));
     assert!(matches!(
         failure,
         Err(RelationalError::InvalidArgument(InvalidArgumentError::SchemaMismatch { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ordinary, &locks(&first, LockMode::Shared), |s| s
-            .insert(&first, &row(1, "read only"))),
+        futures::executor::block_on(db.transact(
+            Mode::Ordinary,
+            &locks(&first, LockMode::Shared),
+            async |s| s.insert(&first, &row(1, "read only")).await
+        )),
         Err(RelationalError::Lock(LockError::AccessNotDeclared { .. }))
     ));
     assert!(matches!(
-        db.transact(Mode::Ordinary, &[], |s| s.create_table("illegal", schema())),
+        futures::executor::block_on(
+            db.transact(Mode::Ordinary, &[], async |s| s.create_table("illegal", schema()).await)
+        ),
         Err(RelationalError::InvalidArgument(InvalidArgumentError::DdlRequired))
     ));
     for table in [&first, &second] {
@@ -174,17 +206,19 @@ fn competing_shared_lock_upgrades_abort_one_transaction_and_allow_the_other_to_f
     let write = locks(&table, LockMode::Exclusive);
     let run = |id| -> RelationalResult<bool> {
         let prepared = (|| {
-            let mut tx = fixture.db.begin(Mode::Ordinary)?;
-            tx.statement(Mode::Ordinary, &read, |s| {
-                s.table_scan(&table, Default::default(), Forward)?.next().transpose()
-            })?;
+            let mut tx = futures::executor::block_on(fixture.db.begin(Mode::Ordinary))?;
+            futures::executor::block_on(tx.statement(Mode::Ordinary, &read, async |s| {
+                s.table_scan(&table, Default::default(), Forward).await?.next().await.transpose()
+            }))?;
             Ok::<_, RelationalError>(tx)
         })();
         ready.wait(); // Leave the barrier even if preparation failed.
         let mut tx = prepared?;
-        match tx.statement(Mode::Ordinary, &write, |s| s.insert(&table, &row(id, "winner"))) {
+        match futures::executor::block_on(tx.statement(Mode::Ordinary, &write, async |s| {
+            s.insert(&table, &row(id, "winner")).await
+        })) {
             Ok(()) => {
-                tx.commit()?;
+                futures::executor::block_on(tx.commit())?;
                 Ok(true)
             }
             Err(RelationalError::Lock(LockError::Deadlock { txn_id })) => {
@@ -240,24 +274,31 @@ fn verify_waiting_reader(stop: bool) -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let table: TableSchema = fixture.create_table("items")?;
     let db: &Database = &fixture.db;
-    let mut writer = db.begin(Mode::Ordinary)?;
-    writer.statement(Mode::Ordinary, &locks(&table, LockMode::Exclusive), |s| {
-        s.insert(&table, &row(7, "uncommitted"))
-    })?;
+    let mut writer = futures::executor::block_on(db.begin(Mode::Ordinary))?;
+    futures::executor::block_on(writer.statement(
+        Mode::Ordinary,
+        &locks(&table, LockMode::Exclusive),
+        async |s| s.insert(&table, &row(7, "uncommitted")).await,
+    ))?;
     let (ready, start) = mpsc::channel();
     let (send, results) = mpsc::channel();
     std::thread::scope(|scope| {
         let table = &table;
         scope.spawn(move || {
             let result = (|| {
-                let mut reader = db.begin(Mode::Ordinary)?;
+                let mut reader = futures::executor::block_on(db.begin(Mode::Ordinary))?;
                 ready.send(()).unwrap();
-                let result =
-                    reader.statement(Mode::Ordinary, &locks(table, LockMode::Shared), |s| {
-                        s.table_scan(table, Default::default(), Forward)?
-                            .collect::<RelationalResult<Vec<_>>>()
-                    });
-                reader.close()?;
+                let result = futures::executor::block_on(reader.statement(
+                    Mode::Ordinary,
+                    &locks(table, LockMode::Shared),
+                    async |s| {
+                        s.table_scan(table, Default::default(), Forward)
+                            .await?
+                            .try_collect::<Vec<_>>()
+                            .await
+                    },
+                ));
+                futures::executor::block_on(reader.close())?;
                 result
             })();
             let _ = send.send(result);
@@ -266,7 +307,7 @@ fn verify_waiting_reader(stop: bool) -> RelationalResult<()> {
         let while_locked = results.recv_timeout(Duration::from_millis(60));
         if stop || started.is_err() {
             db.stop()?;
-        } else if let Err(error) = writer.rollback() {
+        } else if let Err(error) = futures::executor::block_on(writer.rollback()) {
             db.stop()?;
             return Err(error);
         }
@@ -280,10 +321,10 @@ fn verify_waiting_reader(stop: bool) -> RelationalResult<()> {
         if stop {
             assert!(matches!(result, Err(RelationalError::Lock(LockError::Canceled { .. }))));
             assert!(matches!(
-                db.begin(Mode::Ordinary),
+                futures::executor::block_on(db.begin(Mode::Ordinary)),
                 Err(RelationalError::Lock(LockError::Canceled { .. }))
             ));
-            writer.rollback()?;
+            futures::executor::block_on(writer.rollback())?;
         } else {
             assert_eq!(result?, []);
         }

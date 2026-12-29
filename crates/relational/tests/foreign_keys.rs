@@ -1,5 +1,6 @@
 #![allow(clippy::panic_in_result_fn, clippy::unwrap_used)]
 
+use futures::StreamExt;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ enum ParentKey {
 }
 
 fn create_pair(db: &Database, key: ParentKey) -> RelationalResult<(TableSchema, TableSchema)> {
-    db.transact(Mode::Ddl, &[], |s| {
+    futures::executor::block_on(db.transact(Mode::Ddl, &[], async |s| {
         let parent_row = TupleSchema {
             columns: vec![
                 column("id", DataType::Integer, false, false),
@@ -28,44 +29,47 @@ fn create_pair(db: &Database, key: ParentKey) -> RelationalResult<(TableSchema, 
         };
         let parent = match key {
             ParentKey::Primary => {
-                s.create_table_with_primary_key("parent", parent_row, &["region", "id"])?
+                s.create_table_with_primary_key("parent", parent_row, &["region", "id"]).await?
             }
             ParentKey::UniqueIndex => {
-                let parent = s.create_table("parent", parent_row)?;
-                s.create_unique_index("parent_key", "parent", &["region", "id"])?;
+                let parent = s.create_table("parent", parent_row).await?;
+                s.create_unique_index("parent_key", "parent", &["region", "id"]).await?;
                 parent
             }
         };
-        let child = s.create_table_with_foreign_keys(
-            "child",
-            TupleSchema {
-                columns: vec![
-                    column("pid", DataType::Integer, true, false),
-                    column("pregion", DataType::Text, true, false),
-                ],
-            },
-            &[ForeignKeyDefinition {
-                columns: vec!["pregion".into(), "pid".into()],
-                parent_table: "parent".into(),
-                parent_columns: vec!["region".into(), "id".into()],
-            }],
-        )?;
+        let child = s
+            .create_table_with_foreign_keys(
+                "child",
+                TupleSchema {
+                    columns: vec![
+                        column("pid", DataType::Integer, true, false),
+                        column("pregion", DataType::Text, true, false),
+                    ],
+                },
+                &[ForeignKeyDefinition {
+                    columns: vec!["pregion".into(), "pid".into()],
+                    parent_table: "parent".into(),
+                    parent_columns: vec!["region".into(), "id".into()],
+                }],
+            )
+            .await?;
         if matches!(key, ParentKey::UniqueIndex) {
-            s.create_index("child_key", "child", &["pid", "pregion"])?;
+            s.create_index("child_key", "child", &["pid", "pregion"]).await?;
         }
         Ok((parent, child))
-    })
+    }))
 }
 
-fn remove_parent_key(
+async fn remove_parent_key(
     s: &Statement<'_>,
     parent: &TableSchema,
     key: ParentKey,
 ) -> RelationalResult<()> {
-    let target = s.table_scan(parent, Default::default(), Forward)?.next().transpose()?.unwrap();
+    let target =
+        s.table_scan(parent, Default::default(), Forward).await?.next().await.transpose()?.unwrap();
     match key {
-        ParentKey::Primary => s.delete_row(parent, &target.locator),
-        ParentKey::UniqueIndex => s.update_row(parent, &target.locator, &row(7, "west")),
+        ParentKey::Primary => s.delete_row(parent, &target.locator).await,
+        ParentKey::UniqueIndex => s.update_row(parent, &target.locator, &row(7, "west")).await,
     }
 }
 
@@ -84,18 +88,30 @@ fn verify_foreign_keys_after_reopen(key: ParentKey) -> RelationalResult<()> {
     let (parent, child) = create_pair(&fixture.db, key)?;
     let child_write = locks(&child, LockMode::Exclusive);
     let parent_write = locks(&parent, LockMode::Exclusive);
-    fixture.db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &row(7, "east")))?;
-    fixture.db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "east")))?;
+    futures::executor::block_on(fixture.db.transact(Mode::Ordinary, &parent_write, async |s| {
+        s.insert(&parent, &row(7, "east")).await
+    }))?;
+    futures::executor::block_on(fixture.db.transact(Mode::Ordinary, &child_write, async |s| {
+        s.insert(&child, &row(7, "east")).await
+    }))?;
     let fixture = fixture.reopen()?;
     let db = &fixture.db;
 
-    let error = db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "west")));
+    let error =
+        futures::executor::block_on(db.transact(Mode::Ordinary, &child_write, async |s| {
+            s.insert(&child, &row(7, "west")).await
+        }));
     assert!(matches!(
         error,
         Err(RelationalError::Constraint(ConstraintError::ForeignKeyMissingParent { .. }))
     ));
-    db.transact(Mode::Ordinary, &child_write, |s| s.insert(&child, &row(7, "east")))?;
-    let error = db.transact(Mode::Ordinary, &parent_write, |s| remove_parent_key(s, &parent, key));
+    futures::executor::block_on(db.transact(Mode::Ordinary, &child_write, async |s| {
+        s.insert(&child, &row(7, "east")).await
+    }))?;
+    let error =
+        futures::executor::block_on(db.transact(Mode::Ordinary, &parent_write, async |s| {
+            remove_parent_key(s, &parent, key).await
+        }));
     assert!(matches!(
         error,
         Err(RelationalError::Constraint(ConstraintError::ForeignKeyReferenced { .. }))
@@ -107,9 +123,13 @@ fn verify_foreign_keys_after_reopen(key: ParentKey) -> RelationalResult<()> {
 fn implicit_foreign_key_locks_do_not_grant_direct_access() -> RelationalResult<()> {
     let fixture = Fixture::new()?;
     let (parent, child) = create_pair(&fixture.db, ParentKey::Primary)?;
-    let result = fixture.db.transact(Mode::Ordinary, &locks(&child, LockMode::Exclusive), |s| {
-        s.table_scan(&parent, Default::default(), Forward)?.next().transpose()
-    });
+    let result = futures::executor::block_on(fixture.db.transact(
+        Mode::Ordinary,
+        &locks(&child, LockMode::Exclusive),
+        async |s| {
+            s.table_scan(&parent, Default::default(), Forward).await?.next().await.transpose()
+        },
+    ));
     assert!(matches!(
         result,
         Err(RelationalError::Lock(LockError::AccessNotDeclared { table_id, requested: LockMode::Shared }))
@@ -125,37 +145,55 @@ fn limited_update_cannot_write_undeclared_columns_or_use_another_mutation() -> R
     let db = &fixture.db;
     let (parent, child) = create_pair(db, ParentKey::UniqueIndex)?;
     let values = row(7, "east");
-    db.transact(Mode::Ordinary, &locks(&parent, LockMode::Exclusive), |s| {
-        s.insert(&parent, &values)
-    })?;
-    db.transact(Mode::Ordinary, &locks(&child, LockMode::Exclusive), |s| {
-        s.insert(&child, &values)
-    })?;
+    futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&parent, LockMode::Exclusive),
+        async |s| s.insert(&parent, &values).await,
+    ))?;
+    futures::executor::block_on(db.transact(
+        Mode::Ordinary,
+        &locks(&child, LockMode::Exclusive),
+        async |s| s.insert(&child, &values).await,
+    ))?;
 
-    let mut tx = db.begin(Mode::Ordinary)?;
-    tx.mutation_statement(child.table_id, MutationAccess::Update(vec![1]), |s| {
-        let target =
-            s.table_scan(&child, Default::default(), Forward)?.next().transpose()?.unwrap();
-        let locator = &target.locator;
-        let denied = [
-            s.insert(&child, &values),
-            s.delete_row(&child, locator),
-            s.update_row(&child, locator, &values),
-            s.update_row_columns(&child, locator, &[(0, Value::Integer(99))]),
-        ];
-        for result in denied {
-            assert!(matches!(
-                result,
-                Err(RelationalError::Lock(LockError::AccessNotDeclared { .. }))
-            ));
-        }
-        s.update_row_columns(&child, locator, &[(1, Value::Null)])?;
-        let actual =
-            s.table_scan(&child, Default::default(), Forward)?.next().transpose()?.unwrap();
-        assert_eq!(actual.values, [Value::Integer(7), Value::Null]);
-        Ok::<_, RelationalError>(())
-    })?;
-    tx.commit()
+    let mut tx = futures::executor::block_on(db.begin(Mode::Ordinary))?;
+    futures::executor::block_on(tx.mutation_statement(
+        child.table_id,
+        MutationAccess::Update(vec![1]),
+        async |s| {
+            let target = s
+                .table_scan(&child, Default::default(), Forward)
+                .await?
+                .next()
+                .await
+                .transpose()?
+                .unwrap();
+            let locator = &target.locator;
+            let denied = [
+                s.insert(&child, &values).await,
+                s.delete_row(&child, locator).await,
+                s.update_row(&child, locator, &values).await,
+                s.update_row_columns(&child, locator, &[(0, Value::Integer(99))]).await,
+            ];
+            for result in denied {
+                assert!(matches!(
+                    result,
+                    Err(RelationalError::Lock(LockError::AccessNotDeclared { .. }))
+                ));
+            }
+            s.update_row_columns(&child, locator, &[(1, Value::Null)]).await?;
+            let actual = s
+                .table_scan(&child, Default::default(), Forward)
+                .await?
+                .next()
+                .await
+                .transpose()?
+                .unwrap();
+            assert_eq!(actual.values, [Value::Integer(7), Value::Null]);
+            Ok::<_, RelationalError>(())
+        },
+    ))?;
+    futures::executor::block_on(tx.commit())
 }
 
 #[test]
@@ -201,14 +239,18 @@ fn verify_foreign_key_locks(
     let parent_write = locks(&parent, LockMode::Exclusive);
     let child_write = locks(&child, LockMode::Exclusive);
     let key = row(7, "east");
-    db.transact(Mode::Ordinary, &parent_write, |s| s.insert(&parent, &key))?;
-    let mut first = db.begin(Mode::Ordinary)?;
+    futures::executor::block_on(
+        db.transact(Mode::Ordinary, &parent_write, async |s| s.insert(&parent, &key).await),
+    )?;
+    let mut first = futures::executor::block_on(db.begin(Mode::Ordinary))?;
     if parent_writer_first {
-        first.statement(Mode::Ordinary, &parent_write, |s| {
-            remove_parent_key(s, &parent, parent_key)
-        })?;
+        futures::executor::block_on(first.statement(Mode::Ordinary, &parent_write, async |s| {
+            remove_parent_key(s, &parent, parent_key).await
+        }))?;
     } else {
-        first.statement(Mode::Ordinary, &child_write, |s| s.insert(&child, &key))?;
+        futures::executor::block_on(
+            first.statement(Mode::Ordinary, &child_write, async |s| s.insert(&child, &key).await),
+        )?;
     }
 
     let (ready, start) = mpsc::channel();
@@ -220,9 +262,17 @@ fn verify_foreign_key_locks(
         let read_table = if parent_writer_first { &child } else { &parent };
         let (reader_done, reader_result) = mpsc::channel();
         scope.spawn(move || {
-            let result = db.transact(Mode::Ordinary, &locks(read_table, LockMode::Shared), |s| {
-                s.table_scan(read_table, Default::default(), Forward)?.next().transpose()
-            });
+            let result = futures::executor::block_on(db.transact(
+                Mode::Ordinary,
+                &locks(read_table, LockMode::Shared),
+                async |s| {
+                    s.table_scan(read_table, Default::default(), Forward)
+                        .await?
+                        .next()
+                        .await
+                        .transpose()
+                },
+            ));
             let _ = reader_done.send(result);
         });
         let read = reader_result.recv_timeout(Duration::from_secs(5));
@@ -233,20 +283,20 @@ fn verify_foreign_key_locks(
 
         scope.spawn(|| {
             let run = || -> RelationalResult<()> {
-                let mut tx = db.begin(Mode::Ordinary)?;
+                let mut tx = futures::executor::block_on(db.begin(Mode::Ordinary))?;
                 ready.send(()).unwrap();
                 let request = if parent_writer_first { &child_write } else { &parent_write };
-                tx.statement(Mode::Ordinary, request, |s| {
+                futures::executor::block_on(tx.statement(Mode::Ordinary, request, async |s| {
                     let result = if parent_writer_first {
-                        s.insert(&child, &key)
+                        s.insert(&child, &key).await
                     } else {
-                        remove_parent_key(s, &parent, parent_key)
+                        remove_parent_key(s, &parent, parent_key).await
                     };
                     // Locks can block inside the mutation rather than at admission.
                     entered.send(()).unwrap();
                     result
-                })?;
-                tx.commit()
+                }))?;
+                futures::executor::block_on(tx.commit())
             };
             let _ = send.send(run());
         });
@@ -255,7 +305,11 @@ fn verify_foreign_key_locks(
         if started.is_err() {
             db.stop()?;
         }
-        let finish = if commit { first.commit() } else { first.rollback() };
+        let finish = if commit {
+            futures::executor::block_on(first.commit())
+        } else {
+            futures::executor::block_on(first.rollback())
+        };
         if let Err(error) = finish {
             db.stop()?;
             return Err(error);

@@ -1,7 +1,8 @@
 //! Transaction lifetime, statement atomicity, and lock admission.
 
+use futures::FutureExt;
 use std::collections::BTreeMap;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use crate::catalog::Catalog;
 use crate::error::{InternalError, InvariantViolation};
@@ -18,7 +19,7 @@ enum State {
     Closed,
 }
 
-/// Owns physical transaction state and logical locks. Drop attempts rollback;
+/// Owns physical transaction state and logical locks. Always await commit, rollback or close;
 /// use [`Self::close`] to observe cleanup failures.
 pub struct ActiveTransaction<'db> {
     database: &'db Database,
@@ -61,21 +62,21 @@ impl<'db> ActiveTransaction<'db> {
     /// ```compile_fail
     /// use databas_relational::{ActiveTransaction, RelationalResult, ScanDirection,
     ///     StatementTransactionMode as Mode, LockMode, TableSchema};
-    /// fn read(tx: &mut ActiveTransaction<'_>, table: &TableSchema) -> RelationalResult<()> {
+    /// async fn read(tx: &mut ActiveTransaction<'_>, table: &TableSchema) -> RelationalResult<()> {
     ///     let scan = tx.statement(Mode::Ordinary, &[(table.table_id.into(), LockMode::Shared)],
-    ///         |statement| statement.table_scan(table, Default::default(), ScanDirection::Forward))?;
-    ///     tx.commit()?;
-    ///     for row in scan { row?; }
+    ///         async |statement| statement.table_scan(table, Default::default(), ScanDirection::Forward).await).await?;
+    ///     tx.commit().await?;
+    ///     drop(scan);
     ///     Ok(())
     /// }
     /// ```
-    pub fn statement<T, E: From<RelationalError>>(
+    pub async fn statement<T, E: From<RelationalError>>(
         &mut self,
         mode: StatementTransactionMode,
         tables: &[(TableId, LockMode)],
-        work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
+        work: impl AsyncFnOnce(&mut Statement<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.run_statement(mode, tables, None, work)
+        self.run_statement(mode, tables, None, work).await
     }
 
     /// Runs one ordinary statement that may read and perform only the declared
@@ -83,11 +84,11 @@ impl<'db> ActiveTransaction<'db> {
     /// [`Statement::update_row_columns`] with declared, non-primary-key slots.
     /// Foreign key synchronization does not grant direct access to other tables.
     /// Atomicity and lock lifetime are the same as in [`Self::statement`].
-    pub fn mutation_statement<T, E: From<RelationalError>>(
+    pub async fn mutation_statement<T, E: From<RelationalError>>(
         &mut self,
         table: CatalogId,
         mutation: MutationAccess,
-        work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
+        work: impl AsyncFnOnce(&mut Statement<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         self.run_statement(
             StatementTransactionMode::Ordinary,
@@ -95,14 +96,15 @@ impl<'db> ActiveTransaction<'db> {
             Some((table, mutation)),
             work,
         )
+        .await
     }
 
-    fn run_statement<T, E: From<RelationalError>>(
+    async fn run_statement<T, E: From<RelationalError>>(
         &mut self,
         mode: StatementTransactionMode,
         tables: &[(TableId, LockMode)],
         mut mutation: Option<(CatalogId, MutationAccess)>,
-        work: impl FnOnce(&mut Statement<'_>) -> Result<T, E>,
+        work: impl AsyncFnOnce(&mut Statement<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         self.require_usable()?;
         let ddl = mode == StatementTransactionMode::Ddl;
@@ -117,11 +119,11 @@ impl<'db> ActiveTransaction<'db> {
         // relationships cannot change between discovery and lock admission.
         let foreign_keys = if !ddl && access.values().any(|mode| *mode == LockMode::Exclusive) {
             let catalog = Catalog::in_transaction(&self.physical);
-            let mut keys = catalog.foreign_keys()?;
+            let mut keys = catalog.foreign_keys().await?;
             if let Some((table, MutationAccess::Update(slots))) = &mut mutation
                 && keys.iter().any(|key| key.child == *table || key.parent == *table)
             {
-                let schema = catalog.table_by_id(*table)?.schema;
+                let schema = catalog.table_by_id(*table).await?.schema;
                 slots.retain(|slot| !schema.primary_key.contains(slot));
             }
             // Inserts and deletes also synchronize membership on the side
@@ -135,16 +137,16 @@ impl<'db> ActiveTransaction<'db> {
         } else {
             Vec::new()
         };
-        let savepoint = self.physical.savepoint().map_err(RelationalError::from)?;
+        let savepoint = self.physical.savepoint().await.map_err(RelationalError::from)?;
         let (result, lock_failure) = {
             let mutation = mutation.map(|(_, access)| access);
             let mut statement =
                 Statement::new(&self.physical, self.database, ddl, access, mutation, foreign_keys);
-            let result = catch_unwind(AssertUnwindSafe(|| work(&mut statement)));
+            let result = AssertUnwindSafe(work(&mut statement)).catch_unwind().await;
             (result, statement.lock_failure.into_inner())
         };
         if let Some(error) = lock_failure {
-            let rollback = self.rollback();
+            let rollback = self.rollback().await;
             if let Err(panic) = result {
                 resume_unwind(panic);
             }
@@ -159,19 +161,20 @@ impl<'db> ActiveTransaction<'db> {
                 Ok(output)
             }
             Ok(result) => {
-                self.restore(&savepoint)?;
+                self.restore(&savepoint).await?;
                 result.and_then(|_| Err(self.poisoned().into()))
             }
             Err(panic) => {
-                let _ = self.restore(&savepoint);
+                let _ = self.restore(&savepoint).await;
                 resume_unwind(panic);
             }
         }
     }
 
-    fn restore(&mut self, savepoint: &Savepoint) -> RelationalResult<()> {
+    async fn restore(&mut self, savepoint: &Savepoint) -> RelationalResult<()> {
         self.physical
             .rollback_to(savepoint)
+            .await
             .map_err(Into::into)
             .inspect_err(|_| self.state = State::RollbackOnly)
     }
@@ -193,24 +196,24 @@ impl<'db> ActiveTransaction<'db> {
         ))
     }
 
-    pub fn commit(&mut self) -> RelationalResult<()> {
+    pub async fn commit(&mut self) -> RelationalResult<()> {
         match self.state {
             State::Closed => return Err(inactive()),
             State::RollbackOnly => return Err(self.poisoned()),
             State::Active => {}
         }
-        let result = self.physical.commit();
+        let result = self.physical.commit().await;
         self.complete(result)
     }
 
-    pub fn rollback(&mut self) -> RelationalResult<()> {
+    pub async fn rollback(&mut self) -> RelationalResult<()> {
         if !self.is_active() {
             return Err(inactive());
         }
         if self.physical.status()? != TransactionStatus::CommitPending {
             self.state = State::RollbackOnly;
         }
-        let result = self.physical.rollback();
+        let result = self.physical.rollback().await;
         self.complete(result)
     }
 
@@ -222,25 +225,19 @@ impl<'db> ActiveTransaction<'db> {
         Ok(result?)
     }
 
-    fn finish_on_close(&mut self) -> RelationalResult<()> {
+    async fn finish_on_close(&mut self) -> RelationalResult<()> {
         if !self.is_active() {
             return Ok(());
         }
-        let result = self.physical.close();
+        let result = self.physical.close().await;
         let result = self.complete(result);
         self.state = State::Closed;
         result
     }
 
     /// Completes cleanup and reports any storage or lock-release error.
-    pub fn close(mut self) -> RelationalResult<()> {
-        self.finish_on_close()
-    }
-}
-
-impl Drop for ActiveTransaction<'_> {
-    fn drop(&mut self) {
-        let _ = self.finish_on_close();
+    pub async fn close(mut self) -> RelationalResult<()> {
+        self.finish_on_close().await
     }
 }
 
